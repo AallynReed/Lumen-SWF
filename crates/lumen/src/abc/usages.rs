@@ -126,19 +126,29 @@ pub fn colliding_multinames(abc: &Abc) -> HashSet<usize> {
     let mut out = HashSet::new();
     let none = Vec::new();
     for indices in groups.values().filter(|v| v.len() > 1) {
-        let mut seen: Vec<&Usage> = Vec::new();
+        // Only two classes, or two traits of the same owner, can collide, so usages are compared within those buckets.
+        let mut seen: HashMap<Option<(i64, u8, i64)>, Vec<&Usage>> = HashMap::new();
         for &i in indices {
             let usages = by_mn.get(&i).unwrap_or(&none);
             for u in usages {
-                for p in &seen {
+                for p in seen.get(&bucket(u)).into_iter().flatten() {
                     if collides(abc, p, u) {
                         out.insert(u.mn);
                         out.insert(p.mn);
                     }
                 }
             }
-            seen.extend(usages);
+            for u in usages {
+                seen.entry(bucket(u)).or_default().push(u);
+            }
         }
     }
     out
+}
+
+fn bucket(u: &Usage) -> Option<(i64, u8, i64)> {
+    match u.def {
+        Def::Class { .. } => None,
+        Def::Trait { class, traits_type, parent, .. } => Some((class, traits_type, parent)),
+    }
 }
