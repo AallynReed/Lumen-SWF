@@ -402,7 +402,7 @@ pub fn to_graph_target_items(ctx: &Ctx, req: &MethodReq, cd: &mut ConvertData, c
     let killed = code.ins.iter().filter(|i| i.code == op::KILL).map(|i| i.op(0) as i32).collect();
     let real: Vec<usize> = (0..code.ins.len()).filter(|&i| !matches!(code.ins[i].code, op::DEBUG | op::DEBUGLINE | op::DEBUGFILE)).collect();
     let peephole = real.windows(2).filter(|w| code.ins[w[0]].code == op::DUP && code.ins[w[1]].code == op::SETLOCAL && code.ins[w[1]].op(0) > 3).map(|w| w[1]).collect();
-    let mut st = DeclState { killed, peephole, declared_slots: Vec::new(), declared_slots_dec: Vec::new(), declared_props: Vec::new(), declared_props_dec: Vec::new() };
+    let mut st = DeclState { killed, peephole, declared_slots: Vec::new(), declared_props: Vec::new() };
     inject_declarations(ctx, req.method, 0, &param_names, &list, 1, &mut d, &mut st);
     unite_locals_declaration_types(&d, &list);
     fold_needs_init(&list, &needs_init_stores(ctx, req.method, code));
@@ -908,17 +908,7 @@ struct DeclState {
     /// `setlocal N` instructions, N > 3, right after a `dup`: mxmlc's peephole form of `setlocal N; getlocal N`.
     peephole: HashSet<usize>,
     declared_slots: Vec<usize>,
-    declared_slots_dec: Vec<It>,
     declared_props: Vec<String>,
-    declared_props_dec: Vec<It>,
-}
-
-fn set_declaration(it: &It, d: &It) {
-    let mut b = it.borrow_mut();
-    match &mut b.k {
-        K::SetLocal { set, .. } | K::SetProperty { set, .. } | K::InitProperty { set, .. } | K::SetSlot { set, .. } | K::SetSuper { set, .. } => set.declaration = Some(d.clone()),
-        _ => {}
-    }
 }
 
 fn decl_mut(d: &It, f: impl FnOnce(&mut Option<It>, &mut bool, &mut bool)) {
@@ -980,7 +970,6 @@ fn handle_declare_reg(minreg: usize, assignment: &It, d: &mut [Option<It>], reg:
                 (b.src, b.line_start, prec_of(assignment))
             };
             let dec = mk(K::Declaration { assignment: assignment.clone(), ty: Some(vtype), type_is_null: is_null, show_value: true }, src, ls, p, None);
-            set_declaration(assignment, &dec);
             d[reg] = Some(dec.clone());
             dec
         }
@@ -996,7 +985,6 @@ fn handle_declare_reg(minreg: usize, assignment: &It, d: &mut [Option<It>], reg:
             } else if !super::eq::eq(&cur, &vtype) {
                 decl_mut(&dec, |t, _, _| *t = Some(unbounded()));
             }
-            set_declaration(assignment, &dec);
             assignment.clone()
         }
     }
@@ -1159,10 +1147,7 @@ fn inject_declarations(ctx: &Ctx, method: usize, level: usize, param_names: &[St
                             let t_ty = type_of(t);
                             let (src, ls) = (sub.borrow().src, sub.borrow().line_start);
                             let dec = mk(K::Declaration { assignment: sub.clone(), ty: Some(t_ty), type_is_null: false, show_value: true }, src, ls, prec_of(&sub), None);
-                            set_declaration(&sub, &dec);
-                            st.declared_props_dec.push(dec.clone());
-                            st.declared_props.push(rn.clone());
-                            st.declared_slots_dec.push(dec.clone());
+                            st.declared_props.push(rn);
                             st.declared_slots.push(t.name);
                             if same(&sub, &current) {
                                 items.borrow_mut()[i] = dec;
@@ -1172,9 +1157,6 @@ fn inject_declarations(ctx: &Ctx, method: usize, level: usize, param_names: &[St
                                 i += 1;
                             }
                         }
-                    } else {
-                        let idx = st.declared_props.iter().position(|x| *x == rn).unwrap();
-                        set_declaration(&sub, &st.declared_props_dec[idx].clone());
                     }
                 }
             }
@@ -1184,27 +1166,18 @@ fn inject_declarations(ctx: &Ctx, method: usize, level: usize, param_names: &[St
             };
             if let Some(sn) = ss {
                 let spn = sn.map(|s| names.name(s, &[], true, false)).unwrap_or_default();
-                if !param_names.contains(&spn) {
-                    let index = st.declared_slots.iter().position(|&s| abc.str(name_index_of(ctx, s)) == spn);
-                    match index {
-                        None => {
-                            let t_ty = trait_of(&spn).map(type_of).unwrap_or_else(unbounded);
-                            let (src, ls) = (sub.borrow().src, sub.borrow().line_start);
-                            let dec = mk(K::Declaration { assignment: sub.clone(), ty: Some(t_ty), type_is_null: false, show_value: true }, src, ls, prec_of(&sub), None);
-                            set_declaration(&sub, &dec);
-                            st.declared_slots_dec.push(dec.clone());
-                            st.declared_slots.push(sn.unwrap_or(0));
-                            st.declared_props_dec.push(dec.clone());
-                            st.declared_props.push(spn);
-                            if same(&sub, &current) {
-                                items.borrow_mut()[i] = dec;
-                            } else {
-                                decl_mut(&dec, |_, _, s| *s = false);
-                                items.borrow_mut().insert(i, dec);
-                                i += 1;
-                            }
-                        }
-                        Some(idx) => set_declaration(&sub, &st.declared_slots_dec[idx].clone()),
+                if !param_names.contains(&spn) && !st.declared_slots.iter().any(|&s| abc.str(name_index_of(ctx, s)) == spn) {
+                    let t_ty = trait_of(&spn).map(type_of).unwrap_or_else(unbounded);
+                    let (src, ls) = (sub.borrow().src, sub.borrow().line_start);
+                    let dec = mk(K::Declaration { assignment: sub.clone(), ty: Some(t_ty), type_is_null: false, show_value: true }, src, ls, prec_of(&sub), None);
+                    st.declared_slots.push(sn.unwrap_or(0));
+                    st.declared_props.push(spn);
+                    if same(&sub, &current) {
+                        items.borrow_mut()[i] = dec;
+                    } else {
+                        decl_mut(&dec, |_, _, s| *s = false);
+                        items.borrow_mut().insert(i, dec);
+                        i += 1;
                     }
                 }
             }
