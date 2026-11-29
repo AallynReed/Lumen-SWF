@@ -230,7 +230,6 @@ impl Un {
 /// Fields shared by the `SetTypeAVM2Item` classes.
 #[derive(Debug, Clone, Default)]
 pub struct SetInfo {
-    pub declaration: Option<It>,
     pub compound_value: Option<It>,
     pub compound_op: Option<String>,
 }

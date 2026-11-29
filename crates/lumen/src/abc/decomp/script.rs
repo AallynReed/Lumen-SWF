@@ -1052,8 +1052,9 @@ impl<'c, 'a> Sp<'c, 'a> {
             deps.retain(|d| !(defined.contains(&d.id) && !from_traits.contains(&d.id) && !from_nf.contains(&d.id)));
         }
         let mut imports: Vec<Dotted> = Vec::new();
+        let mut import_ids: HashSet<&Dotted> = HashSet::with_capacity(deps.len());
         for d in &deps {
-            if !imports.contains(&d.id) && !BUILT_IN_CLASSES.contains(&d.id.raw().as_str()) {
+            if import_ids.insert(&d.id) && !BUILT_IN_CLASSES.contains(&d.id.raw().as_str()) {
                 imports.push(d.id.clone());
             }
         }
@@ -1083,11 +1084,18 @@ impl<'c, 'a> Sp<'c, 'a> {
             imported.push(imp.last().to_string());
         }
         let mut unique: Vec<String> = Vec::new();
-        for n in imported {
-            if unique.contains(&n) {
-                fqn.push(Dotted::parse_with_suffix(&n));
-            } else {
-                unique.push(n);
+        {
+            let mut seen: HashSet<&str> = HashSet::with_capacity(imported.len());
+            let mut keep = Vec::with_capacity(imported.len());
+            for n in &imported {
+                keep.push(seen.insert(n.as_str()));
+            }
+            for (n, k) in imported.into_iter().zip(keep) {
+                if k {
+                    unique.push(n);
+                } else {
+                    fqn.push(Dotted::parse_with_suffix(&n));
+                }
             }
         }
         imports.sort_by_key(|a| a.raw());
