@@ -105,6 +105,25 @@ struct Statics {
 
 thread_local! {
     static STATICS: RefCell<Option<Rc<Statics>>> = const { RefCell::new(None) };
+    /// Classes, prototypes, slots and builders point at each other; see `release_all`.
+    pub(crate) static MADE: crate::asc::util::tracked::Tracked<ObjectValueData> = const { crate::asc::util::tracked::Tracked::new() };
+}
+
+/// Starts recording the compiler objects made on this thread, for `release_all`.
+pub fn track_all() {
+    MADE.with(|m| m.start());
+    crate::asc::semantics::slot::MADE.with(|m| m.start());
+    crate::asc::semantics::reference_value::MADE.with(|m| m.start());
+    crate::asc::parser::node::MADE.with(|m| m.start());
+}
+
+/// Empties every compiler object made since `track_all`, freeing the cycles among them that Java's collector would
+/// reclaim. Nothing made on the thread may be used afterwards.
+pub fn release_all() {
+    MADE.with(|m| m.release(|| new_data(ObjectKind::Object)));
+    crate::asc::semantics::slot::MADE.with(|m| m.release(crate::asc::semantics::slot::empty_data));
+    crate::asc::semantics::reference_value::MADE.with(|m| m.release(crate::asc::semantics::reference_value::empty_data));
+    crate::asc::parser::node::MADE.with(|m| m.release(crate::asc::parser::node::empty_node));
 }
 
 fn statics() -> Rc<Statics> {
@@ -236,7 +255,13 @@ impl ObjectValue {
     }
 
     pub(crate) fn from_kind(kind: ObjectKind) -> ObjectValue {
-        ObjectValue(Rc::new(RefCell::new(new_data(kind))))
+        Self::tracked(new_data(kind))
+    }
+
+    fn tracked(data: ObjectValueData) -> ObjectValue {
+        let o = ObjectValue(Rc::new(RefCell::new(data)));
+        MADE.with(|m| m.add(&o.0));
+        o
     }
 
     /// `new ObjectValue()`.
@@ -293,7 +318,8 @@ impl ObjectValue {
         n.base_objs = d.base_objs.clone();
         n.protected_ns = d.protected_ns.clone();
         n.base_protected_ns = d.base_protected_ns.clone();
-        ObjectValue(Rc::new(RefCell::new(n)))
+        drop(d);
+        Self::tracked(n)
     }
 
     pub fn ptr_eq(&self, other: &ObjectValue) -> bool {

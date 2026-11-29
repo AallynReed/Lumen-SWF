@@ -118,6 +118,34 @@ pub struct SlotData {
 #[derive(Clone)]
 pub struct Slot(pub(crate) Rc<RefCell<SlotData>>);
 
+thread_local! {
+    pub(crate) static MADE: crate::asc::util::tracked::Tracked<SlotData> = const { crate::asc::util::tracked::Tracked::new() };
+}
+
+pub(crate) fn empty_data() -> SlotData {
+    SlotData {
+        flags: 0,
+        id: 0,
+        declared_by: None,
+        def_bits: None,
+        value: None,
+        type_: None,
+        types: None,
+        version: 0,
+        overridden_slot: None,
+        embedded_data: None,
+        metadata: None,
+        base_node: None,
+        impl_node: None,
+        unary_overloads: None,
+        binary_overloads: None,
+        debug_name: None,
+        implicit_call: None,
+        implicit_construct: None,
+        kind: SlotKind::Variable(crate::asc::semantics::variable_slot::VariableSlotData { var_index: 0, typeref: None, method_name: None }),
+    }
+}
+
 impl PartialEq for Slot {
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
@@ -138,27 +166,13 @@ fn overload_put(o: &mut Overload, t: &TypeValue, v: i32) {
 impl Slot {
     /// `Slot(TypeInfo type, int id)`, for the subclass constructors.
     pub(crate) fn construct(type_: Option<TypeInfo>, id: i32, kind: SlotKind) -> Slot {
-        let s = Slot(Rc::new(RefCell::new(SlotData {
-            flags: OVERRIDE_Flag,
-            id,
-            declared_by: None,
-            def_bits: None,
-            value: None,
-            type_,
-            types: None,
-            version: 0,
-            overridden_slot: None,
-            embedded_data: None,
-            metadata: None,
-            base_node: None,
-            impl_node: None,
-            unary_overloads: None,
-            binary_overloads: None,
-            debug_name: None,
-            implicit_call: None,
-            implicit_construct: None,
-            kind,
-        })));
+        let mut data = empty_data();
+        data.flags = OVERRIDE_Flag;
+        data.id = id;
+        data.type_ = type_;
+        data.kind = kind;
+        let s = Slot(Rc::new(RefCell::new(data)));
+        MADE.with(|m| m.add(&s.0));
         s.set_call_sequence(CALL_ThisUnary);
         s.set_dispatch_kind(DISPATCH_final);
         s

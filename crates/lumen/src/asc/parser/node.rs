@@ -248,7 +248,9 @@ impl Node {
     }
 
     pub fn into_ref(self) -> NodeRef {
-        Rc::new(RefCell::new(self))
+        let r = Rc::new(RefCell::new(self));
+        MADE.with(|m| m.add(&r));
+        r
     }
 
     pub fn set_pos(&mut self, p: i32) {
@@ -2323,7 +2325,12 @@ impl EmptyElementNode {
 
 pub struct EmptyStatementNode;
 
+pub(crate) fn empty_node() -> Node {
+    Node { flags: 0, block: None, kind: Kind::EmptyStatement(EmptyStatementNode) }
+}
+
 thread_local! {
+    pub(crate) static MADE: crate::asc::util::tracked::Tracked<Node> = const { crate::asc::util::tracked::Tracked::new() };
     static EMPTY_STATEMENT_SINGLETON: NodeRef = Node::new(1, Kind::EmptyStatement(EmptyStatementNode)).into_ref();
 }
 

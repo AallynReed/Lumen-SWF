@@ -158,10 +158,18 @@ impl ApplicationOptions {
     }
 }
 
-/// Runs `f` on a thread with a stack deep enough for the compiler's recursion, turning a panic into an error.
-fn on_compiler_thread<T: Send + 'static>(f: impl FnOnce() -> Result<T, Vec<Diagnostic>> + Send + 'static) -> Result<T, Vec<Diagnostic>> {
+/// Runs `f` on a thread with a stack deep enough for the compiler's recursion, turning a panic into an error. With
+/// `release`, the compiler's object cycles are freed afterwards, for callers that go on running.
+fn on_compiler_thread<T: Send + 'static>(release: bool, f: impl FnOnce() -> Result<T, Vec<Diagnostic>> + Send + 'static) -> Result<T, Vec<Diagnostic>> {
     let handle = std::thread::Builder::new().stack_size(1 << 30).spawn(move || {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        if release {
+            crate::asc::semantics::object_value::track_all();
+        }
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        if release {
+            crate::asc::semantics::object_value::release_all();
+        }
+        match r {
             Ok(r) => r,
             Err(e) => {
                 let msg = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default();
@@ -180,7 +188,7 @@ fn on_compiler_thread<T: Send + 'static>(f: impl FnOnce() -> Result<T, Vec<Diagn
 /// Compiles an application as `mxmlc` does for a `.as` root, returning the SWF or mxmlc's errors.
 pub fn compile_application(opts: &ApplicationOptions) -> Result<Application, Vec<Diagnostic>> {
     let opts = opts.clone();
-    on_compiler_thread(move || {
+    on_compiler_thread(false, move || {
         let configuration = opts.configuration();
         compiler::toolkit::reset(configuration.warnings);
         let libraries = if opts.playerglobal { vec![(compiler::abc_library::playerglobal(), true)] } else { Vec::new() };
@@ -250,7 +258,7 @@ pub struct CompiledUnit {
 /// Compiles `opts.source` as `mxmlc` compiles a source among others, without linking.
 pub fn compile_unit(opts: &UnitOptions) -> Result<CompiledUnit, Vec<Diagnostic>> {
     let opts = opts.clone();
-    on_compiler_thread(move || {
+    on_compiler_thread(true, move || {
         let mut configuration = opts.app.configuration();
         configuration.source_path = opts.source_path.clone();
         configuration.library_path = opts.library_path.clone();

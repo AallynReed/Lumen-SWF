@@ -36,6 +36,29 @@ pub struct ReferenceValueData {
     pub seq: u64,
 }
 
+thread_local! {
+    pub(crate) static MADE: crate::asc::util::tracked::Tracked<ReferenceValueData> = const { crate::asc::util::tracked::Tracked::new() };
+}
+
+pub(crate) fn empty_data() -> ReferenceValueData {
+    ReferenceValueData {
+        flags: 0,
+        base: None,
+        get_slot_index: 0,
+        set_method_slot_index: 0,
+        ud_bits: None,
+        type_: None,
+        src_position: 0,
+        slot: None,
+        name: String::new(),
+        namespaces: Namespaces::default(),
+        type_params: None,
+        is_nullable: true,
+        has_nullable_anno: false,
+        seq: 0,
+    }
+}
+
 static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A Java `ReferenceValue` reference; equality and hashing are identity, as in Java.
@@ -59,7 +82,7 @@ impl Hash for ReferenceValue {
 
 impl ReferenceValue {
     fn raw(base: Option<ObjectValue>, name: &str, namespaces: Namespaces) -> ReferenceValue {
-        ReferenceValue(Rc::new(RefCell::new(ReferenceValueData {
+        let r = ReferenceValue(Rc::new(RefCell::new(ReferenceValueData {
             flags: 0,
             base,
             get_slot_index: 0,
@@ -74,7 +97,9 @@ impl ReferenceValue {
             is_nullable: true,
             has_nullable_anno: false,
             seq: NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        })))
+        })));
+        MADE.with(|m| m.add(&r.0));
+        r
     }
 
     /// `new ReferenceValue(cx, base, name, qualifier)`.
