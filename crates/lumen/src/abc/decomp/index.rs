@@ -169,6 +169,10 @@ pub struct AbcIndex {
     class_ambiguous: HashMap<(String, TySpec), Vec<u8>>,
     ns_maps: Vec<HashMap<String, Dotted>>,
     trait_paths: Vec<(Dotted, String)>,
+    /// `package_objects` and `names_in_package` of this level, by package, built on first use: a script pack asks
+    /// for them once per import, which would otherwise scan every class of the SWF each time.
+    package_objects: OnceLock<HashMap<Dotted, Vec<String>>>,
+    package_names: OnceLock<HashMap<Dotted, Vec<String>>>,
 }
 
 fn raw_names(abc: &Abc) -> (Idents, HashMap<String, Dotted>, HashSet<usize>) {
@@ -344,27 +348,23 @@ impl AbcIndex {
 
     /// Object names `getPackageObjects` lists for a package.
     pub fn package_objects(&self, pkg: &Dotted) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let mut add = |n: String| {
-            if !out.contains(&n) {
-                out.push(n);
-            }
-        };
-        for k in self.classes.keys() {
-            if k.pkg.as_ref() == Some(pkg) {
-                if let TySpec::Type(d, _) = &k.ty {
-                    add(d.last().to_string());
+        let own = self.package_objects.get_or_init(|| {
+            let mut by: HashMap<Dotted, Vec<String>> = HashMap::new();
+            for k in self.classes.keys() {
+                if let (Some(p), TySpec::Type(d, _)) = (&k.pkg, &k.ty) {
+                    by.entry(p.clone()).or_default().push(d.last().to_string());
                 }
             }
-        }
-        for k in self.script_props.keys() {
-            if k.ns == *pkg {
-                add(k.name.clone());
+            for k in self.script_props.keys() {
+                by.entry(k.ns.clone()).or_default().push(k.name.clone());
             }
-        }
-        if let Some(p) = &self.parent {
-            for n in p.package_objects(pkg) {
-                add(n);
+            by
+        });
+        let mut seen = HashSet::new();
+        let mut out: Vec<String> = Vec::new();
+        for n in own.get(pkg).into_iter().flatten().cloned().chain(self.parent.iter().flat_map(|p| p.package_objects(pkg))) {
+            if seen.insert(n.clone()) {
+                out.push(n);
             }
         }
         out
@@ -372,7 +372,14 @@ impl AbcIndex {
 
     /// Names of the top-level definitions in `pkg` across the indexed ABCs (not the player library).
     pub fn names_in_package(&self, pkg: &Dotted) -> Vec<String> {
-        self.trait_paths.iter().filter(|(p, _)| p == pkg).map(|(_, n)| n.clone()).collect()
+        let by = self.package_names.get_or_init(|| {
+            let mut by: HashMap<Dotted, Vec<String>> = HashMap::new();
+            for (p, n) in &self.trait_paths {
+                by.entry(p.clone()).or_default().push(n.clone());
+            }
+            by
+        });
+        by.get(pkg).cloned().unwrap_or_default()
     }
 
     /// Public and protected trait names of a class and its ancestors (`getAllClassTraitNames` with `isParent`).
