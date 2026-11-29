@@ -76,14 +76,14 @@ pub fn swc_packs(ctx: &Ctx, with_deps: bool) -> Vec<(Dotted, Vec<(Dotted, u8)>)>
     let sp = Sp { ctx, cd: ConvertData::default(), convs: HashMap::new(), class_init_empty: HashMap::new(), script_init_empty: true, fla_ignored: HashMap::new() };
     let mut out = Vec::new();
     for script in 0..ctx.abc.scripts.len() {
-        let mut deps = Vec::new();
+        let mut deps = Deps::default();
         if with_deps {
             let ignore = Some(Dotted::new(&["NO:PACKAGE"]));
             for t in &ctx.abc.scripts[script].traits {
                 sp.trait_deps(t, script, -1, false, &None, &mut deps, &ignore, &mut Vec::new());
             }
         }
-        let deps: Vec<(Dotted, u8)> = deps.into_iter().map(|d| (d.id, d.ty)).collect();
+        let deps: Vec<(Dotted, u8)> = deps.list.into_iter().map(|d| (d.id, d.ty)).collect();
         for p in packs(ctx, script) {
             let path = match p.traits.first() {
                 Some(&t) => {
@@ -107,13 +107,45 @@ pub fn pack_of(ctx: &Ctx, script: usize, trait_index: Option<usize>) -> Pack {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Dep {
     id: Dotted,
     ty: u8,
 }
 
-fn push_dep(deps: &mut Vec<Dep>, d: Dep) {
+/// A script pack's dependencies in the order found, with a set beside them so that a class importing thousands of
+/// others is not checked against each one.
+#[derive(Default)]
+struct Deps {
+    list: Vec<Dep>,
+    set: HashSet<Dep>,
+}
+
+impl Deps {
+    fn contains(&self, d: &Dep) -> bool {
+        self.set.contains(d)
+    }
+
+    fn push(&mut self, d: Dep) {
+        self.set.insert(d.clone());
+        self.list.push(d);
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, Dep> {
+        self.list.iter()
+    }
+
+    fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    fn retain(&mut self, f: impl FnMut(&Dep) -> bool) {
+        self.list.retain(f);
+        self.set = self.list.iter().cloned().collect();
+    }
+}
+
+fn push_dep(deps: &mut Deps, d: Dep) {
     if !deps.contains(&d) {
         deps.push(d);
     }
@@ -739,7 +771,7 @@ impl<'c, 'a> Sp<'c, 'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn parse_ns(&self, custom: &Option<String>, ns_index: usize, ignore: &Option<Dotted>, name: &str, dtype: u8, deps: &mut Vec<Dep>, uses: &mut Vec<String>) {
+    fn parse_ns(&self, custom: &Option<String>, ns_index: usize, ignore: &Option<Dotted>, name: &str, dtype: u8, deps: &mut Deps, uses: &mut Vec<String>) {
         let names = self.names();
         let kind = names.ns_kind(ns_index);
         let raw = names.ns_raw_name(ns_index);
@@ -777,7 +809,7 @@ impl<'c, 'a> Sp<'c, 'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn parse_mn(&self, custom: &Option<String>, mn: usize, ignore: &Option<Dotted>, fqn: &[Dotted], dtype: u8, deps: &mut Vec<Dep>, uses: &mut Vec<String>) {
+    fn parse_mn(&self, custom: &Option<String>, mn: usize, ignore: &Option<Dotted>, fqn: &[Dotted], dtype: u8, deps: &mut Deps, uses: &mut Vec<String>) {
         let Some(m) = self.mn(mn) else { return };
         if let Multiname::TypeName { name, params } = m {
             if *name != 0 {
@@ -806,10 +838,10 @@ impl<'c, 'a> Sp<'c, 'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn trait_deps(&self, t: &Trait, script: usize, class: i32, is_static: bool, custom: &Option<String>, deps: &mut Vec<Dep>, ignore: &Option<Dotted>, uses: &mut Vec<String>) {
+    fn trait_deps(&self, t: &Trait, script: usize, class: i32, is_static: bool, custom: &Option<String>, deps: &mut Deps, ignore: &Option<Dotted>, uses: &mut Vec<String>) {
         let names = self.names();
         let pkg = names.simple_ns_name(t.name);
-        let base = |me: &Self, custom: &Option<String>, ignore: &Option<Dotted>, deps: &mut Vec<Dep>, uses: &mut Vec<String>| {
+        let base = |me: &Self, custom: &Option<String>, ignore: &Option<Dotted>, deps: &mut Deps, uses: &mut Vec<String>| {
             let mut c = custom.clone();
             if c.is_none() && names.simple_ns_kind(t.name) == ns_kind::NAMESPACE {
                 c = names.simple_ns_name(t.name).map(|d| d.raw());
@@ -871,7 +903,7 @@ impl<'c, 'a> Sp<'c, 'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn method_deps(&self, method: usize, script: usize, class: i32, is_static: bool, custom: &Option<String>, ignore: &Option<Dotted>, visited: &mut Vec<usize>, deps: &mut Vec<Dep>, uses: &mut Vec<String>) {
+    fn method_deps(&self, method: usize, script: usize, class: i32, is_static: bool, custom: &Option<String>, ignore: &Option<Dotted>, visited: &mut Vec<usize>, deps: &mut Deps, uses: &mut Vec<String>) {
         let abc = self.abc();
         let Some(mi) = abc.methods.get(method) else { return };
         visited.push(method);
@@ -954,7 +986,7 @@ impl<'c, 'a> Sp<'c, 'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn call_property_return_deps(&self, script: usize, class: i32, prev: &super::code::Ins, call: &super::code::Ins, custom: &Option<String>, ignore: &Option<Dotted>, deps: &mut Vec<Dep>, uses: &mut Vec<String>) {
+    fn call_property_return_deps(&self, script: usize, class: i32, prev: &super::code::Ins, call: &super::code::Ins, custom: &Option<String>, ignore: &Option<Dotted>, deps: &mut Deps, uses: &mut Vec<String>) {
         let _ = (script, custom, uses);
         if prev.code != op::GETLEX && prev.code != op::GETPROPERTY {
             return;
@@ -1022,7 +1054,7 @@ impl<'c, 'a> Sp<'c, 'a> {
         }
         let mut seen = HashSet::new();
         script_names.retain(|n| seen.insert(n.clone()));
-        let mut deps: Vec<Dep> = Vec::new();
+        let mut deps = Deps::default();
         let mut uses: Vec<String> = Vec::new();
         let mut custom: Option<String> = None;
         for t in traits {
@@ -1035,7 +1067,7 @@ impl<'c, 'a> Sp<'c, 'a> {
         if method != -1 {
             let m = method as usize;
             self.method_deps(m, script, class, is_static, &custom, &ignore, &mut Vec::new(), &mut deps, &mut uses);
-            let mut nf: Vec<Dep> = Vec::new();
+            let mut nf = Deps::default();
             if let Some(code) = self.prepared(m, script, class, is_static) {
                 let mut visited = Vec::new();
                 for x in &code.ins {
@@ -1049,11 +1081,12 @@ impl<'c, 'a> Sp<'c, 'a> {
             }
             let from_nf: Vec<Dotted> = nf.iter().map(|d| d.id.clone()).collect();
             let defined: Vec<Dotted> = abc.scripts[script].traits.iter().filter(|st| is_package_kind(names.simple_ns_kind(st.name))).map(|st| names.name_with_ns(st.name, true)).collect();
+            let (from_traits, from_nf): (HashSet<&Dotted>, HashSet<&Dotted>) = (from_traits.iter().collect(), from_nf.iter().collect());
             deps.retain(|d| !(defined.contains(&d.id) && !from_traits.contains(&d.id) && !from_nf.contains(&d.id)));
         }
         let mut imports: Vec<Dotted> = Vec::new();
         let mut import_ids: HashSet<&Dotted> = HashSet::with_capacity(deps.len());
-        for d in &deps {
+        for d in deps.iter() {
             if import_ids.insert(&d.id) && !BUILT_IN_CLASSES.contains(&d.id.raw().as_str()) {
                 imports.push(d.id.clone());
             }
@@ -1073,7 +1106,7 @@ impl<'c, 'a> Sp<'c, 'a> {
                 }
             }
         }
-        let all = imports.clone();
+        let all: HashSet<Dotted> = imports.iter().cloned().collect();
         imports.retain(|i| i.last() == "*" || !all.contains(&i.without_last().add("*", "")));
         if let Some(ig) = &ignore {
             if !ig.is_empty() {
@@ -1130,7 +1163,7 @@ impl<'c, 'a> Sp<'c, 'a> {
     }
 }
 
-fn type_deps(t: &It, ignore: &Option<Dotted>, deps: &mut Vec<Dep>) {
+fn type_deps(t: &It, ignore: &Option<Dotted>, deps: &mut Deps) {
     if is_unbounded(t) || is_unknown(t) {
         return;
     }
