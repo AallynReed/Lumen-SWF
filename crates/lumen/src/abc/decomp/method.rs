@@ -1379,3 +1379,21 @@ pub fn print_trait_slot_const(it: &It, w: &mut Writer, ld: &LocalData) {
 fn is_debug(code: &Code, i: usize) -> bool {
     code.ins.get(i).is_some_and(|x| x.code == op::DEBUG)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_declaration_and_assignment_are_released() {
+        let (declaration, assignment) = {
+            let assignment = bare(K::SetLocal { reg: 1, set: SetInfo::default(), ty: unbounded(), hide_value: false, caused_by_dup: false, directly_caused_by_dup: false }, prec::ASSIGNMENT);
+            let mut declarations = [None, None];
+            let declaration = handle_declare_reg(1, &assignment, &mut declarations, 1);
+            assert!(matches!(&declaration.borrow().k, K::Declaration { assignment: inner, .. } if same(inner, &assignment)));
+            (Rc::downgrade(&declaration), Rc::downgrade(&assignment))
+        };
+        assert!(declaration.upgrade().is_none());
+        assert!(assignment.upgrade().is_none());
+    }
+}
