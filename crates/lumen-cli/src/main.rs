@@ -553,14 +553,14 @@ fn tag_at<'a>(swf: &'a Swf, path: &str) -> Result<&'a lumen::Tag> {
     swf.tag(&p).ok_or_else(|| anyhow!("no tag at '{path}'"))
 }
 
-/// The AS3 method of `name` labelled `label`, with the ABC tag that holds it.
-fn as3_method(swf: &Swf, name: &str, label: &str) -> Result<(Vec<usize>, lumen::abc::Abc, lumen::abc::scripts::MethodRef)> {
+/// The AS3 method of `name` labelled `label`, with its ABC tag and script index.
+fn as3_method(swf: &Swf, name: &str, label: &str) -> Result<(Vec<usize>, lumen::abc::Abc, usize, lumen::abc::scripts::MethodRef)> {
     use lumen::abc::scripts::{entries, methods};
     for (path, abc) in abcs(swf) {
         let Some(e) = entries(&abc).into_iter().find(|e| e.full_name() == name) else { continue };
         let all = methods(&abc, &e);
         return match all.iter().find(|m| m.label == label) {
-            Some(m) => Ok((path, abc.clone(), m.clone())),
+            Some(m) => Ok((path, abc, e.script, m.clone())),
             None => Err(anyhow!("{name} has no method '{label}'; it has: {}", all.iter().map(|m| m.label.as_str()).collect::<Vec<_>>().join(", "))),
         };
     }
@@ -817,7 +817,10 @@ fn main() -> Result<()> {
         }
         Cmd::Pcode { file, name, method: Some(label) } => {
             let swf = open(&file)?;
-            let (_, abc, m) = as3_method(&swf, &name, &label)?;
+            let (_, mut abc, script, m) = as3_method(&swf, &name, &label)?;
+            if cli.deobfuscate {
+                lumen::abc::decomp::deobf::remove_traps_script(&mut abc, script);
+            }
             print!("{}", m.pcode(&abc));
         }
         Cmd::Pcode { file, name, method: None } => {
@@ -826,14 +829,14 @@ fn main() -> Result<()> {
             for (_, abc) in abcs(&swf) {
                 for e in lumen::abc::scripts::entries(&abc) {
                     if e.full_name() == name {
-                        print!("{}", lumen::abc::scripts::entry_pcode(&abc, &e));
+                        print!("{}", lumen::abc::scripts::entry_pcode_with(&abc, &e, cli.deobfuscate));
                         found = true;
                     }
                 }
             }
             for (n, src) in as2_scripts(&swf) {
                 if n == name {
-                    print!("{}", lumen::action::pcode::to_pcode(&src.actions(&swf)));
+                    print!("{}", lumen::action::pcode::to_pcode(&src.actions_with(&swf, cli.deobfuscate)));
                     found = true;
                 }
             }
@@ -882,7 +885,7 @@ fn main() -> Result<()> {
                     None => lumen::importers::import(&mut swf, &p, &bytes)?,
                 }
             } else if let Some(label) = method {
-                let (path, mut abc, m) = as3_method(&swf, &target, &label)?;
+                let (path, mut abc, _, m) = as3_method(&swf, &target, &label)?;
                 lumen::abc::asm::assemble_method(&mut abc, m.method, m.owner, &text())?;
                 swf.set_abc(&path, &abc)?;
             } else if let Some((_, src)) = as2_scripts(&swf).into_iter().find(|(n, _)| *n == target) {
