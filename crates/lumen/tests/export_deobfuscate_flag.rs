@@ -72,6 +72,39 @@ fn as2_actions_with_pcode_follows_the_deobfuscate_flag() {
     assert_ne!(plain, deobfuscated, "the flag must change the AS1/2 p-code");
 }
 
+/// A decoded p-code list whose second conditional leaves two jump-only blocks (`locA`, `locB`)
+/// between the branches and their join. `flattenJumps` bypasses each block, so only the flagged
+/// graph stops seeing a cycle through them.
+fn as2_list_with_jump_only_blocks() -> lumen::action::ActionList {
+    lumen::action::asm::parse_pcode(
+        "Push \"seed\"\nPop\nPush 1\nIf locA\nPush 1\nIf locB\nPush \"x\"\nTrace\nJump locA\nlocA:Jump locC\nlocB:Jump locC\nlocC:Push \"c\"\nTrace",
+        10,
+    )
+    .unwrap()
+}
+
+/// Whether the decoded list has an unconditional `Jump` after its entry action, i.e. a block the
+/// graph can only form out of that one jump.
+fn has_jump_only_block(list: &lumen::action::ActionList) -> bool {
+    list.actions.iter().skip(1).any(|a| matches!(a.op, lumen::action::Op::Jump { .. }))
+}
+
+/// The AS1/2 source path takes the same decoded list under both settings. Without the flag the
+/// jump-only blocks survive as graph edges and the structurer reads their cycle as a loop; with it
+/// `flattenJumps` bypasses them and only the nested conditions remain.
+#[test]
+fn as2_source_follows_the_deobfuscate_flag_on_a_jump_only_block() {
+    let list = as2_list_with_jump_only_blocks();
+    assert!(has_jump_only_block(&list), "the case needs a jump-only non-entry block");
+    let source = |deobfuscate: bool| lumen::action::decomp::actions_to_source_with_cfg(&list, false, None, "", &Default::default(), deobfuscate, &|_| {}).replace("\r\n", "\n");
+    let plain = source(false);
+    let deobfuscated = source(true);
+    assert!(plain.contains("while(true)") && plain.contains("break;"), "the plain graph should still see the cycle through the jump-only blocks:\n{plain}");
+    assert!(!deobfuscated.contains("while(true)"), "the flagged graph should bypass the jump-only blocks:\n{deobfuscated}");
+    assert!(plain.contains("trace(\"x\")") && deobfuscated.contains("trace(\"x\")") && deobfuscated.contains("trace(\"c\")"), "both settings must keep the reachable code:\nplain:\n{plain}\nflagged:\n{deobfuscated}");
+    assert_ne!(plain, deobfuscated, "the flag must change the AS1/2 source of one decoded list");
+}
+
 /// A minimal AS3 ABC whose only method folds a constant condition when traps are removed.
 fn as3_flag_dependent_abc() -> lumen::abc::Abc {
     use lumen::abc::{asm::assemble_method, pcode::method_pcode, Abc, MethodBody, MethodInfo, Script};

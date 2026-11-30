@@ -62,6 +62,8 @@ pub struct ActTr {
     pub vars: Vars,
     pub funcs: Vars,
     pub second_pass: Option<Rc<ASecondPass>>,
+    /// `Config.deobfuscate` for the graph this translator builds (`flattenJumps`).
+    pub deobfuscate: bool,
     /// `labelsOfRemovedGotos`.
     pub removed_goto_labels: RefCell<std::collections::HashSet<String>>,
     /// `localData.loops.size()` while final processing.
@@ -83,6 +85,7 @@ impl ActTr {
             vars,
             funcs,
             second_pass: None,
+            deobfuscate: false,
             removed_goto_labels: Default::default(),
             loop_count: Default::default(),
             uninit: Default::default(),
@@ -251,7 +254,8 @@ impl ActTr {
                         Some(n) => format!("{}/{n}", self.path),
                         None => self.path.clone(),
                     };
-                    let sub = ActTr::new(self.actions.clone(), sub_len.max(0) as usize, self.version, path, self.inside_do_init, true, reg_names, vars2.clone(), self.funcs.clone());
+                    let mut sub = ActTr::new(self.actions.clone(), sub_len.max(0) as usize, self.version, path, self.inside_do_init, true, reg_names, vars2.clone(), self.funcs.clone());
+                    sub.deobfuscate = self.deobfuscate;
                     let out = super::translate_via_graph(sub, start_ip.max(0) as usize).unwrap_or_else(|e| new_list(vec![decompilation_error(&e)]));
                     outs.push(out);
                     end_addr += size;
@@ -305,6 +309,7 @@ impl ActTr {
         let n = skipped.len();
         let mut sub = ActTr::new(Rc::new(skipped), n, self.version, self.path.clone(), self.inside_do_init, true, HashMap::new(), self.vars.clone(), self.funcs.clone());
         sub.reg_names = self.reg_names.clone();
+        sub.deobfuscate = self.deobfuscate;
         let body = super::translate_via_graph(sub, 0).unwrap_or_else(|e| new_list(vec![decompilation_error(&e)]));
         let item = amk(K::AIfFrameLoaded { frame, actions: body }, src, ls, prec::NOPRECEDENCE, None);
         stack.borrow_mut().add_to_output(item);
