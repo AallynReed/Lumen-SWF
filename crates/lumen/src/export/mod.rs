@@ -953,12 +953,26 @@ pub(crate) fn pack_rel_path(
 pub(crate) fn unique_pack_path(path: String, ext: &str, used: &mut std::collections::HashSet<String>) -> String {
     let mut p = path.clone();
     let mut i = 2;
-    while used.contains(&p.to_lowercase()) {
+    while used.contains(&fold_case(&p)) {
         p = format!("{}_{i}{ext}", path.strip_suffix(ext).unwrap_or(&path));
         i += 1;
     }
-    used.insert(p.to_lowercase());
+    used.insert(fold_case(&p));
     p
+}
+
+/// Case folding as NTFS and APFS compare names: one character at a time, so `Σ`, `σ` and `ς`
+/// all match, and characters whose uppercase is longer (`ß`) stay as they are.
+pub fn fold_case(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let mut up = c.to_uppercase();
+            match (up.next(), up.next()) {
+                (Some(u), None) => u,
+                _ => c,
+            }
+        })
+        .collect()
 }
 
 /// Writes one exported file under `dir/<kind>/`, the `write_all` convention, shared with the

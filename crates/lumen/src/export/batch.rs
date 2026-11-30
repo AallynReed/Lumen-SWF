@@ -464,10 +464,9 @@ pub fn batch(pool: &BigStackPool, inputs: &[BatchInput], output_root: &Path, deo
                             match guard_phase(path, "prepare", move || prepare(loaded, deobfuscate)) {
                                 Err(e) => record(i, method_bodies, bytecode_bytes, Err(e)),
                                 Ok(Err(loaded)) => {
-                                    // An ambiguous ABC: serial export, outside the heavy budget.
-                                    // The admission is returned before that export starts.
-                                    drop(guard);
+                                    // An ambiguous ABC: serial export, still inside the heavy budget.
                                     let outcome = guard_phase(path, "export", move || export_loaded(loaded, &inputs[i].key, output_root, deobfuscate));
+                                    drop(guard);
                                     record(i, method_bodies, bytecode_bytes, outcome);
                                 }
                                 Ok(Ok(plan)) => {
@@ -784,6 +783,16 @@ mod shard_tests {
 
     fn arm_panic(input: &Path, phase: &'static str) {
         PANICS.lock().unwrap().insert((input.to_path_buf(), phase));
+    }
+
+    #[test]
+    fn pack_paths_fold_like_the_file_system() {
+        let mut used = HashSet::new();
+        let a = unique_pack_path("AΣ1.as".into(), ".as", &mut used);
+        let b = unique_pack_path("Aσ1.as".into(), ".as", &mut used);
+        let c = unique_pack_path("aς1.as".into(), ".as", &mut used);
+        assert_eq!([a.as_str(), b.as_str(), c.as_str()], ["AΣ1.as", "Aσ1_2.as", "aς1_3.as"]);
+        assert_ne!(super::super::fold_case("ß"), super::super::fold_case("SS"));
     }
 
     pub(super) fn panic_if_armed(input: &Path, phase: &'static str) {

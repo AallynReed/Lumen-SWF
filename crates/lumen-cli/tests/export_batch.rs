@@ -94,6 +94,26 @@ fn export_batch_accepts_a_bom_and_crlf_manifest() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+#[test]
+fn export_batch_skips_comments_and_rejects_extra_fields_and_device_names() {
+    let root = temp_root("fields");
+    let cases = [
+        ("extra.txt", "# inputs\nx.swf\tk\textra\n", "line 2"),
+        ("nul.txt", "x.swf\tNUL\n", "reserved"),
+        ("com.txt", "x.swf\tout/com1.txt\n", "reserved"),
+        ("sigma.txt", "x.swf\tAΣ\ny.swf\taς\n", "line 2"),
+    ];
+    for (file, manifest, want) in cases {
+        std::fs::write(root.join(file), manifest).unwrap();
+        let run = cli(&root).args(["export-batch", file, root.join("out").to_str().unwrap()]).output().unwrap();
+        assert!(!run.status.success(), "{file}: expected rejection");
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(stderr.contains(want), "{file}: {stderr}");
+    }
+    assert!(!root.join("out").exists(), "validation happens before scheduling");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// A minimal AS1/2 movie with one constant-condition script, the record the `pcode` command
 /// reads for an AS1/2 script name.
 fn as2_flag_dependent_swf() -> lumen::Swf {

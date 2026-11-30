@@ -572,7 +572,14 @@ fn save(swf: &Swf, out: &PathBuf) -> Result<()> {
     std::fs::write(out, swf.save(&opts)?).with_context(|| format!("writing {}", out.display()))
 }
 
-/// Parses and validates a batch manifest: every non-empty line is `input[\toutput-key]`, the
+/// `CON`, `NUL`, `COM1` and the like, with or without an extension; `c` is already uppercased.
+fn is_reserved_windows_name(c: &str) -> bool {
+    let stem = c.split('.').next().unwrap_or_default().trim_end();
+    let port = |p: &str| stem.strip_prefix(p).is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
+    matches!(stem, "CON" | "PRN" | "AUX" | "NUL") || port("COM") || port("LPT")
+}
+
+/// Parses and validates a batch manifest: every non-empty line not starting with `#` is `input[\toutput-key]`, the
 /// input relative to the manifest's directory (absolute paths pass through) and the key a
 /// relative directory under the output root (default: the input's file stem). Empty fields,
 /// unsafe keys, duplicate targets and nested keys are rejected with their line number before
@@ -588,14 +595,15 @@ fn parse_batch_manifest(manifest: &Path) -> Result<Vec<lumen::export::batch::Bat
     let mut accepted: Vec<(Vec<String>, usize, String)> = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
-        if line.is_empty() {
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let bad = |msg: String| anyhow!("manifest line {}: {msg}", n + 1);
-        let (input, key) = match line.split_once('\t') {
-            Some((i, k)) => (i.trim(), k.trim()),
-            None => (line, ""),
-        };
+        let mut fields = line.split('\t');
+        let (input, key) = (fields.next().unwrap_or_default().trim(), fields.next().unwrap_or_default().trim());
+        if fields.next().is_some() {
+            return Err(bad("expected at most two tab-separated fields".into()));
+        }
         if input.is_empty() {
             return Err(bad("empty input path".into()));
         }
@@ -622,14 +630,17 @@ fn parse_batch_manifest(manifest: &Path) -> Result<Vec<lumen::export::batch::Bat
         // platform: a manifest is a portable artifact, so the same keys must be accepted or rejected
         // identically on Windows, macOS (APFS) and a case-sensitive Linux file system, and two keys
         // must never race for the same physical directory.
-        let comps = comps.into_iter().map(|c| c.to_lowercase().trim_end_matches(['.', ' ']).to_string()).collect::<Vec<_>>();
+        let comps = comps.into_iter().map(|c| lumen::export::fold_case(c.trim_end_matches(['.', ' ']))).collect::<Vec<_>>();
         if comps.iter().any(|c| c.is_empty()) {
             return Err(bad(format!("output key '{key}' has a component that is empty after normalization")));
+        }
+        if let Some(c) = comps.iter().find(|c| is_reserved_windows_name(c)) {
+            return Err(bad(format!("output key '{key}' uses the reserved Windows name '{c}'")));
         }
         // The scripts folder of a key is where its export writes; two keys conflict when one
         // scripts folder contains the other, while plain siblings stay allowed.
         let mut script_path = comps.clone();
-        script_path.push("scripts".into());
+        script_path.push(lumen::export::fold_case("scripts"));
         if let Some(prev) = accepted.iter().find(|(c, _, _)| *c == script_path) {
             return Err(bad(format!("duplicate output key '{key}' (line {})", prev.1)));
         }
