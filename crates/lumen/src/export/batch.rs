@@ -5,6 +5,7 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -108,6 +109,21 @@ enum Prescan {
     Failed(String, Duration),
 }
 
+/// Converts a panic from one input phase to an error before taking any scheduling locks.
+fn guard_phase<T>(input: &Path, phase: &'static str, f: impl FnOnce() -> T) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(test)]
+        shard_tests::panic_if_armed(input, phase);
+        f()
+    }))
+    .map_err(|payload| {
+        let message = payload.downcast_ref::<String>().map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("<non-string panic payload>");
+        format!("{}: {phase} panicked: {message}", input.display())
+    })
+}
+
 /// One SWF read, parsed and weighted, owned by the worker that exports it.
 struct LoadedSwf {
     swf: Swf,
@@ -207,6 +223,8 @@ struct ShardState {
     remaining: usize,
     files: usize,
     errors: Vec<String>,
+    /// The first panic of a shard or of the AS1/2 write, reported instead of the outcome.
+    failed: Option<String>,
     /// Set only when the SWF has AS1/2 scripts; written by the task that finishes last.
     as2_swf: Option<Swf>,
     method_bodies: usize,
@@ -351,17 +369,9 @@ pub fn batch(pool: &BigStackPool, inputs: &[BatchInput], output_root: &Path, deo
         let results = pool.install(|| {
             inputs
                 .iter()
-                .map(|inp| match load_swf(&inp.input) {
-                    Ok(loaded) => {
-                        let (method_bodies, bytecode_bytes) = (loaded.method_bodies, loaded.bytecode_bytes);
-                        BatchItemResult {
-                            method_bodies,
-                            bytecode_bytes,
-                            elapsed: wall.elapsed(),
-                            outcome: Ok(export_loaded(loaded, &inp.key, output_root, deobfuscate)),
-                        }
-                    }
-                    Err(e) => BatchItemResult { method_bodies: 0, bytecode_bytes: 0, elapsed: wall.elapsed(), outcome: Err(e) },
+                .map(|inp| {
+                    let (method_bodies, bytecode_bytes, outcome) = export_input(inp, output_root, deobfuscate);
+                    BatchItemResult { method_bodies, bytecode_bytes, elapsed: wall.elapsed(), outcome }
                 })
                 .collect::<Vec<_>>()
         });
@@ -375,7 +385,7 @@ pub fn batch(pool: &BigStackPool, inputs: &[BatchInput], output_root: &Path, deo
     let scanned: Vec<Prescan> = pool.install(|| {
         inputs
             .par_iter()
-            .map(|inp| match load_swf(&inp.input) {
+            .map(|inp| match load_guarded(&inp.input, "prescan") {
                 Ok(l) => Prescan::Ok(ScannedMeta { method_bodies: l.method_bodies, bytecode_bytes: l.bytecode_bytes }),
                 Err(e) => Prescan::Failed(e, prescan_started.elapsed()),
             })
@@ -436,67 +446,89 @@ pub fn batch(pool: &BigStackPool, inputs: &[BatchInput], output_root: &Path, deo
         while let Some(work) = pop_work(&sched, max_active_heavy) {
             let _abort = AbortOnPanic(&sched);
             match work {
-                Work::Whole(i) => match load_swf(&inputs[i].input) {
-                    Ok(loaded) => {
-                        let (method_bodies, bytecode_bytes) = (loaded.method_bodies, loaded.bytecode_bytes);
-                        record(i, method_bodies, bytecode_bytes, Ok(export_loaded(loaded, &inputs[i].key, output_root, deobfuscate)));
-                    }
-                    Err(e) => record(i, 0, 0, Err(e)),
-                },
+                Work::Whole(i) => {
+                    let (method_bodies, bytecode_bytes, outcome) = export_input(&inputs[i], output_root, deobfuscate);
+                    record(i, method_bodies, bytecode_bytes, outcome);
+                }
                 Work::PrepareHeavy(i, admitted) => {
                     let mut guard = PrepareGuard { sched: &sched, bytes: admitted, committed: false };
-                    match load_swf(&inputs[i].input) {
+                    let path = &inputs[i].input;
+                    match load_guarded(path, "load") {
                         // The release of the admission happens when `guard` drops.
                         Err(e) => record(i, 0, 0, Err(e)),
-                        Ok(loaded) => match prepare(loaded, deobfuscate) {
-                            Err(loaded) => {
-                                // An ambiguous ABC: serial export, outside the heavy budget.
-                                drop(guard);
-                                let (method_bodies, bytecode_bytes) = (loaded.method_bodies, loaded.bytecode_bytes);
-                                record(i, method_bodies, bytecode_bytes, Ok(export_loaded(loaded, &inputs[i].key, output_root, deobfuscate)));
-                            }
-                            Ok(plan) => {
-                                let PreparedPlan { prepared, mut packs, as2_swf, method_bodies, bytecode_bytes } = plan;
-                                let target = output_root.join(&inputs[i].key);
-                                precreate_script_dirs(&target, &packs);
-                                if packs.is_empty() {
-                                    drop(prepared);
-                                    let (files, errors) = as2_swf.map_or((0, Vec::new()), |swf| write_as2_scripts(&swf, &target, deobfuscate));
-                                    record(i, method_bodies, bytecode_bytes, Ok(BatchOutcome::new(files, errors)));
-                                } else {
-                                    packs.sort_by(|a, b| b.weight.cmp(&a.weight).then(a.order.cmp(&b.order)));
-                                    let mut tasks: Vec<PackTask> = Vec::with_capacity(packs.len().div_ceil(PACKS_PER_MICRO_BATCH));
-                                    let mut rest = packs.into_iter();
-                                    loop {
-                                        let chunk: Vec<PackPlan> = rest.by_ref().take(PACKS_PER_MICRO_BATCH).collect();
-                                        if chunk.is_empty() {
-                                            break;
+                        Ok(loaded) => {
+                            let (method_bodies, bytecode_bytes) = (loaded.method_bodies, loaded.bytecode_bytes);
+                            // `prepare` covers the index build and the pack weighting, so a
+                            // panic anywhere in it is contained and the guard still returns
+                            // the admission.
+                            match guard_phase(path, "prepare", move || prepare(loaded, deobfuscate)) {
+                                Err(e) => record(i, method_bodies, bytecode_bytes, Err(e)),
+                                Ok(Err(loaded)) => {
+                                    // An ambiguous ABC: serial export, outside the heavy budget.
+                                    // The admission is returned before that export starts.
+                                    drop(guard);
+                                    let outcome = guard_phase(path, "export", move || export_loaded(loaded, &inputs[i].key, output_root, deobfuscate));
+                                    record(i, method_bodies, bytecode_bytes, outcome);
+                                }
+                                Ok(Ok(plan)) => {
+                                    let PreparedPlan { prepared, mut packs, as2_swf, method_bodies, bytecode_bytes } = plan;
+                                    let target = output_root.join(&inputs[i].key);
+                                    precreate_script_dirs(&target, &packs);
+                                    if packs.is_empty() {
+                                        // No pack to shard: the AS1/2 write is the input's whole
+                                        // export, and its panic fails the input.
+                                        let outcome = write_sharded_as2(path, as2_swf, &target, deobfuscate)
+                                            .map(|(files, errors)| BatchOutcome::new(files, errors));
+                                        drop(prepared);
+                                        record(i, method_bodies, bytecode_bytes, outcome);
+                                    } else {
+                                        packs.sort_by(|a, b| b.weight.cmp(&a.weight).then(a.order.cmp(&b.order)));
+                                        let mut tasks: Vec<PackTask> = Vec::with_capacity(packs.len().div_ceil(PACKS_PER_MICRO_BATCH));
+                                        let mut rest = packs.into_iter();
+                                        loop {
+                                            let chunk: Vec<PackPlan> = rest.by_ref().take(PACKS_PER_MICRO_BATCH).collect();
+                                            if chunk.is_empty() {
+                                                break;
+                                            }
+                                            let weight = chunk.iter().map(|p| p.weight).sum();
+                                            tasks.push(PackTask { index: i, prepared: prepared.clone(), chunk, weight, chunk_idx: tasks.len() });
                                         }
-                                        let weight = chunk.iter().map(|p| p.weight).sum();
-                                        tasks.push(PackTask { index: i, prepared: prepared.clone(), chunk, weight, chunk_idx: tasks.len() });
+                                        drop(prepared);
+                                        merges.lock().unwrap_or_else(PoisonError::into_inner)[i] =
+                                            Some(ShardState { remaining: tasks.len(), files: 0, errors: Vec::new(), failed: None, as2_swf, method_bodies, bytecode_bytes, admitted_bytes: admitted });
+                                        // Publication is not a caught phase: a panic here is a
+                                        // scheduler invariant violation, and the guard returns
+                                        // the admission only if it never commits.
+                                        guard.commit(tasks);
                                     }
-                                    drop(prepared);
-                                    merges.lock().unwrap_or_else(PoisonError::into_inner)[i] =
-                                        Some(ShardState { remaining: tasks.len(), files: 0, errors: Vec::new(), as2_swf, method_bodies, bytecode_bytes, admitted_bytes: admitted });
-                                    guard.commit(tasks);
                                 }
                             }
-                        },
+                        }
                     }
                 }
                 Work::Packs(task) => {
                     let PackTask { index, prepared, chunk, .. } = task;
                     let target = output_root.join(&inputs[index].key);
-                    let (files, errors) = render_and_write_packs(&prepared, &chunk, &target.join(Kind::Scripts.dir()), deobfuscate);
+                    let path = &inputs[index].input;
+                    let written = guard_phase(path, "render", || render_and_write_packs(&prepared, &chunk, &target.join(Kind::Scripts.dir()), deobfuscate));
                     // The shared owner is released before the SWF can count as finished, and
                     // so before its admission is returned.
                     drop(chunk);
                     drop(prepared);
+                    // A failed micro-batch still counts down: the last task reports the failure
+                    // and returns the admission exactly once.
                     let done = {
                         let mut guard = merges.lock().unwrap_or_else(PoisonError::into_inner);
                         let st = guard[index].as_mut().expect("shard state");
-                        st.files += files;
-                        st.errors.extend(errors);
+                        match written {
+                            Ok((files, errors)) => {
+                                st.files += files;
+                                st.errors.extend(errors);
+                            }
+                            Err(e) => {
+                                st.failed.get_or_insert(e);
+                            }
+                        }
                         st.remaining -= 1;
                         if st.remaining == 0 {
                             guard[index].take()
@@ -504,21 +536,68 @@ pub fn batch(pool: &BigStackPool, inputs: &[BatchInput], output_root: &Path, deo
                             None
                         }
                     };
-                    let Some(mut st) = done else { continue };
-                    if let Some(swf) = st.as2_swf.take() {
-                        let (files, errors) = write_as2_scripts(&swf, &target, deobfuscate);
-                        st.files += files;
-                        st.errors.extend(errors);
-                    }
-                    record(index, st.method_bodies, st.bytecode_bytes, Ok(BatchOutcome::new(st.files, st.errors)));
-                    release_heavy(&sched, st.admitted_bytes, false);
+                    let Some(st) = done else { continue };
+                    let ShardState { mut files, mut errors, failed, as2_swf, method_bodies, bytecode_bytes, admitted_bytes, .. } = st;
+                    // One settlement for the finishing task: a failed shard, a failed AS1/2
+                    // write and a clean run all report once and return the admission once.
+                    // Both arms consume the retained SWF, so it is dropped before the admission
+                    // returns and the next admitted heavy SWF never overlaps its owner.
+                    let outcome = match (failed, as2_swf) {
+                        (Some(e), _) => Err(e),
+                        (None, as2_swf) => {
+                            match write_sharded_as2(path, as2_swf, &target, deobfuscate) {
+                                Ok((n, mut e)) => {
+                                    files += n;
+                                    errors.append(&mut e);
+                                    Ok(BatchOutcome::new(files, errors))
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                    };
+                    record(index, method_bodies, bytecode_bytes, outcome);
+                    release_heavy(&sched, admitted_bytes, false);
                 }
             }
         }
     });
     let export = export_started.elapsed();
 
-    BatchStats { prescan, export, wall: wall.elapsed(), results: results.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter().flatten().collect() }
+    // Keep one result per input even if a bookkeeping bug missed a slot.
+    let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let results = results
+        .into_iter()
+        .enumerate()
+        .map(|(i, slot)| {
+            slot.unwrap_or_else(|| BatchItemResult {
+                method_bodies: 0,
+                bytecode_bytes: 0,
+                elapsed: prescan_started.elapsed(),
+                outcome: Err(format!("{}: batch did not record a result for this input", inputs[i].input.display())),
+            })
+        })
+        .collect();
+    BatchStats { prescan, export, wall: wall.elapsed(), results }
+}
+
+/// Reads and parses one SWF under the load-phase panic boundary, so a broken input is one
+/// error instead of an unwind through the caller. `phase` names the caller's stage, so the
+/// prescan and the scheduled load of the same input are distinct and separately testable.
+fn load_guarded(path: &Path, phase: &'static str) -> Result<LoadedSwf, String> {
+    guard_phase(path, phase, || load_swf(path)).and_then(|loaded| loaded)
+}
+
+/// Exports one input along the serial path, reporting the weights captured at load and the
+/// panic of either phase as an error instead of unwinding through the caller.
+fn export_input(inp: &BatchInput, output_root: &Path, deobfuscate: bool) -> (usize, u64, Result<BatchOutcome, String>) {
+    match load_guarded(&inp.input, "load") {
+        Ok(loaded) => {
+            let (method_bodies, bytecode_bytes) = (loaded.method_bodies, loaded.bytecode_bytes);
+            let outcome = guard_phase(&inp.input, "export", move || export_loaded(loaded, &inp.key, output_root, deobfuscate));
+            (method_bodies, bytecode_bytes, outcome)
+        }
+        Err(e) => (0, 0, Err(e)),
+    }
 }
 
 /// Exports one unsharded SWF into `<output_root>/<key>/` along the serial exporter's path,
@@ -530,10 +609,12 @@ fn export_loaded(loaded: LoadedSwf, key: &str, output_root: &Path, deobfuscate: 
     BatchOutcome::new(files, errors)
 }
 
-/// Writes the AS1/2 scripts of a sharded SWF; runs after every pack is on disk, so a colliding
-/// path keeps the last written value.
-fn write_as2_scripts(swf: &Swf, target: &Path, deobfuscate: bool) -> (usize, Vec<String>) {
-    Exporter::with_deobfuscate(swf, deobfuscate).write_as2_scripts(target)
+/// Writes AS1/2 scripts after the AS3 packs, preserving their order on colliding paths.
+fn write_sharded_as2(input: &Path, swf: Option<Swf>, target: &Path, deobfuscate: bool) -> Result<(usize, Vec<String>), String> {
+    match swf {
+        Some(swf) => guard_phase(input, "as2", move || Exporter::with_deobfuscate(&swf, deobfuscate).write_as2_scripts(target)),
+        None => Ok((0, Vec::new())),
+    }
 }
 
 /// Creates the script directories of a sharded SWF in the serial pack order, so the spelling
@@ -697,6 +778,20 @@ fn pack_weight(abc: &Abc, script: usize, traits: &[usize]) -> u64 {
 #[cfg(test)]
 mod shard_tests {
     use super::*;
+
+    // Each input path belongs to one test, even when worker threads hit the same phase.
+    static PANICS: std::sync::LazyLock<Mutex<HashSet<(PathBuf, &'static str)>>> = std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
+    fn arm_panic(input: &Path, phase: &'static str) {
+        PANICS.lock().unwrap().insert((input.to_path_buf(), phase));
+    }
+
+    pub(super) fn panic_if_armed(input: &Path, phase: &'static str) {
+        let armed = PANICS.lock().unwrap().remove(&(input.to_path_buf(), phase));
+        if armed {
+            panic!("injected {phase} panic");
+        }
+    }
     use crate::abc::pool::{mn, ns, str_id};
     use crate::abc::{Class, Instance, MethodBody, MethodInfo, Multiname, Script, Trait, TraitData};
     use super::parse_abc_tags;
@@ -828,5 +923,210 @@ mod shard_tests {
         let abcs = parse_abc_tags(&swf);
         let item = LoadedSwf { swf, abcs, method_bodies: bodies, bytecode_bytes: 1000 };
         assert!(prepare(item, false).is_err(), "an ambiguous ABC keeps the whole SWF serial");
+    }
+
+    /// One self-contained SWF with a synthesized ABC; `unreferenced_code` adds three method
+    /// bodies no trait reaches, so they count toward the admission budget but are never
+    /// rendered and never weighted.
+    fn write_swf(dir: &Path, name: &str, classes: usize, methods: usize, unreferenced_code: usize) -> PathBuf {
+        let mut abc = synth_abc(0, classes, methods, &[]);
+        for _ in 0..3 {
+            let m = abc.methods.len();
+            abc.methods.push(MethodInfo { param_types: vec![], return_type: 0, name: 0, flags: 0, optional: vec![], param_names: vec![] });
+            abc.bodies.push(MethodBody { method: m, max_stack: 1, max_regs: 1, init_scope_depth: 0, max_scope_depth: 1, code: vec![0x47; unreferenced_code], exceptions: vec![], traits: vec![] });
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(b"abc0");
+        body.push(0);
+        body.extend_from_slice(&abc.to_bytes());
+        let mut swf = Swf::new(
+            10,
+            crate::types::Rect { x_min: 0, x_max: 0, y_min: 0, y_max: 0 },
+            24.0,
+            1,
+            vec![crate::tags::Tag::new(crate::tags::code::SHOW_FRAME, vec![]), crate::tags::Tag::new(crate::tags::code::END, vec![])],
+        );
+        let actions = crate::action::asm::parse_pcode("Push 42
+Trace", 10).unwrap().to_bytes();
+        swf.insert_tag(&[0], crate::tags::Tag::new(crate::tags::code::DO_ACTION, actions)).unwrap();
+        let at = swf.timeline.tags.iter().position(|t| t.code == crate::tags::code::END).unwrap();
+        swf.insert_tag(&[at], crate::tags::Tag::new(crate::tags::code::DO_ABC2, body)).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, swf.save(&crate::SaveOptions { compression: crate::Compression::None, encrypt: false }).unwrap()).unwrap();
+        path
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("lumen-batch-unit-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// Runs one batch with a wall-clock bound, so a leaked admission shows up as a failed test
+    /// instead of a hung suite.
+    fn run_bounded(threads: usize, inputs: &[BatchInput], root: &Path) -> BatchStats {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pool = BigStackPool::new(threads, 8 << 20).unwrap();
+        let inputs = inputs.to_vec();
+        let root = root.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(batch(&pool, &inputs, &root, false));
+        });
+        rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| panic!("batch did not finish within 60s: a worker is blocked"))
+    }
+
+    fn error_of<'a>(stats: &'a BatchStats, i: usize) -> &'a str {
+        stats.results[i].outcome.as_ref().err().map(String::as_str).unwrap_or_else(|| panic!("input {i} was expected to fail"))
+    }
+
+    fn files_of(stats: &BatchStats, i: usize) -> usize {
+        stats.results[i].outcome.as_ref().unwrap_or_else(|e| panic!("input {i} was expected to export: {e}")).files
+    }
+
+    /// 561 bodies: above `PACK_SHARD_MIN_BODIES`, so it takes the sharded heavy path.
+    fn write_heavy(dir: &Path, name: &str) -> PathBuf {
+        write_swf(dir, name, 40, 12, 0)
+    }
+
+    /// 13 bodies: the whole-SWF serial path.
+    fn write_light(dir: &Path, name: &str) -> PathBuf {
+        write_swf(dir, name, 3, 2, 0)
+    }
+
+    #[test]
+    fn a_single_worker_reports_input_panics_in_place_and_recovers() {
+        let root = temp_root("one-worker-panic");
+        let a = write_light(&root, "a.swf");
+        let load_boom = write_light(&root, "load-boom.swf");
+        let export_boom = write_light(&root, "export-boom.swf");
+        let d = write_light(&root, "d.swf");
+        let inputs = [
+            BatchInput { input: a, key: "a".into() },
+            BatchInput { input: load_boom.clone(), key: "load-boom".into() },
+            BatchInput { input: export_boom.clone(), key: "export-boom".into() },
+            BatchInput { input: d, key: "d".into() },
+        ];
+        arm_panic(&load_boom, "load");
+        arm_panic(&export_boom, "export");
+        let stats = run_bounded(1, &inputs, &root.join("out"));
+        assert_eq!(stats.results.len(), inputs.len(), "one slot per input");
+        let e = error_of(&stats, 1);
+        assert!(e.contains("load panicked"), "{e}");
+        assert!(e.contains(&load_boom.display().to_string()), "{e}");
+        let e = error_of(&stats, 2);
+        assert!(e.contains("export panicked"), "{e}");
+        assert!(e.contains(&export_boom.display().to_string()), "{e}");
+        // The ordered single pass keeps going: both neighbours of a panic exported.
+        assert!(files_of(&stats, 0) > 0);
+        assert!(files_of(&stats, 3) > 0);
+        assert!(stats.results[0].elapsed <= stats.results[3].elapsed, "elapsed stays cumulative");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn parallel_prescan_and_whole_panics_stay_per_input() {
+        let root = temp_root("prescan-panic");
+        let a = write_light(&root, "a.swf");
+        let scan_boom = write_light(&root, "scan-boom.swf");
+        let c = write_light(&root, "c.swf");
+        let whole_boom = write_light(&root, "whole-boom.swf");
+        let inputs = [
+            BatchInput { input: a, key: "a".into() },
+            BatchInput { input: scan_boom.clone(), key: "scan-boom".into() },
+            BatchInput { input: c, key: "c".into() },
+            BatchInput { input: whole_boom.clone(), key: "whole-boom".into() },
+        ];
+        arm_panic(&scan_boom, "prescan");
+        arm_panic(&whole_boom, "export");
+        let stats = run_bounded(4, &inputs, &root.join("out"));
+        assert_eq!(stats.results.len(), inputs.len());
+        let e = error_of(&stats, 1);
+        assert!(e.contains("prescan panicked"), "{e}");
+        assert_eq!(stats.results[1].method_bodies, 0, "a prescan failure carries no weights");
+        let e = error_of(&stats, 3);
+        assert!(e.contains("export panicked"), "{e}");
+        assert!(stats.results[3].method_bodies > 0, "a whole export failure keeps the load weights");
+        assert!(files_of(&stats, 0) > 0);
+        assert!(files_of(&stats, 2) > 0);
+        assert!(!root.join("out").join("scan-boom").exists(), "the failed input wrote nothing");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A heavy input whose admission exceeds the budget together with any other: two such
+    /// inputs can never be in flight at once, so a leaked admission deadlocks the batch.
+    fn write_over_budget_heavy(dir: &Path, name: &str) -> PathBuf {
+        write_swf(dir, name, 40, 12, 600_000)
+    }
+
+    #[test]
+    fn a_heavy_load_panic_returns_the_admission_to_the_next_heavy() {
+        let root = temp_root("heavy-load-panic");
+        let big = write_over_budget_heavy(&root, "big.swf");
+        let next = write_heavy(&root, "next.swf");
+        let inputs = [BatchInput { input: big.clone(), key: "big".into() }, BatchInput { input: next, key: "next".into() }];
+        arm_panic(&big, "load");
+        // Two workers, two heavy slots allowed, but the bytes budget keeps `next` waiting
+        // until `big` returns its admission.
+        let stats = run_bounded(2, &inputs, &root.join("out"));
+        let e = error_of(&stats, 0);
+        assert!(e.contains("load panicked"), "{e}");
+        assert!(files_of(&stats, 1) > 0, "the next heavy ran after the admission returned");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_heavy_prepare_panic_returns_the_admission_to_the_next_heavy() {
+        let root = temp_root("heavy-prepare-panic");
+        let big = write_over_budget_heavy(&root, "big.swf");
+        let next = write_heavy(&root, "next.swf");
+        let inputs = [BatchInput { input: big.clone(), key: "big".into() }, BatchInput { input: next, key: "next".into() }];
+        arm_panic(&big, "prepare");
+        let stats = run_bounded(2, &inputs, &root.join("out"));
+        let e = error_of(&stats, 0);
+        assert!(e.contains("prepare panicked"), "{e}");
+        // The metrics captured at load are kept for the failure.
+        assert!(stats.results[0].method_bodies > PACK_SHARD_MIN_BODIES);
+        assert!(stats.results[0].bytecode_bytes > MAX_ACTIVE_HEAVY_BYTECODE_BYTES);
+        assert!(files_of(&stats, 1) > 0);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_failed_shard_reports_once_and_returns_the_admission() {
+        let root = temp_root("shard-panic");
+        let big = write_over_budget_heavy(&root, "big.swf");
+        let next = write_heavy(&root, "next.swf");
+        let inputs = [BatchInput { input: big.clone(), key: "big".into() }, BatchInput { input: next, key: "next".into() }];
+        // One micro-batch panics; the rest of the SWF's packs still run and count down, and
+        // the last one settles the input exactly once.
+        arm_panic(&big, "render");
+        let stats = run_bounded(2, &inputs, &root.join("out"));
+        let e = error_of(&stats, 0);
+        assert!(e.contains("render panicked"), "{e}");
+        assert!(stats.results[0].method_bodies > PACK_SHARD_MIN_BODIES, "the failure keeps the load metrics");
+        assert!(files_of(&stats, 1) > 0, "the next heavy ran after the admission returned");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_final_as2_panic_fails_the_input_once_and_the_batch_continues() {
+        let root = temp_root("as2-panic");
+        let heavy = write_over_budget_heavy(&root, "heavy-as2.swf");
+        let next = write_heavy(&root, "next.swf");
+        let inputs = [BatchInput { input: heavy.clone(), key: "heavy".into() }, BatchInput { input: next, key: "next".into() }];
+        // The AS1/2 write runs on the task that finishes the sharded SWF; its panic fails the
+        // input and still returns that task's admission.
+        arm_panic(&heavy, "as2");
+        let stats = run_bounded(4, &inputs, &root.join("out"));
+        let e = error_of(&stats, 0);
+        assert!(e.contains("as2 panicked"), "{e}");
+        assert!(e.contains(&heavy.display().to_string()), "{e}");
+        assert!(files_of(&stats, 1) > 0, "the batch continued after the AS1/2 panic");
+        // The packs of the broken SWF were still streamed before the AS1/2 phase ran.
+        let scripts = root.join("out").join("heavy").join(Kind::Scripts.dir());
+        assert!(std::fs::read_dir(&scripts).map(|d| d.count() > 0).unwrap_or(false), "packs were written before the AS1/2 phase");
+        std::fs::remove_dir_all(&root).ok();
     }
 }
