@@ -40,3 +40,66 @@ fn batch_pack_export_follows_the_deobfuscate_flag() {
     assert!(plain.contains("FAIL"), "the plain export should keep both branches:\n{plain}");
     assert!(!deobfuscated.contains("FAIL") && deobfuscated.contains("\"OK\""), "the flagged export should drop the constant condition:\n{deobfuscated}");
 }
+
+/// A minimal AS1/2 movie whose only script is a constant condition the deobfuscator folds.
+fn as2_flag_dependent_swf() -> lumen::Swf {
+    use lumen::action::compile::{compile, Target};
+    let bytes = compile("if(1!=5){trace(\"OK\");} else {trace(\"FAIL\");}", 10, Target::Actions, &[], None).unwrap().actions.to_bytes();
+    lumen::Swf::new(
+        10,
+        lumen::types::Rect { x_min: 0, x_max: 0, y_min: 0, y_max: 0 },
+        24.0,
+        1,
+        vec![
+            lumen::tags::Tag::new(lumen::tags::code::DO_ACTION, bytes),
+            lumen::tags::Tag::new(lumen::tags::code::SHOW_FRAME, vec![]),
+            lumen::tags::Tag::new(lumen::tags::code::END, vec![]),
+        ],
+    )
+}
+
+/// The AS1/2 CLI p-code path reads its record through `Source::actions_with`, the only way the
+/// flag reaches it: the plain read keeps both branches, the flagged one folds the condition.
+#[test]
+fn as2_actions_with_pcode_follows_the_deobfuscate_flag() {
+    let swf = as2_flag_dependent_swf();
+    let sources = lumen::action::scripts::export_paths(&lumen::action::scripts::tree(&swf));
+    let src = sources.first().expect("the movie has one DoAction script").1.clone();
+    let plain = lumen::action::pcode::to_pcode(&src.actions_with(&swf, false));
+    let deobfuscated = lumen::action::pcode::to_pcode(&src.actions_with(&swf, true));
+    assert!(plain.contains("Push \"FAIL\""), "the plain p-code should keep both branches:\n{plain}");
+    assert!(deobfuscated.contains("Push \"OK\"") && !deobfuscated.contains("Push \"FAIL\""), "the flagged p-code should drop the constant condition:\n{deobfuscated}");
+    assert_ne!(plain, deobfuscated, "the flag must change the AS1/2 p-code");
+}
+
+/// A minimal AS3 ABC whose only method folds a constant condition when traps are removed.
+fn as3_flag_dependent_abc() -> lumen::abc::Abc {
+    use lumen::abc::{asm::assemble_method, pcode::method_pcode, Abc, MethodBody, MethodInfo, Script};
+    let mut abc = Abc::parse(&Abc::empty().to_bytes()).unwrap();
+    abc.methods.push(MethodInfo { param_types: vec![], return_type: 0, name: 0, flags: 0, optional: vec![], param_names: vec![] });
+    abc.bodies.push(MethodBody { method: 0, max_stack: 2, max_regs: 1, init_scope_depth: 0, max_scope_depth: 1, code: vec![0x47], exceptions: vec![], traits: vec![] });
+    abc.body_of = vec![Some(0)];
+    abc.scripts.push(Script { init: 0, traits: vec![] });
+    let text = method_pcode(&abc, 0).replace(
+        "returnvoid",
+        "getlocal0\npushscope\npushtrue\niftrue done\npushstring \"unreachable\"\npop\ndone:\nreturnvoid",
+    );
+    assemble_method(&mut abc, 0, None, &text).unwrap();
+    abc
+}
+
+/// The AS3 `pcode` path of the CLI reads through `entry_pcode_with`, the only way the flag
+/// reaches ABC p-code: the plain read keeps the trap, the flagged one removes it.
+#[test]
+fn as3_entry_pcode_with_follows_the_deobfuscate_flag() {
+    let abc = as3_flag_dependent_abc();
+    let e = lumen::abc::scripts::entries(&abc)
+        .into_iter()
+        .find(|e| e.trait_index.is_none())
+        .expect("the script has its own pack entry");
+    let plain = lumen::abc::scripts::entry_pcode_with(&abc, &e, false);
+    let deobfuscated = lumen::abc::scripts::entry_pcode_with(&abc, &e, true);
+    assert!(plain.contains("pushstring \"unreachable\"") && plain.contains("iftrue"), "the plain p-code keeps the trap:\n{plain}");
+    assert!(!deobfuscated.contains("unreachable") && !deobfuscated.contains("iftrue"), "the flagged p-code removes the trap:\n{deobfuscated}");
+    assert_ne!(plain, deobfuscated, "the flag must change the AS3 p-code");
+}

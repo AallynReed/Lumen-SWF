@@ -70,3 +70,102 @@ fn export_batch_rejects_bad_keys_before_scheduling() {
     assert!(!root.join("out").exists(), "validation happens before scheduling");
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// A minimal AS1/2 movie with one constant-condition script, the record the `pcode` command
+/// reads for an AS1/2 script name.
+fn as2_flag_dependent_swf() -> lumen::Swf {
+    use lumen::action::compile::{compile, Target};
+    let bytes = compile("if(1!=5){trace(\"OK\");} else {trace(\"FAIL\");}", 10, Target::Actions, &[], None).unwrap().actions.to_bytes();
+    lumen::Swf::new(
+        10,
+        lumen::types::Rect { x_min: 0, x_max: 0, y_min: 0, y_max: 0 },
+        24.0,
+        1,
+        vec![
+            lumen::tags::Tag::new(lumen::tags::code::DO_ACTION, bytes),
+            lumen::tags::Tag::new(lumen::tags::code::SHOW_FRAME, vec![]),
+            lumen::tags::Tag::new(lumen::tags::code::END, vec![]),
+        ],
+    )
+}
+
+/// `pcode <as2 name> --deobfuscate` must reach the AS1/2 record: the plain run keeps both
+/// branches of the constant condition, the flagged run folds it.
+#[test]
+fn pcode_as2_respects_the_deobfuscate_flag() {
+    let root = temp_root("pcode-flag");
+    let swf = as2_flag_dependent_swf();
+    let file = root.join("as2_obf.swf");
+    std::fs::write(&file, swf.save(&lumen::SaveOptions { compression: lumen::Compression::None, encrypt: false }).unwrap()).unwrap();
+    let name = lumen::action::scripts::export_paths(&lumen::action::scripts::tree(&swf))
+        .into_iter()
+        .next()
+        .expect("the movie has one DoAction script")
+        .0;
+    let run = |flag: bool| {
+        let mut args: Vec<String> = vec!["pcode".into(), file.to_string_lossy().into_owned(), name.clone()];
+        if flag {
+            args.push("--deobfuscate".into());
+        }
+        cli(&root).args(args).output().unwrap()
+    };
+    let plain = run(false);
+    assert!(plain.status.success(), "{}", String::from_utf8_lossy(&plain.stderr));
+    let plain = String::from_utf8_lossy(&plain.stdout).into_owned();
+    let flagged = run(true);
+    assert!(flagged.status.success(), "{}", String::from_utf8_lossy(&flagged.stderr));
+    let flagged = String::from_utf8_lossy(&flagged.stdout).into_owned();
+    assert!(plain.contains("Push \"FAIL\""), "the plain p-code keeps both branches:\n{plain}");
+    assert!(flagged.contains("Push \"OK\"") && !flagged.contains("Push \"FAIL\""), "the flagged p-code drops the constant condition:\n{flagged}");
+    assert_ne!(plain, flagged, "--deobfuscate must change the AS1/2 p-code");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn pcode_as3_respects_the_deobfuscate_flag() {
+    use lumen::abc::{asm::assemble_method, pcode::method_pcode, Abc, MethodBody, MethodInfo, Script};
+
+    let mut abc = Abc::parse(&Abc::empty().to_bytes()).unwrap();
+    abc.methods.push(MethodInfo { param_types: vec![], return_type: 0, name: 0, flags: 0, optional: vec![], param_names: vec![] });
+    abc.bodies.push(MethodBody { method: 0, max_stack: 2, max_regs: 1, init_scope_depth: 0, max_scope_depth: 1, code: vec![0x47], exceptions: vec![], traits: vec![] });
+    abc.body_of = vec![Some(0)];
+    abc.scripts.push(Script { init: 0, traits: vec![] });
+    let text = method_pcode(&abc, 0).replace(
+        "returnvoid",
+        "getlocal0\npushscope\npushtrue\niftrue done\npushstring \"unreachable\"\npop\ndone:\nreturnvoid",
+    );
+    assemble_method(&mut abc, 0, None, &text).unwrap();
+
+    let mut body = vec![0; 5]; // DoABC2 flags and empty name.
+    body.extend(abc.to_bytes());
+    let swf = lumen::Swf::new(
+        10,
+        lumen::types::Rect { x_min: 0, x_max: 0, y_min: 0, y_max: 0 },
+        24.0,
+        1,
+        vec![
+            lumen::tags::Tag::new(lumen::tags::code::DO_ABC2, body),
+            lumen::tags::Tag::new(lumen::tags::code::SHOW_FRAME, vec![]),
+            lumen::tags::Tag::new(lumen::tags::code::END, vec![]),
+        ],
+    );
+    let root = temp_root("pcode-as3-flag");
+    std::fs::write(root.join("as3_obf.swf"), swf.save(&lumen::SaveOptions { compression: lumen::Compression::None, encrypt: false }).unwrap()).unwrap();
+    for method in [&[][..], &["--method", "script initializer"][..]] {
+        let run = |flag| {
+            let mut cmd = cli(&root);
+            cmd.args(["pcode", "as3_obf.swf", "script_0"]).args(method);
+            if flag {
+                cmd.arg("--deobfuscate");
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let raw = run(false);
+        let deobfuscated = run(true);
+        assert!(raw.contains("pushstring \"unreachable\"") && raw.contains("iftrue"), "{method:?}:\n{raw}");
+        assert!(deobfuscated.contains("returnvoid") && !deobfuscated.contains("unreachable") && !deobfuscated.contains("iftrue"), "{method:?}:\n{deobfuscated}");
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
