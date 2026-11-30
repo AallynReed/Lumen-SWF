@@ -1,6 +1,7 @@
 //! Asset export: images, sounds, binary data, fonts, texts, video streams, and rendered
 //! shapes, morph shapes, frames, sprites and buttons.
 
+pub mod batch;
 pub mod flv;
 pub mod font;
 pub mod image;
@@ -169,8 +170,23 @@ pub struct Exporter<'a> {
 /// The SWF's parsed ABCs with their type index, built on first use.
 struct As3 {
     abcs: Vec<(Vec<usize>, crate::abc::Abc)>,
-    index: Arc<crate::abc::decomp::index::AbcIndex>,
+    /// Built once, on first AS3 decompilation; the batch pre-fills `abcs` and leaves the
+    /// index to the exporting worker.
+    index: OnceLock<Arc<crate::abc::decomp::index::AbcIndex>>,
     swf: crate::abc::decomp::SwfContext,
+}
+
+/// Walks every DoABC tag of the SWF as (tag path, parsed ABC); unparsable ABCs are skipped.
+pub(crate) fn parse_abc_tags(swf: &Swf) -> Vec<(Vec<usize>, crate::abc::Abc)> {
+    let mut abcs = Vec::new();
+    swf.walk(|path, t| {
+        if let Some((data, _)) = crate::abc::tag_abc(t) {
+            if let Ok(abc) = crate::abc::Abc::parse(data) {
+                abcs.push((path.to_vec(), abc));
+            }
+        }
+    });
+    abcs
 }
 
 const BUTTON_FRAMES: [(u8, &str); 4] = [(BUTTON_UP, "1_up"), (BUTTON_OVER, "2_over"), (BUTTON_DOWN, "3_down"), (BUTTON_HIT, "4_hittest")];
@@ -208,19 +224,21 @@ impl<'a> Exporter<'a> {
     }
 
     fn as3(&self) -> &As3 {
-        self.as3.get_or_init(|| {
-            let mut abcs = Vec::new();
-            self.swf.walk(|path, t| {
-                if let Some((data, _)) = crate::abc::tag_abc(t) {
-                    if let Ok(abc) = crate::abc::Abc::parse(data) {
-                        abcs.push((path.to_vec(), abc));
-                    }
-                }
-            });
-            let refs: Vec<&crate::abc::Abc> = abcs.iter().map(|(_, a)| a).collect();
-            let index = crate::abc::decomp::index_for(&refs);
-            As3 { abcs, index, swf: crate::abc::decomp::SwfContext::of(self.swf) }
-        })
+        self.as3.get_or_init(|| As3 { abcs: parse_abc_tags(self.swf), index: OnceLock::new(), swf: crate::abc::decomp::SwfContext::of(self.swf) })
+    }
+
+    /// The SWF's type index, built once from the parsed ABCs on the first AS3 lookup.
+    fn as3_index(&self) -> &Arc<crate::abc::decomp::index::AbcIndex> {
+        self.as3().index.get_or_init(|| crate::abc::decomp::index_for(&self.as3().abcs.iter().map(|(_, a)| a).collect::<Vec<_>>()))
+    }
+
+    /// Builds an exporter over a SWF whose ABC tags were parsed earlier (the batch prescan),
+    /// so the export phase decodes nothing twice. The type index is still built lazily here,
+    /// so `abcs` must not change after this call.
+    pub(crate) fn with_parsed(swf: &'a Swf, abcs: Vec<(Vec<usize>, crate::abc::Abc)>, deobfuscate: bool) -> Exporter<'a> {
+        let mut e = Self::with_deobfuscate(swf, deobfuscate);
+        e.as3.set(As3 { abcs, index: OnceLock::new(), swf: crate::abc::decomp::SwfContext::of(swf) }).ok();
+        e
     }
 
     fn abc_at(&self, path: &[usize]) -> Result<&crate::abc::Abc> {
@@ -258,7 +276,7 @@ impl<'a> Exporter<'a> {
         let as3 = self.as3();
         for (_, abc) in &as3.abcs {
             if let Some((s, c)) = crate::abc::decomp::find_class(abc, class) {
-                return crate::abc::decomp::frame_scripts_with(&as3.index, abc, s, c, &as3.swf, self.cfg());
+                return crate::abc::decomp::frame_scripts_with(self.as3_index(), abc, s, c, &as3.swf, self.cfg());
             }
         }
         Default::default()
@@ -269,7 +287,7 @@ impl<'a> Exporter<'a> {
         let as3 = self.as3();
         for (_, abc) in &as3.abcs {
             if let Some((s, c)) = crate::abc::decomp::find_class(abc, class) {
-                return crate::abc::decomp::accessibility_with(&as3.index, abc, s, c, &as3.swf, self.cfg());
+                return crate::abc::decomp::accessibility_with(self.as3_index(), abc, s, c, &as3.swf, self.cfg());
             }
         }
         Default::default()
@@ -417,6 +435,7 @@ impl<'a> Exporter<'a> {
     pub fn as3_pack_sources(&self, fla: bool, pcode: bool) -> (Vec<(String, String)>, Vec<(String, Vec<u8>)>) {
         let ext = if pcode { ".pcode" } else { ".as" };
         let as3 = self.as3();
+        let index = self.as3_index().clone();
         let embeds = self.as3_embeds(fla);
         let mut out: Vec<(String, String)> = Vec::new();
         let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -426,7 +445,7 @@ impl<'a> Exporter<'a> {
             // cross into the large-stack worker.
             let cfg = crate::abc::decomp::ctx::Config { pcode, file_writer: true, ..self.cfg() };
             let files = crate::abc::decomp::with_big_stack(|| {
-                let mut ctx = crate::abc::decomp::ctx::Ctx::new(abc, cfg).with_index(as3.index.clone());
+                let mut ctx = crate::abc::decomp::ctx::Ctx::new(abc, cfg).with_index(index.clone());
                 ctx.swf_version = as3.swf.version;
                 ctx.doc = as3.swf.doc.clone();
                 ctx.embeds = embeds.clone();
@@ -509,14 +528,14 @@ impl<'a> Exporter<'a> {
     /// Decompiled ActionScript of a script entry of the ABC at `path`.
     pub fn script_source(&self, path: &[usize], e: &crate::abc::scripts::Entry) -> Result<String> {
         let abc = self.abc_at(path)?;
-        Ok(crate::abc::decomp::entry_source_with(&self.as3().index, abc, e, &self.as3().swf, self.cfg()))
+        Ok(crate::abc::decomp::entry_source_with(self.as3_index(), abc, e, &self.as3().swf, self.cfg()))
     }
 
     /// P-code export: the class outline with each method body as p-code.
     pub fn script_pcode(&self, path: &[usize], e: &crate::abc::scripts::Entry) -> Result<String> {
         let abc = self.abc_at(path)?;
         let cfg = crate::abc::decomp::ctx::Config { pcode: true, ..self.cfg() };
-        Ok(crate::abc::decomp::entry_source_with(&self.as3().index, abc, e, &self.as3().swf, cfg))
+        Ok(crate::abc::decomp::entry_source_with(self.as3_index(), abc, e, &self.as3().swf, cfg))
     }
 
     pub fn renderer(&self) -> &Renderer<'a> {

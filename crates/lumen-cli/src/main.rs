@@ -84,6 +84,20 @@ With a Flex SDK (FLEX_HOME, or +flexlib=<sdk>/frameworks) the SDK's flex-config.
         #[arg(long)]
         pcode: bool,
     },
+    /// Export the scripts of every SWF listed in a manifest with one pool of large-stack workers
+    #[command(after_help = "Examples:
+  lumen-swf-cli export-batch manifest.txt outroot
+  lumen-swf-cli export-batch manifest.txt outroot --threads 16")]
+    ExportBatch {
+        /// UTF-8 manifest with one `input[\toutput-key]` per line; inputs are relative to the
+        /// manifest's directory
+        manifest: PathBuf,
+        /// Root directory the output keys are created under
+        output_root: PathBuf,
+        /// Worker threads of the batch pool
+        #[arg(long, default_value_t = 8)]
+        threads: usize,
+    },
     /// Render a character (by id) or a root frame (frame:N, 1-based) to .svg or .png
     #[command(after_help = "Examples:
   lumen-swf-cli render movie.swf 12 shape.svg
@@ -558,6 +572,79 @@ fn save(swf: &Swf, out: &PathBuf) -> Result<()> {
     std::fs::write(out, swf.save(&opts)?).with_context(|| format!("writing {}", out.display()))
 }
 
+/// Parses and validates a batch manifest: every non-empty line is `input[\toutput-key]`, the
+/// input relative to the manifest's directory (absolute paths pass through) and the key a
+/// relative directory under the output root (default: the input's file stem). Empty fields,
+/// unsafe keys, duplicate targets and nested keys are rejected with their line number before
+/// scheduling.
+fn parse_batch_manifest(manifest: &Path) -> Result<Vec<lumen::export::batch::BatchInput>> {
+    let text = std::fs::read_to_string(manifest).with_context(|| format!("reading {}", manifest.display()))?;
+    let dir = manifest.parent().unwrap_or(Path::new("."));
+    let mut inputs = Vec::new();
+    // (normalized components, line, key) of the accepted keys, for duplicate and nesting checks.
+    let mut accepted: Vec<(Vec<String>, usize, String)> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bad = |msg: String| anyhow!("manifest line {}: {msg}", n + 1);
+        let (input, key) = match line.split_once('\t') {
+            Some((i, k)) => (i.trim(), k.trim()),
+            None => (line, ""),
+        };
+        if input.is_empty() {
+            return Err(bad("empty input path".into()));
+        }
+        let input = dir.join(input);
+        let key = if key.is_empty() {
+            input.file_stem().and_then(|s| s.to_str()).ok_or_else(|| bad(format!("input '{}' has no file stem", input.display())))?.to_string()
+        } else {
+            key.to_string()
+        };
+        // Only plain components are accepted: `..`, `.`, absolute and drive-relative keys
+        // (`C:foo`) could escape or alias the output root.
+        let comps: Vec<String> = Path::new(&key)
+            .components()
+            .map(|c| match c {
+                std::path::Component::Normal(s) => Ok(s.to_string_lossy().into_owned()),
+                _ => Err(format!("output key '{key}' must be a relative path of plain components")),
+            })
+            .collect::<Result<_, _>>()
+            .map_err(bad)?;
+        if comps.is_empty() {
+            return Err(bad(format!("output key '{key}' is empty")));
+        }
+        // Normalize keys case-insensitively, with trailing dots and spaces stripped, on every
+        // platform: a manifest is a portable artifact, so the same keys must be accepted or rejected
+        // identically on Windows, macOS (APFS) and a case-sensitive Linux file system, and two keys
+        // must never race for the same physical directory.
+        let comps = comps.into_iter().map(|c| c.to_lowercase().trim_end_matches(['.', ' ']).to_string()).collect::<Vec<_>>();
+        if comps.iter().any(|c| c.is_empty()) {
+            return Err(bad(format!("output key '{key}' has a component that is empty after normalization")));
+        }
+        // The scripts folder of a key is where its export writes; two keys conflict when one
+        // scripts folder contains the other, while plain siblings stay allowed.
+        let mut script_path = comps.clone();
+        script_path.push("scripts".into());
+        if let Some(prev) = accepted.iter().find(|(c, _, _)| *c == script_path) {
+            return Err(bad(format!("duplicate output key '{key}' (line {})", prev.1)));
+        }
+        if let Some((_, prev, other)) = accepted.iter().find(|(c, _, _)| {
+            let (long, short) = if script_path.len() >= c.len() { (&script_path[..], &c[..]) } else { (&c[..], &script_path[..]) };
+            long.starts_with(short)
+        }) {
+            return Err(bad(format!("output key '{key}' overlaps output key '{other}' (line {prev})")));
+        }
+        accepted.push((script_path, n + 1, key.clone()));
+        inputs.push(lumen::export::batch::BatchInput { input, key });
+    }
+    if inputs.is_empty() {
+        return Err(anyhow!("the manifest has no entries"));
+    }
+    Ok(inputs)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
@@ -658,6 +745,32 @@ fn main() -> Result<()> {
             println!("{} files written to {}", written.len(), outdir.display());
             for e in &errors {
                 eprintln!("error: {e}");
+            }
+        }
+        Cmd::ExportBatch { manifest, output_root, threads } => {
+            let inputs = parse_batch_manifest(&manifest)?;
+            let pool = lumen::abc::decomp::BigStackPool::new(threads.max(1), 32 << 20)?;
+            let stats = lumen::export::batch::batch(&pool, &inputs, &output_root, cli.deobfuscate);
+            println!("prescan {:.1?}, export {:.1?}, wall {:.1?}", stats.prescan, stats.export, stats.wall);
+            let mut failed = 0;
+            for (input, r) in inputs.iter().zip(&stats.results) {
+                match &r.outcome {
+                    Ok(o) => {
+                        for e in &o.errors {
+                            eprintln!("error: {}: {e}", input.input.display());
+                        }
+                        failed += usize::from(!o.errors.is_empty());
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        failed += 1;
+                    }
+                }
+            }
+            let files: usize = stats.results.iter().map(|r| r.outcome.as_ref().ok().map_or(0, |o| o.files)).sum();
+            println!("{} of {} inputs exported, {} files", inputs.len() - failed, inputs.len(), files);
+            if failed > 0 {
+                return Err(anyhow!("{failed} inputs failed"));
             }
         }
         Cmd::Render { file, what, out, zoom } => {

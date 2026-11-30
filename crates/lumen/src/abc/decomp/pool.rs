@@ -41,4 +41,13 @@ impl BigStackPool {
     {
         self.pool.install(f)
     }
+
+    /// Runs `f` on every worker of the pool, blocking until all of them have returned
+    /// (crate-private: the batch scheduler gives each worker a task loop).
+    pub(crate) fn broadcast<F>(&self, f: F)
+    where
+        F: Fn(rayon::BroadcastContext<'_>) + Sync,
+    {
+        self.pool.broadcast(f);
+    }
 }
