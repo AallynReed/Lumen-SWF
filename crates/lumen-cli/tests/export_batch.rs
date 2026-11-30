@@ -71,6 +71,29 @@ fn export_batch_rejects_bad_keys_before_scheduling() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// A manifest saved on Windows: a UTF-8 BOM, CRLF endings, and a relative input with an explicit
+/// key on the first line. The BOM belongs to the file, not to that input path, and stripping it
+/// must not shift the line numbers the validation errors report.
+#[test]
+fn export_batch_accepts_a_bom_and_crlf_manifest() {
+    let root = temp_root("bom");
+    std::fs::write(root.join("bom.swf"), as2_flag_dependent_swf().save(&lumen::SaveOptions { compression: lumen::Compression::None, encrypt: false }).unwrap()).unwrap();
+    let out = root.join("out");
+    std::fs::write(root.join("manifest.txt"), "\u{feff}bom.swf\tbom-key\r\n").unwrap();
+    let run = cli(&root).args(["export-batch", "manifest.txt", out.to_str().unwrap()]).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let scripts = out.join("bom-key").join("scripts");
+    assert!(scripts.is_dir(), "the explicit key receives the scripts folder");
+    assert!(std::fs::read_dir(&scripts).unwrap().next().is_some(), "the AS1/2 script was written under the key");
+    // The BOM is dropped before `lines`, so the second line is still line 2.
+    std::fs::write(root.join("bad.txt"), "\u{feff}bom.swf\tok\r\nbom.swf\t..\r\n").unwrap();
+    let run = cli(&root).args(["export-batch", "bad.txt", out.to_str().unwrap()]).output().unwrap();
+    assert!(!run.status.success(), "a `..` key is rejected");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("line 2"), "the BOM must not shift line numbers: {stderr}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// A minimal AS1/2 movie with one constant-condition script, the record the `pcode` command
 /// reads for an AS1/2 script name.
 fn as2_flag_dependent_swf() -> lumen::Swf {

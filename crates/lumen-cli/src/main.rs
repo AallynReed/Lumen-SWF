@@ -579,6 +579,9 @@ fn save(swf: &Swf, out: &PathBuf) -> Result<()> {
 /// scheduling.
 fn parse_batch_manifest(manifest: &Path) -> Result<Vec<lumen::export::batch::BatchInput>> {
     let text = std::fs::read_to_string(manifest).with_context(|| format!("reading {}", manifest.display()))?;
+    // An editor on Windows may save the manifest with a UTF-8 BOM. It is not part of the first
+    // line's input, and dropping it before `lines` keeps every line number as written.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text.as_str());
     let dir = manifest.parent().unwrap_or(Path::new("."));
     let mut inputs = Vec::new();
     // (normalized components, line, key) of the accepted keys, for duplicate and nesting checks.
