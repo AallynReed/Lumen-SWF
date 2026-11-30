@@ -560,7 +560,6 @@ fn save(swf: &Swf, out: &PathBuf) -> Result<()> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    lumen::set_auto_deobfuscate(cli.deobfuscate);
     match cli.cmd {
         Cmd::Mxmlc { args } => {
             let (opts, output, configs) = mxmlc_options(&args)?;
@@ -655,7 +654,7 @@ fn main() -> Result<()> {
                 kinds.iter().map(|k| Kind::parse(k).ok_or_else(|| anyhow!("unknown kind '{k}'"))).collect::<Result<_>>()?
             };
             let opts = Options { png_only: png, wav_only: wav, shapes_png, frames_svg, texts_svg, zoom, scripts_pcode: pcode };
-            let (written, errors) = Exporter::new(&swf).write_all(&outdir, &kinds, opts);
+            let (written, errors) = Exporter::with_deobfuscate(&swf, cli.deobfuscate).write_all(&outdir, &kinds, opts);
             println!("{} files written to {}", written.len(), outdir.display());
             for e in &errors {
                 eprintln!("error: {e}");
@@ -735,11 +734,12 @@ fn main() -> Result<()> {
             let refs: Vec<&lumen::abc::Abc> = all.iter().map(|(_, a)| a).collect();
             let index = lumen::abc::decomp::index_for(&refs);
             let ctx = lumen::abc::decomp::SwfContext::of(&swf);
+            let cfg = lumen::abc::decomp::ctx::Config { deobfuscate: cli.deobfuscate, ..Default::default() };
             let mut found = false;
             for (_, abc) in &all {
                 for e in lumen::abc::scripts::entries(abc) {
                     if e.full_name() == name {
-                        print!("{}", lumen::abc::decomp::entry_source(&index, abc, &e, &ctx));
+                        print!("{}", lumen::abc::decomp::entry_source_with(&index, abc, &e, &ctx, cfg.clone()));
                         found = true;
                     }
                 }
@@ -751,7 +751,7 @@ fn main() -> Result<()> {
         Cmd::As2 { file, name } => {
             let swf = open(&file)?;
             let src = as2_scripts(&swf).into_iter().find(|(n, _)| *n == name).map(|(_, s)| s).ok_or_else(|| anyhow!("no script named '{name}'"))?;
-            print!("{}", Exporter::new(&swf).as2_source(&src));
+            print!("{}", Exporter::with_deobfuscate(&swf, cli.deobfuscate).as2_source(&src));
         }
         Cmd::Replace { input, output, target, data, method, raw, chars } => {
             let mut swf = open(&input)?;
@@ -790,7 +790,7 @@ fn main() -> Result<()> {
             } else if let Some((path, id)) = abcs(&swf).iter().find_map(|(p, a)| lumen::abc::scripts::entries(a).into_iter().find(|e| e.full_name() == target).map(|e| (p.clone(), e.id()))) {
                 let dir = data.parent().map(Path::to_path_buf).unwrap_or_default();
                 let include = |name: &str| std::fs::read(dir.join(name)).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
-                lumen::edit::set_script_source_with(&mut swf, &path, &id, &text(), &include).map_err(|e| anyhow!("line {}: {}", e.line, e.message))?;
+                lumen::edit::set_script_source_with_cfg(&mut swf, &path, &id, &text(), &include, cli.deobfuscate).map_err(|e| anyhow!("line {}: {}", e.line, e.message))?;
             } else {
                 return Err(anyhow!("no character or script '{target}'"));
             }
@@ -830,7 +830,7 @@ fn main() -> Result<()> {
                 None => lumen::xfl::FlaVersion::Cs6,
             };
             let mtime = std::fs::metadata(&input).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
-            let opts = lumen::xfl::Options { compressed, version, export_script: !no_scripts, timestamp: mtime, ..Default::default() };
+            let opts = lumen::xfl::Options { compressed, version, export_script: !no_scripts, deobfuscate: cli.deobfuscate, timestamp: mtime, ..Default::default() };
             let base = output.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "movie".into());
             let dir = output.parent().map(Path::to_path_buf).unwrap_or_default();
             let out = lumen::xfl::convert(&swf, &base, &opts)?;

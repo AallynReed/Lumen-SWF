@@ -15,6 +15,7 @@ pub mod loops;
 pub mod method;
 pub mod names;
 pub mod parts;
+pub mod pool;
 pub mod post;
 pub mod print;
 pub mod props;
@@ -34,6 +35,8 @@ use crate::abc::Abc;
 pub fn index_for(abcs: &[&Abc]) -> Arc<index::AbcIndex> {
     index::AbcIndex::for_abcs(abcs)
 }
+
+pub use pool::BigStackPool;
 
 /// What the decompiler needs to know about the SWF around an ABC.
 #[derive(Debug, Clone, Default)]
@@ -80,8 +83,13 @@ pub fn entry_source_with(index: &Arc<index::AbcIndex>, abc: &Abc, e: &Entry, swf
 /// The names an entry's decompiled text uses for identifiers that are not valid ActionScript,
 /// as (printed name, name in the ABC).
 pub fn entry_renames(index: &Arc<index::AbcIndex>, abc: &Abc, e: &Entry, swf: &SwfContext) -> Vec<(String, String)> {
+    entry_renames_with(index, abc, e, swf, ctx::Config::default())
+}
+
+/// `entry_renames` with explicit decompiler settings.
+pub fn entry_renames_with(index: &Arc<index::AbcIndex>, abc: &Abc, e: &Entry, swf: &SwfContext, cfg: ctx::Config) -> Vec<(String, String)> {
     with_big_stack(|| {
-        let mut ctx = ctx::Ctx::new(abc, ctx::Config::default()).with_index(index.clone());
+        let mut ctx = ctx::Ctx::new(abc, cfg).with_index(index.clone());
         ctx.swf_version = swf.version;
         ctx.doc = swf.doc.clone();
         let pack = script::pack_of(&ctx, e.script, e.trait_index);
@@ -97,7 +105,13 @@ pub fn script_packs(index: &Arc<index::AbcIndex>, abc: &Abc, deps: bool) -> Vec<
 }
 
 /// Runs `f` on a thread with a large stack: the structuring code recurses once per nested block.
+/// On a dedicated [`BigStackPool`](pool::BigStackPool) worker the current thread already has a
+/// large stack, so `f` runs inline; anywhere else a scoped 1 GiB thread is spawned, preserving
+/// borrows and panic propagation.
 pub fn with_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    if pool::on_pool_worker() {
+        return f();
+    }
     std::thread::scope(|s| std::thread::Builder::new().stack_size(1 << 30).spawn_scoped(s, f).expect("decompiler thread").join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
 }
 
@@ -132,8 +146,13 @@ fn is_acc_call(name: &str) -> bool {
 /// `getFrameScriptsFromPack`: the bodies of the methods the class constructor registers with
 /// `addFrameScript`, by zero-based frame.
 pub fn frame_scripts(index: &Arc<index::AbcIndex>, abc: &Abc, script: usize, class: usize, swf: &SwfContext) -> std::collections::BTreeMap<i32, String> {
+    frame_scripts_with(index, abc, script, class, swf, ctx::Config::default())
+}
+
+/// `frame_scripts` with explicit decompiler settings.
+pub fn frame_scripts_with(index: &Arc<index::AbcIndex>, abc: &Abc, script: usize, class: usize, swf: &SwfContext, cfg: ctx::Config) -> std::collections::BTreeMap<i32, String> {
     with_big_stack(|| {
-        let mut ctx = ctx::Ctx::new(abc, ctx::Config::default()).with_index(index.clone());
+        let mut ctx = ctx::Ctx::new(abc, cfg).with_index(index.clone());
         ctx.swf_version = swf.version;
         ctx.doc = swf.doc.clone();
         let mut out = std::collections::BTreeMap::new();
@@ -289,8 +308,13 @@ fn bin(it: &item::It, op: item::Bin) -> Option<(item::It, item::It)> {
 /// `getAccessibilityFromPack` and `getRootAccessibilityFromPack`: the attributes the
 /// class's generated `__setAcc_`/`__setTab_` methods assign, and the document's own.
 pub fn accessibility(index: &Arc<index::AbcIndex>, abc: &Abc, script: usize, class: usize, swf: &SwfContext) -> (Vec<(String, String)>, Vec<AccItem>) {
+    accessibility_with(index, abc, script, class, swf, ctx::Config::default())
+}
+
+/// `accessibility` with explicit decompiler settings.
+pub fn accessibility_with(index: &Arc<index::AbcIndex>, abc: &Abc, script: usize, class: usize, swf: &SwfContext, cfg: ctx::Config) -> (Vec<(String, String)>, Vec<AccItem>) {
     with_big_stack(|| {
-        let mut ctx = ctx::Ctx::new(abc, ctx::Config::default()).with_index(index.clone());
+        let mut ctx = ctx::Ctx::new(abc, cfg).with_index(index.clone());
         ctx.swf_version = swf.version;
         ctx.doc = swf.doc.clone();
         let mut root: Vec<(String, String)> = Vec::new();

@@ -36,6 +36,16 @@ thread_local! {
     static SP: RefCell<Option<Rc<SpCtx>>> = const { RefCell::new(None) };
 }
 
+/// Restores the previous `SP` value when dropped, so an unwinding panic in a persistent worker
+/// cannot leave second-pass state behind for the tasks that run after it.
+struct SpGuard(Option<Rc<SpCtx>>);
+
+impl Drop for SpGuard {
+    fn drop(&mut self) {
+        SP.with(|c| *c.borrow_mut() = self.0.clone());
+    }
+}
+
 fn key_of(tr: &ActTr, start_ip: usize) -> Key {
     let list = &tr.actions[..tr.len];
     let addr = |a: Option<&Action>| a.map_or(u64::MAX, |a| a.address);
@@ -136,8 +146,10 @@ pub fn actions_to_tree(list: &ActionList, inside_do_init: bool, path: &str, unin
     let vars = Rc::new(RefCell::new(JMap::default()));
     let funcs = Rc::new(RefCell::new(JMap::default()));
     let ctx = Rc::new(SpCtx::default());
+    let outer = SP.with(|c| c.borrow().clone());
     ctx.collecting.set(true);
     SP.with(|c| *c.borrow_mut() = Some(ctx.clone()));
+    let _sp = SpGuard(outer);
     let mk = || {
         let mut t = ActTr::new(actions.clone(), len, list.version, path.to_string(), inside_do_init, false, HashMap::new(), vars.clone(), funcs.clone());
         t.uninit = uninit.clone();
@@ -147,9 +159,7 @@ pub fn actions_to_tree(list: &ActionList, inside_do_init: bool, path: &str, unin
     *vars.borrow_mut() = JMap::default();
     *funcs.borrow_mut() = JMap::default();
     ctx.collecting.set(false);
-    let r = translate_via_graph(mk(), 0);
-    SP.with(|c| *c.borrow_mut() = None);
-    r
+    translate_via_graph(mk(), 0)
 }
 
 /// `Helper.appendTimeoutCommentAs2`.
@@ -181,24 +191,28 @@ pub fn actions_to_source(list: &ActionList, inside_do_init: bool, header: Option
 
 /// `actions_to_source` with a `treeOperation` run on the decompiled top-level statements.
 pub fn actions_to_source_with(list: &ActionList, inside_do_init: bool, header: Option<&str>, path: &str, uninit: &uninit::Uninitialized, op: &(dyn Fn(&List) + Sync)) -> String {
+    actions_to_source_with_cfg(list, inside_do_init, header, path, uninit, false, op)
+}
+
+/// `actions_to_source_with` with automatic deobfuscation of the record, matching the
+/// `Config.deobfuscate` the AS3 decompiler receives.
+pub fn actions_to_source_with_cfg(list: &ActionList, inside_do_init: bool, header: Option<&str>, path: &str, uninit: &uninit::Uninitialized, deobfuscate: bool, op: &(dyn Fn(&List) + Sync)) -> String {
     crate::abc::decomp::with_big_stack(|| {
         let uninit = Rc::new(uninit.clone());
+        // `actions_to_tree` restores the thread's `SP` and deadline through scope guards, so a
+        // caught panic or timeout here leaves no second-pass state for the next task.
         let tree = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::abc::decomp::method::with_deadline(|| actions_to_tree(list, inside_do_init, path, &uninit))));
         let tree = match tree {
             Ok(Some(t)) => Ok(t),
             Ok(None) => {
-                SP.with(|c| *c.borrow_mut() = None);
                 let mut w = Writer::new();
                 timeout_comment(&mut w, list.actions.len());
                 return w.finish();
             }
-            Err(e) => {
-                SP.with(|c| *c.borrow_mut() = None);
-                Err(e)
-            }
+            Err(e) => Err(e),
         };
         let abc = Abc::empty();
-        let ctx = Ctx::new(&abc, Config::default());
+        let ctx = Ctx::new(&abc, Config { deobfuscate, ..Default::default() });
         let mut ld = LocalData::new(&ctx);
         ld.as2 = true;
         let mut w = Writer::new();
@@ -252,12 +266,17 @@ pub fn is_class_source(swf: &crate::Swf, names: &crate::names::Names, s: &super:
 /// `SWF.calculateAs2UninitializedClassTraits`: decompiles every script once to find the fields
 /// AS2 classes use without declaring.
 pub fn swf_uninitialized(swf: &crate::Swf) -> uninit::Uninitialized {
+    swf_uninitialized_with(swf, false)
+}
+
+/// `swf_uninitialized` with automatic deobfuscation while reading each script.
+pub fn swf_uninitialized_with(swf: &crate::Swf, deobfuscate: bool) -> uninit::Uninitialized {
     let names = crate::names::Names::new(swf);
     let sources: Vec<super::scripts::Source> = super::scripts::export_paths(&super::scripts::tree(swf)).into_iter().map(|(_, s)| s).collect();
     if !sources.iter().any(|s| is_class_source(swf, &names, s)) {
         return Default::default();
     }
-    let lists: Vec<(bool, bool, ActionList)> = sources.iter().map(|s| (is_class_source(swf, &names, s), s.kind == super::scripts::Kind::DoInitAction, s.actions(swf))).collect();
+    let lists: Vec<(bool, bool, ActionList)> = sources.iter().map(|s| (is_class_source(swf, &names, s), s.kind == super::scripts::Kind::DoInitAction, s.actions_with(swf, deobfuscate))).collect();
     crate::abc::decomp::with_big_stack(|| {
         let empty = Rc::new(uninit::Uninitialized::default());
         let (mut classes, mut others) = (Vec::new(), Vec::new());
@@ -280,10 +299,15 @@ pub fn source_text(swf: &crate::Swf, s: &super::scripts::Source, uninit: &uninit
 
 /// `source_text` with a tree operation run before printing.
 pub fn source_text_with(swf: &crate::Swf, s: &super::scripts::Source, uninit: &uninit::Uninitialized, op: &(dyn Fn(&List) + Sync)) -> String {
+    source_text_with_cfg(swf, s, uninit, false, op)
+}
+
+/// `source_text_with` with automatic deobfuscation while reading and printing the script.
+pub fn source_text_with_cfg(swf: &crate::Swf, s: &super::scripts::Source, uninit: &uninit::Uninitialized, deobfuscate: bool, op: &(dyn Fn(&List) + Sync)) -> String {
     let names = crate::names::Names::new(swf);
     let empty = uninit::Uninitialized::default();
     let u = if is_class_source(swf, &names, s) { uninit } else { &empty };
-    actions_to_source_with(&s.actions(swf), s.kind == super::scripts::Kind::DoInitAction, s.header.as_deref(), "", u, op)
+    actions_to_source_with_cfg(&s.actions_with(swf, deobfuscate), s.kind == super::scripts::Kind::DoInitAction, s.header.as_deref(), "", u, deobfuscate, op)
 }
 
 fn dotted(it: &It) -> Option<String> {
@@ -305,4 +329,24 @@ pub fn class_traits(tree: &List) -> Vec<(String, Vec<String>, Option<String>)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod sp_tests {
+    use super::*;
+
+    #[test]
+    fn sp_guard_restores_the_outer_value_through_a_panic() {
+        let marker = Rc::new(SpCtx::default());
+        SP.with(|c| *c.borrow_mut() = Some(marker.clone()));
+        let r = std::panic::catch_unwind(|| {
+            let _sp = SpGuard(SP.with(|c| c.borrow().clone()));
+            SP.with(|c| *c.borrow_mut() = None);
+            panic!("boom");
+        });
+        assert!(r.is_err());
+        let restored = SP.with(|c| c.borrow().clone());
+        assert!(restored.is_some_and(|v| Rc::ptr_eq(&v, &marker)));
+        SP.with(|c| *c.borrow_mut() = None);
+    }
 }

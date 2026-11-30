@@ -2,7 +2,7 @@
 
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use lumen::export::{Exporter, Kind, Options};
 use lumen::info::{describe, Field};
@@ -37,6 +37,7 @@ impl Doc {
         let mut doc = Doc::new(self.id, self.path.clone(), swf);
         doc.bundle = self.bundle.take();
         doc.modified = true;
+        doc.exporter().set_deobfuscate(self.exporter().deobfuscate());
         *self = doc;
         Ok(())
     }
@@ -115,6 +116,9 @@ struct Docs {
     next_id: AtomicU32,
     /// Bytes of the last preview, fetched separately as a raw IPC response.
     preview: Mutex<Option<(u32, String, Vec<u8>)>>,
+    /// UI preference: decompile every script with automatic deobfuscation. New documents
+    /// start from it and the toggle also updates the exporters of the open documents.
+    auto_deobfuscate: AtomicBool,
 }
 
 type Res<T> = Result<T, String>;
@@ -173,7 +177,9 @@ fn add(docs: &Docs, path: PathBuf, bundle: Option<(String, bool)>, swf: Swf) -> 
     let mut doc = Doc::new(id, path, swf);
     doc.bundle = bundle;
     let opened = Opened { id, name: doc.name(), path: doc.path.display().to_string(), warnings: doc.swf().warnings.clone(), kind: "swf" };
-    docs.open.lock().push(doc);
+    let mut open = docs.open.lock();
+    doc.exporter().set_deobfuscate(docs.auto_deobfuscate.load(Ordering::Relaxed));
+    open.push(doc);
     opened
 }
 
@@ -459,8 +465,9 @@ async fn apply_source(docs: State<'_, Docs>, id: u32, path: String, script: Stri
     let p = tag_path(&path)?;
     let mut failure = None;
     let r = with_doc_mut(&docs, id, |d| {
+        let deobfuscate = d.exporter().deobfuscate();
         d.edit(|swf| {
-            lumen::edit::set_script_source(swf, &p, &script, &text).map_err(|e| {
+            lumen::edit::set_script_source_with_cfg(swf, &p, &script, &text, &|_| None, deobfuscate).map_err(|e| {
                 let m = e.message.clone();
                 failure = Some(e);
                 m
@@ -479,7 +486,7 @@ fn script_methods(docs: State<'_, Docs>, id: u32, path: String, script: String) 
 #[tauri::command]
 fn script_pcode(docs: State<'_, Docs>, id: u32, path: String, script: String, method: Option<String>) -> Res<String> {
     let p = tag_path(&path)?;
-    with_doc(&docs, id, |d| lumen::edit::script_pcode(d.swf(), &p, &script, method.as_deref()).map_err(|e| e.message))
+    with_doc(&docs, id, |d| lumen::edit::script_pcode_with_cfg(d.swf(), &p, &script, method.as_deref(), d.exporter().deobfuscate()).map_err(|e| e.message))
 }
 
 /// Assembles edited p-code into the script; errors carry the line they are on.
@@ -677,7 +684,7 @@ async fn export_document(app: tauri::AppHandle, docs: State<'_, Docs>, id: u32, 
         }
         let compressed = format == "fla";
         let version = if as3 { lumen::xfl::FlaVersion::Cc } else { lumen::xfl::FlaVersion::Cs6 };
-        let opts = lumen::xfl::Options { compressed, version, timestamp: mtime, ..Default::default() };
+        let opts = lumen::xfl::Options { compressed, version, deobfuscate: d.exporter().deobfuscate(), timestamp: mtime, ..Default::default() };
         let base = out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(stem);
         let dir = out.parent().map(Path::to_path_buf).unwrap_or_default();
         let xfl = lumen::xfl::convert(d.swf(), &base, &opts).map_err(|e| e.to_string())?;
@@ -700,9 +707,17 @@ fn movie_data(docs: State<'_, Docs>, id: u32) -> Result<tauri::ipc::Response, St
     Ok(tauri::ipc::Response::new(bytes))
 }
 
+/// Stores the UI preference and applies it to the exporters of every open document, so the
+/// next script view or export of any document decompiles with it. The preference write and
+/// the per-document updates share one `open.lock()` section, so a document added meanwhile
+/// cannot miss the new value.
 #[tauri::command]
-fn set_auto_deobfuscate(on: bool) {
-    lumen::set_auto_deobfuscate(on);
+fn set_auto_deobfuscate(docs: State<'_, Docs>, on: bool) {
+    let mut open = docs.open.lock();
+    docs.auto_deobfuscate.store(on, Ordering::Relaxed);
+    for doc in open.iter() {
+        doc.exporter().set_deobfuscate(on);
+    }
 }
 
 #[tauri::command]

@@ -67,6 +67,8 @@ pub struct Options {
     pub version: FlaVersion,
     /// Also write AS3 classes and `__Packages` AS2 classes as `.as` files next to the FLA.
     pub export_script: bool,
+    /// Decompile scripts with automatic deobfuscation.
+    pub deobfuscate: bool,
     /// Seconds since 1970 for `lastModified` and item ids; now when `None`.
     pub timestamp: Option<i64>,
     pub generator: String,
@@ -80,6 +82,7 @@ impl Default for Options {
             compressed: false,
             version: FlaVersion::Cc,
             export_script: true,
+            deobfuscate: false,
             timestamp: None,
             generator: "Lumen-SWF".into(),
             generator_version_name: "Lumen-SWF".into(),
@@ -361,7 +364,7 @@ pub fn convert(swf: &Swf, base_name: &str, opts: &Options) -> Result<Output> {
     let ts = opts.timestamp.unwrap_or(now);
     let mut c = Converter {
         swf,
-        ex: Exporter::new(swf),
+        ex: Exporter::with_deobfuscate(swf, opts.deobfuscate),
         chars: Chars::of(swf),
         version: opts.version,
         as3,

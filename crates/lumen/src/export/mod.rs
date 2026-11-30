@@ -11,6 +11,7 @@ pub mod text;
 pub mod ttf;
 pub mod video;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -161,6 +162,8 @@ pub struct Exporter<'a> {
     renderer: Renderer<'a>,
     as3: OnceLock<As3>,
     as2_fields: OnceLock<crate::action::decomp::uninit::Uninitialized>,
+    /// Automatic deobfuscation of every script this exporter decompiles, AS1/2 and AS3 alike.
+    deobfuscate: Cell<bool>,
 }
 
 /// The SWF's parsed ABCs with their type index, built on first use.
@@ -174,12 +177,34 @@ const BUTTON_FRAMES: [(u8, &str); 4] = [(BUTTON_UP, "1_up"), (BUTTON_OVER, "2_ov
 
 impl<'a> Exporter<'a> {
     pub fn new(swf: &'a Swf) -> Exporter<'a> {
+        Self::with_deobfuscate(swf, false)
+    }
+
+    /// `new` with automatic deobfuscation turned on: the settings a UI preference or CLI flag
+    /// hands to every script this exporter decompiles.
+    pub fn with_deobfuscate(swf: &'a Swf, deobfuscate: bool) -> Exporter<'a> {
         let jpeg_tables = swf.timeline.tags.iter().find(|t| t.code == JPEG_TABLES).map(|t| &t.body[..]);
-        Exporter { swf, names: Names::new(swf), jpeg_tables, renderer: Renderer::new(swf), as3: OnceLock::new(), as2_fields: OnceLock::new() }
+        Exporter { swf, names: Names::new(swf), jpeg_tables, renderer: Renderer::new(swf), as3: OnceLock::new(), as2_fields: OnceLock::new(), deobfuscate: Cell::new(deobfuscate) }
     }
 
     pub fn swf(&self) -> &'a Swf {
         self.swf
+    }
+
+    /// Whether this exporter decompiles with automatic deobfuscation.
+    pub fn deobfuscate(&self) -> bool {
+        self.deobfuscate.get()
+    }
+
+    /// Updates the deobfuscation setting of an existing exporter (a UI preference toggle).
+    /// The cached AS1/2 field detection keeps the setting it was first built with.
+    pub fn set_deobfuscate(&self, on: bool) {
+        self.deobfuscate.set(on);
+    }
+
+    /// The decompiler settings this exporter decompiles with.
+    fn cfg(&self) -> crate::abc::decomp::ctx::Config {
+        crate::abc::decomp::ctx::Config { deobfuscate: self.deobfuscate.get(), ..Default::default() }
     }
 
     fn as3(&self) -> &As3 {
@@ -233,7 +258,7 @@ impl<'a> Exporter<'a> {
         let as3 = self.as3();
         for (_, abc) in &as3.abcs {
             if let Some((s, c)) = crate::abc::decomp::find_class(abc, class) {
-                return crate::abc::decomp::frame_scripts(&as3.index, abc, s, c, &as3.swf);
+                return crate::abc::decomp::frame_scripts_with(&as3.index, abc, s, c, &as3.swf, self.cfg());
             }
         }
         Default::default()
@@ -244,7 +269,7 @@ impl<'a> Exporter<'a> {
         let as3 = self.as3();
         for (_, abc) in &as3.abcs {
             if let Some((s, c)) = crate::abc::decomp::find_class(abc, class) {
-                return crate::abc::decomp::accessibility(&as3.index, abc, s, c, &as3.swf);
+                return crate::abc::decomp::accessibility_with(&as3.index, abc, s, c, &as3.swf, self.cfg());
             }
         }
         Default::default()
@@ -397,8 +422,10 @@ impl<'a> Exporter<'a> {
         let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut assets: Vec<(String, Vec<u8>)> = Vec::new();
         for (_, abc) in &as3.abcs {
+            // The settings are taken out of the closure: `self` is not `Sync`, so it cannot
+            // cross into the large-stack worker.
+            let cfg = crate::abc::decomp::ctx::Config { pcode, file_writer: true, ..self.cfg() };
             let files = crate::abc::decomp::with_big_stack(|| {
-                let cfg = crate::abc::decomp::ctx::Config { pcode, file_writer: true, ..Default::default() };
                 let mut ctx = crate::abc::decomp::ctx::Ctx::new(abc, cfg).with_index(as3.index.clone());
                 ctx.swf_version = as3.swf.version;
                 ctx.doc = as3.swf.doc.clone();
@@ -482,13 +509,13 @@ impl<'a> Exporter<'a> {
     /// Decompiled ActionScript of a script entry of the ABC at `path`.
     pub fn script_source(&self, path: &[usize], e: &crate::abc::scripts::Entry) -> Result<String> {
         let abc = self.abc_at(path)?;
-        Ok(crate::abc::decomp::entry_source(&self.as3().index, abc, e, &self.as3().swf))
+        Ok(crate::abc::decomp::entry_source_with(&self.as3().index, abc, e, &self.as3().swf, self.cfg()))
     }
 
     /// P-code export: the class outline with each method body as p-code.
     pub fn script_pcode(&self, path: &[usize], e: &crate::abc::scripts::Entry) -> Result<String> {
         let abc = self.abc_at(path)?;
-        let cfg = crate::abc::decomp::ctx::Config { pcode: true, ..Default::default() };
+        let cfg = crate::abc::decomp::ctx::Config { pcode: true, ..self.cfg() };
         Ok(crate::abc::decomp::entry_source_with(&self.as3().index, abc, e, &self.as3().swf, cfg))
     }
 
@@ -732,7 +759,7 @@ impl<'a> Exporter<'a> {
         if let Some(index) = script.strip_prefix("as2:") {
             let index = index.parse().map_err(|_| Error::Other("bad script id".into()))?;
             let s = crate::action::scripts::find(self.swf, path, index).ok_or_else(|| Error::Other("script not found".into()))?;
-            let (ext, text) = if pcode { ("pcode", crate::action::pcode::to_pcode(&s.actions(self.swf))) } else { ("as", self.as2_source(&s)) };
+            let (ext, text) = if pcode { ("pcode", crate::action::pcode::to_pcode(&s.actions_with(self.swf, self.deobfuscate.get()))) } else { ("as", self.as2_source(&s)) };
             return Ok(File { name: make_file_name(&format!("{}.{ext}", s.export_name)), mime: "text/plain", data: text.into_bytes() });
         }
         let pv = self.script_preview(path, script)?;
@@ -747,7 +774,7 @@ impl<'a> Exporter<'a> {
         if let Some(index) = script.strip_prefix("as2:") {
             let index = index.parse().map_err(|_| Error::Other("bad script id".into()))?;
             let s = crate::action::scripts::find(self.swf, path, index).ok_or_else(|| Error::Other("script not found".into()))?;
-            let pcode = crate::action::pcode::to_pcode(&s.actions(self.swf));
+            let pcode = crate::action::pcode::to_pcode(&s.actions_with(self.swf, self.deobfuscate.get()));
             return Ok(Preview {
                 kind: "code",
                 mime: "text/plain",
@@ -810,7 +837,7 @@ impl<'a> Exporter<'a> {
         crate::action::scripts::export_paths(&tree)
             .into_iter()
             .map(|(name, s)| {
-                let (ext, text) = if pcode { ("pcode", crate::action::pcode::to_pcode(&s.actions(self.swf))) } else { ("as", self.as2_source(&s)) };
+                let (ext, text) = if pcode { ("pcode", crate::action::pcode::to_pcode(&s.actions_with(self.swf, self.deobfuscate.get()))) } else { ("as", self.as2_source(&s)) };
                 (s.tag.clone(), File { name: format!("{name}.{ext}"), mime: "text/plain", data: text.into_bytes() })
             })
             .collect()
@@ -818,14 +845,14 @@ impl<'a> Exporter<'a> {
 
     /// Decompiled ActionScript of one AS1/2 script.
     pub fn as2_source(&self, s: &crate::action::scripts::Source) -> String {
-        let fields = self.as2_fields.get_or_init(|| crate::action::decomp::swf_uninitialized(self.swf));
-        crate::action::decomp::source_text(self.swf, s, fields)
+        let fields = self.as2_fields.get_or_init(|| crate::action::decomp::swf_uninitialized_with(self.swf, self.deobfuscate.get()));
+        crate::action::decomp::source_text_with_cfg(self.swf, s, fields, self.deobfuscate.get(), &|_| {})
     }
 
     /// `as2_source` with a tree operation run on the decompiled statements before printing.
     pub fn as2_source_with(&self, s: &crate::action::scripts::Source, op: &(dyn Fn(&crate::abc::decomp::item::List) + Sync)) -> String {
-        let fields = self.as2_fields.get_or_init(|| crate::action::decomp::swf_uninitialized(self.swf));
-        crate::action::decomp::source_text_with(self.swf, s, fields, op)
+        let fields = self.as2_fields.get_or_init(|| crate::action::decomp::swf_uninitialized_with(self.swf, self.deobfuscate.get()));
+        crate::action::decomp::source_text_with_cfg(self.swf, s, fields, self.deobfuscate.get(), op)
     }
 
     /// Writes `export_all` into `dir/<kind>/…`. Returns written paths and per-asset errors.

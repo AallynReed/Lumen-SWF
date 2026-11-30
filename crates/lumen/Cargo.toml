@@ -22,6 +22,7 @@ roxmltree = "0.20"
 sha2 = "0.10"
 regex = "1"
 indexmap = "2"
+rayon = "1"
 symphonia = { version = "0.5", default-features = false, features = ["mp3"] }
 
 [dev-dependencies]

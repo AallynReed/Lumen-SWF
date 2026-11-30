@@ -43,9 +43,14 @@ impl Source {
     }
 
     pub fn actions(&self, swf: &Swf) -> ActionList {
+        self.actions_with(swf, false)
+    }
+
+    /// `actions` with automatic deobfuscation of the record while reading it.
+    pub fn actions_with(&self, swf: &Swf, deobfuscate: bool) -> ActionList {
         let body = swf.tag(&self.tag).map_or(&[][..], |t| &t.body[..]);
         let end = self.end.min(body.len());
-        super::read_action_list(body, self.start.min(end), end, swf.header.version)
+        super::read_action_list_with(body, self.start.min(end), end, swf.header.version, deobfuscate)
     }
 
     /// Stores compiled actions and, for a button condition or clip event, the events of its

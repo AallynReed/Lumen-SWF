@@ -36,8 +36,13 @@ pub fn script_methods(swf: &Swf, path: &[usize], script: &str) -> Result<Vec<Str
 
 /// The editable p-code of an AS1/2 script, or of one AS3 method.
 pub fn script_pcode(swf: &Swf, path: &[usize], script: &str, method: Option<&str>) -> Result<String, ParseError> {
+    script_pcode_with_cfg(swf, path, script, method, false)
+}
+
+/// `script_pcode` with automatic deobfuscation of the AS1/2 record while reading it.
+pub fn script_pcode_with_cfg(swf: &Swf, path: &[usize], script: &str, method: Option<&str>, deobfuscate: bool) -> Result<String, ParseError> {
     if let Some(src) = as2_source(swf, path, script) {
-        return Ok(crate::action::pcode::to_pcode(&src?.actions(swf)));
+        return Ok(crate::action::pcode::to_pcode(&src?.actions_with(swf, deobfuscate)));
     }
     let (abc, all) = as3_entry(swf, path, script)?;
     let m = all.iter().find(|m| Some(m.label.as_str()) == method).ok_or_else(|| fail("method not found"))?;
@@ -59,21 +64,28 @@ pub fn set_script_pcode(swf: &mut Swf, path: &[usize], script: &str, method: Opt
 
 /// Compiles ActionScript in place of a script.
 pub fn set_script_source(swf: &mut Swf, path: &[usize], script: &str, text: &str) -> Result<(), ParseError> {
-    set_script_source_with(swf, path, script, text, &|_| None)
+    set_script_source_with_cfg(swf, path, script, text, &|_| None, false)
 }
 
 /// `set_script_source` for an AS3 script's own pack, whose `include "File.as";` lines are
 /// read with `include` first and otherwise taken from the current decompile of that pack.
 pub fn set_script_source_with(swf: &mut Swf, path: &[usize], script: &str, text: &str, include: &dyn Fn(&str) -> Option<String>) -> Result<(), ParseError> {
+    set_script_source_with_cfg(swf, path, script, text, include, false)
+}
+
+/// `set_script_source_with` with automatic deobfuscation, matching the `Config.deobfuscate`
+/// the script was displayed with: includes resolve against that decompile and the renamed
+/// identifiers of the edited pack are collected the same way.
+pub fn set_script_source_with_cfg(swf: &mut Swf, path: &[usize], script: &str, text: &str, include: &dyn Fn(&str) -> Option<String>, deobfuscate: bool) -> Result<(), ParseError> {
     if let Some((s, None)) = parse_id(script) {
         if crate::abc::tag_abc(swf.tag(path).ok_or_else(|| fail("tag not found"))?).is_some() {
-            let expanded = expand_includes(swf, path, s, text, include)?;
-            return set_as3_source(swf, path, script, &expanded);
+            let expanded = expand_includes(swf, path, s, text, include, deobfuscate)?;
+            return set_as3_source(swf, path, script, &expanded, deobfuscate);
         }
     }
     use crate::action::compile::{compile, swf_classes, Target};
     use crate::action::scripts::Kind;
-    let Some(src) = as2_source(swf, path, script) else { return set_as3_source(swf, path, script, text) };
+    let Some(src) = as2_source(swf, path, script) else { return set_as3_source(swf, path, script, text, deobfuscate) };
     let src = src?;
     let target = match src.kind {
         Kind::ButtonCond => Target::ButtonCond,
@@ -85,7 +97,7 @@ pub fn set_script_source_with(swf: &mut Swf, path: &[usize], script: &str, text:
 }
 
 /// Replaces `include "File.as";` lines with the text of that file.
-fn expand_includes(swf: &Swf, path: &[usize], script: usize, text: &str, include: &dyn Fn(&str) -> Option<String>) -> Result<String, ParseError> {
+fn expand_includes(swf: &Swf, path: &[usize], script: usize, text: &str, include: &dyn Fn(&str) -> Option<String>, deobfuscate: bool) -> Result<String, ParseError> {
     let mut out = String::new();
     for (n, line) in text.lines().enumerate() {
         let t = line.trim();
@@ -94,7 +106,7 @@ fn expand_includes(swf: &Swf, path: &[usize], script: usize, text: &str, include
             out.push('\n');
             continue;
         };
-        let body = match include(name).or_else(|| pack_source_named(swf, path, script, name)) {
+        let body = match include(name).or_else(|| pack_source_named(swf, path, script, name, deobfuscate)) {
             Some(b) => b,
             // A file-private class is listed as `File/as$N/Class.as` but written into File.as.
             None if is_private_class_file(swf, path, script, name) => String::new(),
@@ -120,7 +132,7 @@ fn is_private_class_file(swf: &Swf, path: &[usize], script: usize, name: &str) -
 }
 
 /// The decompiled text of the pack of `script` exported as `name`.
-fn pack_source_named(swf: &Swf, path: &[usize], script: usize, name: &str) -> Option<String> {
+fn pack_source_named(swf: &Swf, path: &[usize], script: usize, name: &str, deobfuscate: bool) -> Option<String> {
     let tag = swf.tag(path)?;
     let (data, _) = crate::abc::tag_abc(tag)?;
     let abc = Abc::parse(data).ok()?;
@@ -134,11 +146,12 @@ fn pack_source_named(swf: &Swf, path: &[usize], script: usize, name: &str) -> Op
         }
     })?;
     let index = crate::abc::decomp::index_for(&[&abc]);
-    Some(crate::abc::decomp::entry_source(&index, &abc, &e, &crate::abc::decomp::SwfContext::of(swf)))
+    let cfg = crate::abc::decomp::ctx::Config { deobfuscate, ..Default::default() };
+    Some(crate::abc::decomp::entry_source_with(&index, &abc, &e, &crate::abc::decomp::SwfContext::of(swf), cfg))
 }
 
 /// Compiles an AS3 script pack with mxmlc's compiler, with every ABC of the SWF in scope.
-fn set_as3_source(swf: &mut Swf, path: &[usize], script: &str, text: &str) -> Result<(), ParseError> {
+fn set_as3_source(swf: &mut Swf, path: &[usize], script: &str, text: &str, deobfuscate: bool) -> Result<(), ParseError> {
     let (s, t) = parse_id(script).ok_or_else(|| fail("bad script id"))?;
     let mut abcs = Vec::new();
     let mut paths: Vec<Vec<usize>> = Vec::new();
@@ -158,7 +171,8 @@ fn set_as3_source(swf: &mut Swf, path: &[usize], script: &str, text: &str) -> Re
         Some(_) if !renamed => Vec::new(),
         Some(e) => {
             let index = crate::abc::decomp::index::AbcIndex::for_abcs(&abcs.iter().collect::<Vec<_>>());
-            crate::abc::decomp::entry_renames(&index, &abcs[sel], e, &crate::abc::decomp::SwfContext::of(swf))
+            let cfg = crate::abc::decomp::ctx::Config { deobfuscate, ..Default::default() };
+            crate::abc::decomp::entry_renames_with(&index, &abcs[sel], e, &crate::abc::decomp::SwfContext::of(swf), cfg)
         }
         None if t.is_none() && s < abcs[sel].scripts.len() => Vec::new(),
         None => return Err(fail("script not found")),

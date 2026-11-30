@@ -673,6 +673,12 @@ impl ActionList {
 /// Reads the actions of an action record (`data[start..end]`), following jumps from `start`
 /// and re-addresses them from 0 with deobfuscation jumps where code is out of order.
 pub fn read_action_list(data: &[u8], start: usize, end: usize, version: u8) -> ActionList {
+    read_action_list_with(data, start, end, version, false)
+}
+
+/// `read_action_list` with automatic deobfuscation of the record while reading it, the AS1/2
+/// counterpart of the `Config.deobfuscate` flag the AS3 decompiler receives.
+pub fn read_action_list_with(data: &[u8], start: usize, end: usize, version: u8, deobfuscate: bool) -> ActionList {
     let charset = Charset::for_version(version);
     let mut map: BTreeMap<u64, Action> = BTreeMap::new();
     let mut next: HashMap<u64, u64> = HashMap::new();
@@ -705,7 +711,7 @@ pub fn read_action_list(data: &[u8], start: usize, end: usize, version: u8) -> A
         jump.set_offset((target - shift) as i32);
         list.actions.insert(0, jump);
     }
-    if crate::abc::decomp::ctx::AUTO_DEOBFUSCATE.load(std::sync::atomic::Ordering::Relaxed) {
+    if deobfuscate {
         deobf::deobfuscate(&mut list);
     }
     list
