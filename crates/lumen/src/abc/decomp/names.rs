@@ -157,7 +157,7 @@ pub fn is_valid_name(s: &str) -> bool {
 }
 
 /// `Name$hex-digits[ByteArray]`, the form Flex gives embedded assets.
-fn embed_stem(s: &str) -> Option<String> {
+pub(crate) fn embed_stem(s: &str) -> Option<String> {
     let (stem, rest) = s.split_once('$')?;
     let mut sc = stem.chars();
     if !sc.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') || !sc.all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -211,6 +211,22 @@ pub fn escape_oidentifier(s: &str) -> String {
 #[derive(Default)]
 pub struct Idents {
     map: RefCell<Vec<(String, String)>>,
+}
+
+/// Whether printing `s` can allocate in the identifier pool: the only order-sensitive branch
+/// of `Idents::print` is an invalid name of the `Name$hex-digits` embed form. Used by the
+/// batch pack sharding guard, which needs to know when printed names stop being independent
+/// of printing order.
+pub(crate) fn allocates_ident(s: &str) -> bool {
+    !(s.is_empty() || (s.starts_with('\u{a7}') && s.ends_with('\u{a7}')) || is_valid_name(s)) && embed_stem(s).is_some()
+}
+
+/// Strips the trailing Unicode private-use API mark from a namespace name.
+pub(crate) fn strip_api_mark(n: &str) -> &str {
+    match n.chars().last() {
+        Some(c) if ('\u{e000}'..='\u{f8ff}').contains(&c) => &n[..n.len() - c.len_utf8()],
+        _ => n,
+    }
 }
 
 impl Idents {
@@ -323,10 +339,7 @@ impl<'a> Names<'a> {
     }
 
     fn strip_api_mark(n: &str) -> &str {
-        match n.chars().last() {
-            Some(c) if ('\u{e000}'..='\u{f8ff}').contains(&c) => &n[..n.len() - c.len_utf8()],
-            _ => n,
-        }
+        strip_api_mark(n)
     }
 
     fn nonversioned_names(&self, set: &[usize]) -> Vec<String> {
@@ -558,5 +571,19 @@ mod tests {
         assert_eq!(ids.print("in"), "\u{a7}in\u{a7}");
         assert_eq!(ids.print("a-b"), "\u{a7}a-b\u{a7}");
         assert_eq!(ids.print("Img$1f2e-123"), "Img");
+    }
+}
+
+#[cfg(test)]
+mod ident_tests {
+    use super::*;
+
+    #[test]
+    fn print_allocates_exactly_for_the_guarded_shape() {
+        for s in ["", "ok", "if", "Name$1-2", "Name$1-2ByteArray", "a b", "\u{a7}x\u{a7}", "a\u{a7}b", "_x$0-1", "$$1-2", "Foo$xyz-1", "Foo$1-x", "Foo$1-2ByteArray"] {
+            let ids = Idents::default();
+            ids.print(s);
+            assert_eq!(allocates_ident(s), !ids.renamed().is_empty(), "{s}");
+        }
     }
 }

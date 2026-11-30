@@ -475,14 +475,7 @@ impl<'a> Exporter<'a> {
                 files
             });
             for (path, text, class) in files {
-                let mut p = path.clone();
-                let mut i = 2;
-                while used.contains(&p.to_lowercase()) {
-                    let stem = path.strip_suffix(ext).unwrap_or(&path);
-                    p = format!("{stem}_{i}{ext}");
-                    i += 1;
-                }
-                used.insert(p.to_lowercase());
+                let p = unique_pack_path(path, ext, &mut used);
                 out.push((p, text));
                 if !fla {
                     continue;
@@ -880,17 +873,32 @@ impl<'a> Exporter<'a> {
         for (kind, path, r) in self.export_all(kinds, opts) {
             let p = path.iter().map(|i| i.to_string()).collect::<Vec<_>>().join("/");
             match r {
-                Ok(f) => {
-                    let target = dir.join(kind.dir()).join(&f.name);
-                    let res = target.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&target, &f.data));
-                    match res {
-                        Ok(()) => written.push(target),
-                        Err(e) => errors.push(format!("{}: {e}", target.display())),
-                    }
-                }
+                Ok(f) => match write_exported(dir, kind.dir(), &f.name, &f.data) {
+                    Ok(()) => written.push(dir.join(kind.dir()).join(&f.name)),
+                    Err(e) => errors.push(e),
+                },
                 Err(e) => errors.push(format!("tag {p}: {e}")),
             }
         }
         (written, errors)
     }
+}
+
+/// Assigns `path` a not-yet-used variant (`name_2.ext`, `name_3.ext`, ...), registering the
+/// result case-insensitively; the one dedupe rule of the serial and batch pack exports.
+pub(crate) fn unique_pack_path(path: String, ext: &str, used: &mut std::collections::HashSet<String>) -> String {
+    let mut p = path.clone();
+    let mut i = 2;
+    while used.contains(&p.to_lowercase()) {
+        p = format!("{}_{i}{ext}", path.strip_suffix(ext).unwrap_or(&path));
+        i += 1;
+    }
+    used.insert(p.to_lowercase());
+    p
+}
+
+/// Writes one exported file under `dir/<kind>/`.
+pub(crate) fn write_exported(dir: &Path, kind: &str, name: &str, data: &[u8]) -> std::result::Result<(), String> {
+    let target = dir.join(kind).join(name);
+    target.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&target, data)).map_err(|e| format!("{}: {e}", target.display()))
 }
