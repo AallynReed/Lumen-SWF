@@ -503,6 +503,73 @@ impl<'a> Exporter<'a> {
         (out, assets)
     }
 
+    /// Render AS3 packs in export order and flush each bounded group to disk. Write AS1/2
+    /// scripts afterward. Return the written file count and per-file errors.
+    pub(crate) fn write_scripts(&self, dir: &Path) -> (usize, Vec<String>) {
+        const PACK_WRITE_BATCH: usize = 12;
+        let as3 = self.as3();
+        let index = self.as3_index().clone();
+        let embeds = self.as3_embeds(false);
+        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let (mut files, mut errors) = (0usize, Vec::new());
+        let mut staged: Vec<(String, String)> = Vec::with_capacity(PACK_WRITE_BATCH);
+        for (_, abc) in &as3.abcs {
+            // The settings are taken out of the closure: `self` is not `Sync`.
+            let cfg = crate::abc::decomp::ctx::Config { pcode: false, file_writer: true, ..self.cfg() };
+            let (used_ref, staged_ref, files_ref, errors_ref) = (&mut used, &mut staged, &mut files, &mut errors);
+            crate::abc::decomp::with_big_stack(|| {
+                let mut ctx = crate::abc::decomp::ctx::Ctx::new(abc, cfg).with_index(index.clone());
+                ctx.swf_version = as3.swf.version;
+                ctx.doc = as3.swf.doc.clone();
+                ctx.embeds = embeds.clone();
+                ctx.fla = false;
+                let names = ctx.names();
+                for script in 0..abc.scripts.len() {
+                    for pack in crate::abc::decomp::script::packs(&ctx, script) {
+                        let mut name = format!("script_{script}");
+                        let mut package = Vec::new();
+                        for &t in &pack.traits {
+                            let tn = abc.scripts[script].traits[t].name;
+                            let k = names.simple_ns_kind(tn);
+                            if k == crate::abc::ns_kind::PACKAGE || k == crate::abc::ns_kind::PACKAGE_INTERNAL {
+                                name = names.name(tn, &[], false, true);
+                                let pkg = names.simple_ns_name(tn).unwrap_or_default();
+                                package = pkg.printable(&ctx.ids).split('.').filter(|p| !p.is_empty()).map(make_file_name).collect::<Vec<_>>();
+                            }
+                        }
+                        let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::abc::decomp::script::pack_source(&ctx, &pack))).unwrap_or_else(|_| "/*\r\n * Decompilation error\r\n */\r\n".into());
+                        package.push(format!("{}.as", make_file_name(&name)));
+                        let p = unique_pack_path(package.join("/"), ".as", used_ref);
+                        staged_ref.push((p, text));
+                        if staged_ref.len() >= PACK_WRITE_BATCH {
+                            write_staged(staged_ref, dir, files_ref, errors_ref);
+                        }
+                    }
+                }
+            });
+        }
+        write_staged(&mut staged, dir, &mut files, &mut errors);
+        let (f, e) = self.write_as2_scripts(dir);
+        files += f;
+        errors.extend(e);
+        (files, errors)
+    }
+
+    /// Streams the AS1/2 scripts of `export_as2_scripts(false)` to `dir/scripts/`, in the same
+    /// order, one rendered text at a time.
+    pub(crate) fn write_as2_scripts(&self, dir: &Path) -> (usize, Vec<String>) {
+        let (mut files, mut errors) = (0usize, Vec::new());
+        let tree = crate::action::scripts::tree(self.swf);
+        for (name, s) in crate::action::scripts::export_paths(&tree) {
+            let text = self.as2_source(&s);
+            match write_exported(dir, Kind::Scripts.dir(), &format!("{name}.as"), text.as_bytes()) {
+                Ok(()) => files += 1,
+                Err(e) => errors.push(e),
+            }
+        }
+        (files, errors)
+    }
+
     /// Every AS3 script as `package/Name.as`, decompiled.
     pub fn as3_sources(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
@@ -897,8 +964,30 @@ pub(crate) fn unique_pack_path(path: String, ext: &str, used: &mut std::collecti
     p
 }
 
-/// Writes one exported file under `dir/<kind>/`.
+/// Writes one exported file under `dir/<kind>/`, the `write_all` convention, shared with the
+/// batch merge.
 pub(crate) fn write_exported(dir: &Path, kind: &str, name: &str, data: &[u8]) -> std::result::Result<(), String> {
     let target = dir.join(kind).join(name);
     target.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&target, data)).map_err(|e| format!("{}: {e}", target.display()))
+}
+
+/// Writing in render order preserves the first spelling of case-folded directories.
+fn write_staged(staged: &mut Vec<(String, String)>, dir: &Path, files: &mut usize, errors: &mut Vec<String>) {
+    for (p, text) in staged.drain(..) {
+        match write_exported(dir, Kind::Scripts.dir(), &p, text.as_bytes()) {
+            Ok(()) => *files += 1,
+            Err(e) => errors.push(e),
+        }
+    }
+}
+
+/// `write_exported` for a scripts folder whose directories were created ahead in serial
+/// order: tries the write first and creates the parent only when it is missing.
+pub(crate) fn write_exported_fast(scripts_dir: &Path, name: &str, data: &[u8]) -> std::result::Result<(), String> {
+    let target = scripts_dir.join(name);
+    match std::fs::write(&target, data) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => target.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&target, data)),
+        r => r,
+    }
+    .map_err(|e| format!("{}: {e}", target.display()))
 }

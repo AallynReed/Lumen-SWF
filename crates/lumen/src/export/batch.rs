@@ -1,16 +1,18 @@
 //! Batch script export: prescanned, LPT-scheduled export of many SWFs on one pool of
 //! large-stack workers. Heavy SWFs are sharded into pack micro-batches that share one
-//! prepared, read-only owner per SWF.
+//! prepared, read-only owner per SWF; every rendered file is streamed to disk at once and
+//! the number of heavy SWFs in flight is bounded.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
 use super::unique_pack_path;
-use super::{parse_abc_tags, write_exported, Exporter, Kind, Options};
+use super::{parse_abc_tags, write_exported_fast, Exporter, Kind};
 use crate::abc::decomp::ctx::{Config, Ctx};
 use crate::abc::decomp::names::{allocates_ident, embed_stem, is_valid_name, strip_api_mark, Dotted, Idents as IdentsPool};
 use crate::abc::decomp::pool::BigStackPool;
@@ -24,6 +26,10 @@ use crate::Swf;
 const PACK_SHARD_MIN_BODIES: usize = 500;
 /// Target size of one pack micro-batch; the last chunk of a SWF may be smaller.
 const PACKS_PER_MICRO_BATCH: usize = 12;
+/// Soft cap on the raw bytecode of the sharded SWFs in flight at once (their decoded ABCs,
+/// type indexes and identifier pools scale with it). One SWF is always admitted, however
+/// large, so the batch never stalls.
+const MAX_ACTIVE_HEAVY_BYTECODE_BYTES: u64 = 1_500_000;
 
 /// One entry of a batch: a SWF file and the relative directory under the output root that
 /// receives its scripts (`<key>/scripts/...`).
@@ -64,9 +70,9 @@ pub struct BatchItemResult {
 #[derive(Debug)]
 pub struct BatchStats {
     /// Wall clock of the prescan phase: read, `Swf::parse`, ABC tag parse and weighting.
-    /// It builds no type index and no SWF context.
+    /// It builds no type index and no SWF context, and keeps nothing but the weights.
     pub prescan: Duration,
-    /// Wall clock of the scheduled export phase (plan, pack shards and whole-SWF tasks).
+    /// Wall clock of the scheduled export phase (load, plan, pack shards and whole-SWF tasks).
     pub export: Duration,
     /// Total wall clock.
     pub wall: Duration,
@@ -74,15 +80,14 @@ pub struct BatchStats {
     pub results: Vec<BatchItemResult>,
 }
 
-/// Metadata parsed once by the prescan and moved to the exporting worker.
-struct PrescanItem {
-    swf: Swf,
-    abcs: Vec<(Vec<usize>, Abc)>,
+/// What the prescan keeps of one SWF: its weights. The parsed SWF is dropped at once, so the
+/// prescan holds at most one SWF per worker.
+struct ScannedMeta {
     method_bodies: usize,
     bytecode_bytes: u64,
 }
 
-impl PrescanItem {
+impl ScannedMeta {
     /// The export weight of an unsharded SWF.
     fn weight(&self) -> u64 {
         self.method_bodies as u64 + self.bytecode_bytes
@@ -90,23 +95,49 @@ impl PrescanItem {
 }
 
 enum Prescan {
-    Ok(PrescanItem),
+    Ok(ScannedMeta),
     Failed(String, Duration),
+}
+
+/// One SWF read, parsed and weighted, owned by the worker that exports it.
+struct LoadedSwf {
+    swf: Swf,
+    abcs: Vec<(Vec<usize>, Abc)>,
+    method_bodies: usize,
+    bytecode_bytes: u64,
+}
+
+/// Reads and parses one SWF with its ABC tags; the file bytes are released before the ABC
+/// decode.
+fn load_swf(path: &Path) -> Result<LoadedSwf, String> {
+    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let swf = Swf::parse(&data).map_err(|e| format!("{}: {e}", path.display()))?;
+    drop(data);
+    let abcs = parse_abc_tags(&swf);
+    let (method_bodies, bytecode_bytes) = abcs
+        .iter()
+        .fold((0usize, 0u64), |(n, b), (_, a)| (n + a.bodies.len(), b + a.bodies.iter().map(|body| body.code.len() as u64).sum::<u64>()));
+    Ok(LoadedSwf { swf, abcs, method_bodies, bytecode_bytes })
 }
 
 /// The immutable per-SWF state the pack shards share: parsed once, indexed once, read-only
 /// afterwards. The element positions of `abcs` are stable from the index build on, so every
 /// shard can rely on the addresses behind the index.
 struct Prepared {
-    swf: Swf,
     abcs: Vec<(Vec<usize>, Abc)>,
     index: Arc<crate::abc::decomp::index::AbcIndex>,
     swf_ctx: SwfContext,
     embeds: HashMap<String, Vec<String>>,
     /// Per ABC: the context pieces that do not depend on rendering order.
     ctxs: Vec<ShardCtx>,
-    /// Every pack of the SWF in serial abc → script → pack order, with its final path.
+}
+
+/// A planned sharded SWF: the shared owner, every pack in serial abc → script → pack order
+/// with its final path, and the SWF itself when it still has AS1/2 scripts to write.
+struct PreparedPlan {
+    prepared: Arc<Prepared>,
     packs: Vec<PackPlan>,
+    as2_swf: Option<Swf>,
     method_bodies: usize,
     bytecode_bytes: u64,
 }
@@ -131,214 +162,399 @@ struct PackPlan {
     weight: u64,
 }
 
+/// One micro-batch of packs of an admitted heavy SWF.
+struct PackTask {
+    index: usize,
+    prepared: Arc<Prepared>,
+    chunk: Vec<PackPlan>,
+    weight: u64,
+    chunk_idx: usize,
+}
+
+impl PartialEq for PackTask {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for PackTask {}
+
+impl PartialOrd for PackTask {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PackTask {
+    /// Heaviest first; equal weights keep the input and chunk order.
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.weight.cmp(&other.weight).then(Reverse(self.index).cmp(&Reverse(other.index))).then(Reverse(self.chunk_idx).cmp(&Reverse(other.chunk_idx)))
+    }
+}
+
+/// The progress of one admitted heavy SWF, kept until its last micro-batch finishes. Rendered
+/// text is never kept: every pack is on disk when its task ends.
+struct ShardState {
+    remaining: usize,
+    files: usize,
+    errors: Vec<String>,
+    /// Set only when the SWF has AS1/2 scripts; written by the task that finishes last.
+    as2_swf: Option<Swf>,
+    method_bodies: usize,
+    bytecode_bytes: u64,
+    /// The bytecode bytes added to the admission budget, returned on completion.
+    admitted_bytes: u64,
+}
+
+/// The shared queues and admission budget of the worker loop.
+struct SchedState {
+    /// (input index, prescanned bytecode bytes), heaviest first.
+    pending_heavy: VecDeque<(usize, u64)>,
+    /// Input indexes of the unsharded SWFs, heaviest first.
+    pending_whole: VecDeque<usize>,
+    ready_packs: BinaryHeap<PackTask>,
+    active_heavy: usize,
+    active_heavy_bytes: u64,
+    /// Admitted heavy SWFs whose pack tasks are not queued yet.
+    preparing: usize,
+    /// A worker panicked: every other worker stops taking work.
+    aborted: bool,
+}
+
+struct Sched {
+    state: Mutex<SchedState>,
+    cvar: Condvar,
+}
+
+enum Work {
+    /// Load, plan and queue the packs of an admitted heavy SWF (index, admitted bytes).
+    PrepareHeavy(usize, u64),
+    Packs(PackTask),
+    Whole(usize),
+}
+
+/// Takes the next unit of work, blocking while only a not-yet-admissible heavy SWF is left.
+/// A heavy SWF is admitted while fewer than `max_active_heavy` are in flight and their
+/// bytecode stays under the budget (one is always admitted); then packs of admitted SWFs
+/// run heaviest first, and whole SWFs fill the remaining gaps.
+fn pop_work(sched: &Sched, max_active_heavy: usize) -> Option<Work> {
+    let mut s = sched.state.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if s.aborted {
+            return None;
+        }
+        if let Some(&(i, bytes)) = s.pending_heavy.front() {
+            if s.active_heavy < max_active_heavy && (s.active_heavy == 0 || s.active_heavy_bytes + bytes <= MAX_ACTIVE_HEAVY_BYTECODE_BYTES) {
+                s.pending_heavy.pop_front();
+                s.active_heavy += 1;
+                s.active_heavy_bytes += bytes;
+                s.preparing += 1;
+                return Some(Work::PrepareHeavy(i, bytes));
+            }
+        }
+        if let Some(task) = s.ready_packs.pop() {
+            return Some(Work::Packs(task));
+        }
+        if let Some(i) = s.pending_whole.pop_front() {
+            return Some(Work::Whole(i));
+        }
+        if s.pending_heavy.is_empty() && s.preparing == 0 {
+            return None;
+        }
+        s = sched.cvar.wait(s).unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+/// Holds the admission of a heavy SWF while it loads and plans; releases it again unless the
+/// packs were queued (`commit`), also when loading or planning panics.
+struct PrepareGuard<'a> {
+    sched: &'a Sched,
+    bytes: u64,
+    committed: bool,
+}
+
+impl PrepareGuard<'_> {
+    /// Queues the packs; the admission now lasts until the SWF's last task finishes.
+    fn commit(&mut self, tasks: Vec<PackTask>) {
+        let mut s = self.sched.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.ready_packs.extend(tasks);
+        s.preparing -= 1;
+        self.committed = true;
+        drop(s);
+        self.sched.cvar.notify_all();
+    }
+}
+
+impl Drop for PrepareGuard<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        release_heavy(self.sched, self.bytes, true);
+    }
+}
+
+/// Returns a heavy SWF's admission (and its `preparing` mark when it never reached the queue)
+/// and wakes the waiting workers.
+fn release_heavy(sched: &Sched, bytes: u64, was_preparing: bool) {
+    let mut s = sched.state.lock().unwrap_or_else(PoisonError::into_inner);
+    s.active_heavy -= 1;
+    s.active_heavy_bytes -= bytes;
+    if was_preparing {
+        s.preparing -= 1;
+    }
+    drop(s);
+    sched.cvar.notify_all();
+}
+
+/// Stops the whole worker loop when the work unit it guards panics, so no worker sleeps
+/// forever on a SWF that will never finish.
+struct AbortOnPanic<'a>(&'a Sched);
+
+impl Drop for AbortOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.state.lock().unwrap_or_else(PoisonError::into_inner).aborted = true;
+            self.0.cvar.notify_all();
+        }
+    }
+}
+
 /// Exports the scripts of every input into `output_root/<key>/scripts/...` on the pool's
 /// large-stack workers.
 ///
-/// The prescan reads and parses each SWF in parallel and weights it by its bytecode. SWFs
-/// with more than [`PACK_SHARD_MIN_BODIES`] method bodies are planned once (index, pack list,
-/// serial paths) and then sharded into pack micro-batches that share the prepared owner;
-/// everything else exports as a whole through the serial path. All tasks are taken longest
-/// first from one flat queue, so several workers render packs of the same heavy SWF while
-/// others handle whole SWFs. Per-SWF failures do not stop the batch: they are collected in
-/// `results`, and the caller decides the exit code.
+/// The prescan reads and parses each SWF in parallel, keeps only its weights and drops the
+/// parsed data. SWFs with more than [`PACK_SHARD_MIN_BODIES`] method bodies are loaded again
+/// by an admitted worker, planned once (index, pack list, serial paths) and sharded into pack
+/// micro-batches that share the prepared owner; at most a few such SWFs are in flight, bounded
+/// by count and by raw bytecode. Everything else exports as a whole through the serial path.
+/// Every pack goes to disk as soon as it is rendered. Per-SWF failures do not stop the batch:
+/// they are collected in `results`, and the caller decides the exit code.
+///
+/// A one-worker pool skips all of that and runs one ordered streaming pass instead: each input
+/// is loaded once and exported whole on the pool worker, so `prescan` is zero and `export`
+/// and `wall` include the per-input load.
 pub fn batch(pool: &BigStackPool, inputs: &[BatchInput], output_root: &Path, deobfuscate: bool) -> BatchStats {
     let wall = Instant::now();
+    let threads = pool.threads();
+    if threads == 1 {
+        let export_started = Instant::now();
+        let results = pool.install(|| {
+            inputs
+                .iter()
+                .map(|inp| match load_swf(&inp.input) {
+                    Ok(loaded) => {
+                        let (method_bodies, bytecode_bytes) = (loaded.method_bodies, loaded.bytecode_bytes);
+                        BatchItemResult {
+                            method_bodies,
+                            bytecode_bytes,
+                            elapsed: wall.elapsed(),
+                            outcome: Ok(export_loaded(loaded, &inp.key, output_root, deobfuscate)),
+                        }
+                    }
+                    Err(e) => BatchItemResult { method_bodies: 0, bytecode_bytes: 0, elapsed: wall.elapsed(), outcome: Err(e) },
+                })
+                .collect::<Vec<_>>()
+        });
+        let export = export_started.elapsed();
+        return BatchStats { prescan: Duration::ZERO, export, wall: wall.elapsed(), results };
+    }
     let prescan_started = Instant::now();
 
-    // The prescan only reads and parses: the type index and the SWF context are built by the
-    // plan phase for sharded SWFs and by the exporting worker otherwise.
+    // The prescan only reads and parses, then drops the SWF: nothing but the weights stays
+    // in memory.
     let scanned: Vec<Prescan> = pool.install(|| {
         inputs
             .par_iter()
-            .map(|inp| {
-                let data = match std::fs::read(&inp.input) {
-                    Ok(d) => d,
-                    Err(e) => return Prescan::Failed(format!("{}: {e}", inp.input.display()), prescan_started.elapsed()),
-                };
-                let swf = match Swf::parse(&data) {
-                    Ok(s) => s,
-                    Err(e) => return Prescan::Failed(format!("{}: {e}", inp.input.display()), prescan_started.elapsed()),
-                };
-                let abcs = parse_abc_tags(&swf);
-                let (method_bodies, bytecode_bytes) = abcs
-                    .iter()
-                    .fold((0usize, 0u64), |(n, b), (_, a)| (n + a.bodies.len(), b + a.bodies.iter().map(|body| body.code.len() as u64).sum::<u64>()));
-                Prescan::Ok(PrescanItem { swf, abcs, method_bodies, bytecode_bytes })
+            .map(|inp| match load_swf(&inp.input) {
+                Ok(l) => Prescan::Ok(ScannedMeta { method_bodies: l.method_bodies, bytecode_bytes: l.bytecode_bytes }),
+                Err(e) => Prescan::Failed(e, prescan_started.elapsed()),
             })
             .collect()
     });
     let prescan = prescan_started.elapsed();
 
-    let mut results: Mutex<Vec<Option<BatchItemResult>>> = Mutex::new((0..inputs.len()).map(|_| None).collect());
-    let mut scan_stats = vec![(0usize, 0u64); inputs.len()];
-    let (whole, eligible): (Vec<(usize, PrescanItem)>, Vec<(usize, PrescanItem)>) = {
-        let mut whole = Vec::new();
-        let mut eligible = Vec::new();
-        for (i, item) in scanned.into_iter().enumerate() {
-            match item {
-                Prescan::Ok(p) => {
-                    scan_stats[i] = (p.method_bodies, p.bytecode_bytes);
-                    if p.method_bodies > PACK_SHARD_MIN_BODIES {
-                        eligible.push((i, p));
-                    } else {
-                        whole.push((i, p));
-                    }
+    let mut results_init: Vec<Option<BatchItemResult>> = (0..inputs.len()).map(|_| None).collect();
+    let mut heavy: Vec<(usize, u64, u64)> = Vec::new();
+    let mut whole: Vec<(usize, u64)> = Vec::new();
+    let mut any_abc = false;
+    for (i, item) in scanned.into_iter().enumerate() {
+        match item {
+            Prescan::Ok(m) => {
+                any_abc |= m.method_bodies > 0;
+                if m.method_bodies > PACK_SHARD_MIN_BODIES {
+                    heavy.push((i, m.weight(), m.bytecode_bytes));
+                } else {
+                    whole.push((i, m.weight()));
                 }
-                Prescan::Failed(e, elapsed) => results.lock().expect("batch results")[i] = Some(BatchItemResult { method_bodies: 0, bytecode_bytes: 0, elapsed, outcome: Err(e) }),
             }
+            Prescan::Failed(e, elapsed) => results_init[i] = Some(BatchItemResult { method_bodies: 0, bytecode_bytes: 0, elapsed, outcome: Err(e) }),
         }
-        (whole, eligible)
-    };
+    }
+    heavy.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    whole.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
 
     // One preheat of the player library index when any input carries ABC tags; SWFs without
     // them never build a SWF-local index.
-    if scan_stats.iter().any(|(n, _)| *n > 0) {
+    if any_abc {
         crate::abc::decomp::index::player_global();
     }
 
-    // Plan the sharded SWFs in parallel: index, pack list, serial paths. A SWF whose ABCs can
-    // not be proven order-independent falls back to the whole-SWF path.
-    let eligible_n = eligible.len();
-    let planned: Vec<(usize, Result<Arc<Prepared>, PrescanItem>)> = if eligible.is_empty() {
-        Vec::new()
-    } else {
-        pool.install(|| eligible.into_par_iter().map(|(i, item)| (i, prepare(item, deobfuscate))).collect())
+    let max_active_heavy = threads.clamp(1, 12);
+    let sched = Sched {
+        state: Mutex::new(SchedState {
+            pending_heavy: heavy.into_iter().map(|(i, _, bytes)| (i, bytes)).collect(),
+            pending_whole: whole.into_iter().map(|(i, _)| i).collect(),
+            ready_packs: BinaryHeap::new(),
+            active_heavy: 0,
+            active_heavy_bytes: 0,
+            preparing: 0,
+            aborted: false,
+        }),
+        cvar: Condvar::new(),
+    };
+    let results = Mutex::new(results_init);
+    let merges: Mutex<Vec<Option<ShardState>>> = Mutex::new((0..inputs.len()).map(|_| None).collect());
+    let record = |i: usize, method_bodies: usize, bytecode_bytes: u64, outcome: Result<BatchOutcome, String>| {
+        results.lock().unwrap_or_else(PoisonError::into_inner)[i] = Some(BatchItemResult { method_bodies, bytecode_bytes, elapsed: prescan_started.elapsed(), outcome });
     };
 
-    // One flat queue of whole-SWF and pack tasks, longest first.
-    enum Task {
-        Whole(usize, PrescanItem, u64),
-        /// `with_as2`: the SWF's heaviest chunk also renders its AS1/2 scripts, so the merge
-        /// does not wait for a separate zero-weight task behind every weighted task.
-        Packs(usize, Arc<Prepared>, Vec<PackPlan>, u64, bool),
-    }
-    impl Task {
-        fn weight(&self) -> u64 {
-            match self {
-                Task::Whole(_, _, w) | Task::Packs(_, _, _, w, _) => *w,
-            }
-        }
-    }
-    let mut tasks: Vec<Task> = whole
-        .into_iter()
-        .map(|(i, item)| {
-            let w = item.weight();
-            Task::Whole(i, item, w)
-        })
-        .collect();
-    let mut shard_counts: Vec<(usize, usize)> = Vec::new();
-    for (i, r) in planned {
-        match r {
-            Err(item) => {
-                let w = item.weight();
-                tasks.push(Task::Whole(i, item, w));
-            }
-            Ok(p) => {
-                let mut order: Vec<usize> = (0..p.packs.len()).collect();
-                order.sort_by(|&a, &b| p.packs[b].weight.cmp(&p.packs[a].weight));
-                let chunks = order.len().div_ceil(PACKS_PER_MICRO_BATCH);
-                shard_counts.push((i, chunks));
-                for (n, chunk) in order.chunks(PACKS_PER_MICRO_BATCH).enumerate() {
-                    let w: u64 = chunk.iter().map(|&k| p.packs[k].weight).sum();
-                    tasks.push(Task::Packs(i, p.clone(), chunk.iter().map(|&k| p.packs[k].clone()).collect(), w, n == 0));
-                }
-            }
-        }
-    }
-    tasks.sort_by(|a, b| b.weight().cmp(&a.weight()));
-
     let export_started = Instant::now();
-    // Every worker of the pool runs this loop and takes the heaviest remaining task; the
-    // queue lock only guards `next()`, never the export or the result report. The worker that
-    // finishes a sharded SWF's last task merges its outputs to disk, so nothing waits for a
-    // serial merge on the caller thread.
-    let queue = Mutex::new(tasks.into_iter());
-    let mut merges: Vec<Option<ShardMerge>> = (0..inputs.len()).map(|_| None).collect();
-    for (i, chunks) in shard_counts {
-        merges[i] = Some(ShardMerge { remaining: chunks, outs: Vec::new(), method_bodies: scan_stats[i].0, bytecode_bytes: scan_stats[i].1 });
-    }
-    let merges = Mutex::new(merges);
+    // Every worker of the pool runs this loop; the locks only guard queue and bookkeeping
+    // operations, never a load, a render or a write. The worker that finishes a sharded
+    // SWF's last task also writes its AS1/2 scripts and reports it.
     pool.broadcast(|_| {
-        loop {
-            let Some(t) = queue.lock().expect("batch queue").next() else { break };
-            match t {
-                Task::Whole(i, item, _) => {
-                    let (method_bodies, bytecode_bytes) = (item.method_bodies, item.bytecode_bytes);
-                    let outcome = export_one(item, &inputs[i].key, output_root, deobfuscate);
-                    let elapsed = prescan_started.elapsed();
-                    results.lock().expect("batch results")[i] = Some(BatchItemResult { method_bodies, bytecode_bytes, elapsed, outcome });
-                }
-                Task::Packs(i, prepared, chunk, _, with_as2) => {
-                    let mut outs = render_packs(&prepared, &chunk, deobfuscate);
-                    if with_as2 {
-                        // The AS1/2 scripts merge last (`usize::MAX`); rendering them on the
-                        // heaviest chunk keeps them off the SWF's completion tail.
-                        outs.extend(render_as2(&prepared, deobfuscate).into_iter().map(|(path, text)| (usize::MAX, path, text)));
+        while let Some(work) = pop_work(&sched, max_active_heavy) {
+            let _abort = AbortOnPanic(&sched);
+            match work {
+                Work::Whole(i) => match load_swf(&inputs[i].input) {
+                    Ok(loaded) => {
+                        let (method_bodies, bytecode_bytes) = (loaded.method_bodies, loaded.bytecode_bytes);
+                        record(i, method_bodies, bytecode_bytes, Ok(export_loaded(loaded, &inputs[i].key, output_root, deobfuscate)));
                     }
-                    record_task(i, outs, &merges, &results, inputs, output_root, prescan_started);
+                    Err(e) => record(i, 0, 0, Err(e)),
+                },
+                Work::PrepareHeavy(i, admitted) => {
+                    let mut guard = PrepareGuard { sched: &sched, bytes: admitted, committed: false };
+                    match load_swf(&inputs[i].input) {
+                        // The release of the admission happens when `guard` drops.
+                        Err(e) => record(i, 0, 0, Err(e)),
+                        Ok(loaded) => match prepare(loaded, deobfuscate) {
+                            Err(loaded) => {
+                                // An ambiguous ABC: serial export, outside the heavy budget.
+                                drop(guard);
+                                let (method_bodies, bytecode_bytes) = (loaded.method_bodies, loaded.bytecode_bytes);
+                                record(i, method_bodies, bytecode_bytes, Ok(export_loaded(loaded, &inputs[i].key, output_root, deobfuscate)));
+                            }
+                            Ok(plan) => {
+                                let PreparedPlan { prepared, mut packs, as2_swf, method_bodies, bytecode_bytes } = plan;
+                                let target = output_root.join(&inputs[i].key);
+                                precreate_script_dirs(&target, &packs);
+                                if packs.is_empty() {
+                                    drop(prepared);
+                                    let (files, errors) = as2_swf.map_or((0, Vec::new()), |swf| write_as2_scripts(&swf, &target, deobfuscate));
+                                    record(i, method_bodies, bytecode_bytes, Ok(BatchOutcome { files, errors }));
+                                } else {
+                                    packs.sort_by(|a, b| b.weight.cmp(&a.weight).then(a.order.cmp(&b.order)));
+                                    let mut tasks: Vec<PackTask> = Vec::with_capacity(packs.len().div_ceil(PACKS_PER_MICRO_BATCH));
+                                    let mut rest = packs.into_iter();
+                                    loop {
+                                        let chunk: Vec<PackPlan> = rest.by_ref().take(PACKS_PER_MICRO_BATCH).collect();
+                                        if chunk.is_empty() {
+                                            break;
+                                        }
+                                        let weight = chunk.iter().map(|p| p.weight).sum();
+                                        tasks.push(PackTask { index: i, prepared: prepared.clone(), chunk, weight, chunk_idx: tasks.len() });
+                                    }
+                                    drop(prepared);
+                                    merges.lock().unwrap_or_else(PoisonError::into_inner)[i] =
+                                        Some(ShardState { remaining: tasks.len(), files: 0, errors: Vec::new(), as2_swf, method_bodies, bytecode_bytes, admitted_bytes: admitted });
+                                    guard.commit(tasks);
+                                }
+                            }
+                        },
+                    }
+                }
+                Work::Packs(task) => {
+                    let PackTask { index, prepared, chunk, .. } = task;
+                    let target = output_root.join(&inputs[index].key);
+                    let (files, errors) = render_and_write_packs(&prepared, &chunk, &target.join(Kind::Scripts.dir()), deobfuscate);
+                    // The shared owner is released before the SWF can count as finished, and
+                    // so before its admission is returned.
+                    drop(chunk);
+                    drop(prepared);
+                    let done = {
+                        let mut guard = merges.lock().unwrap_or_else(PoisonError::into_inner);
+                        let st = guard[index].as_mut().expect("shard state");
+                        st.files += files;
+                        st.errors.extend(errors);
+                        st.remaining -= 1;
+                        if st.remaining == 0 {
+                            guard[index].take()
+                        } else {
+                            None
+                        }
+                    };
+                    let Some(mut st) = done else { continue };
+                    if let Some(swf) = st.as2_swf.take() {
+                        let (files, errors) = write_as2_scripts(&swf, &target, deobfuscate);
+                        st.files += files;
+                        st.errors.extend(errors);
+                    }
+                    st.errors.sort();
+                    record(index, st.method_bodies, st.bytecode_bytes, Ok(BatchOutcome { files: st.files, errors: st.errors }));
+                    release_heavy(&sched, st.admitted_bytes, false);
                 }
             }
         }
     });
     let export = export_started.elapsed();
 
-    BatchStats { prescan, export, wall: wall.elapsed(), results: results.into_inner().expect("batch results").into_iter().flatten().collect() }
+    BatchStats { prescan, export, wall: wall.elapsed(), results: results.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter().flatten().collect() }
 }
 
-/// The collected outputs of one sharded SWF, waiting for its last task to merge them.
-struct ShardMerge {
-    remaining: usize,
-    /// (serial pack order, path, text); the AS2 scripts carry `usize::MAX` and stay last.
-    outs: Vec<(usize, String, String)>,
-    method_bodies: usize,
-    bytecode_bytes: u64,
+/// Exports one unsharded SWF into `<output_root>/<key>/` along the serial exporter's path,
+/// writing each script as it is rendered.
+fn export_loaded(loaded: LoadedSwf, key: &str, output_root: &Path, deobfuscate: bool) -> BatchOutcome {
+    let target = output_root.join(key);
+    let exporter = Exporter::with_parsed(&loaded.swf, loaded.abcs, deobfuscate);
+    let (files, errors) = exporter.write_scripts(&target);
+    BatchOutcome { files, errors }
 }
 
-/// Records one finished task's outputs; the worker that completes a SWF's last task takes the
-/// collected outputs and writes them, in serial order, while the other workers move on to
-/// other SWFs.
-fn record_task(i: usize, outs: Vec<(usize, String, String)>, merges: &Mutex<Vec<Option<ShardMerge>>>, results: &Mutex<Vec<Option<BatchItemResult>>>, inputs: &[BatchInput], output_root: &Path, prescan_started: Instant) {
-    let taken = {
-        let mut guard = merges.lock().expect("batch merge");
-        let Some(m) = guard[i].as_mut() else { return };
-        m.outs.extend(outs);
-        m.remaining -= 1;
-        (m.remaining == 0).then(|| std::mem::take(&mut m.outs))
-    };
-    let Some(mut outs) = taken else { return };
-    // The lock is released: the merge writes in the serial pack order, so directory creation
-    // (and its case on case-insensitive file systems) matches the serial export exactly.
-    outs.sort_by_key(|(order, _, _)| *order);
-    let target = output_root.join(&inputs[i].key);
-    precreate_script_dirs(&target, &outs);
-    let (mut files, mut errors) = (0usize, Vec::new());
-    for (_, path, text) in &outs {
-        match write_exported(&target, Kind::Scripts.dir(), path, text.as_bytes()) {
-            Ok(()) => files += 1,
-            Err(e) => errors.push(e),
+/// Writes the AS1/2 scripts of a sharded SWF; runs after every pack is on disk, so a colliding
+/// path keeps the last written value.
+fn write_as2_scripts(swf: &Swf, target: &Path, deobfuscate: bool) -> (usize, Vec<String>) {
+    let exporter = Exporter::new(swf);
+    exporter.set_deobfuscate(deobfuscate);
+    exporter.write_as2_scripts(target)
+}
+
+/// Creates the script directories of a sharded SWF in the serial pack order, so the spelling
+/// each directory keeps on a case-insensitive file system is the one the serial export creates
+/// first, no matter which micro-batch writes first.
+fn precreate_script_dirs(target: &Path, packs: &[PackPlan]) {
+    if packs.is_empty() {
+        return;
+    }
+    let scripts_dir = target.join(Kind::Scripts.dir());
+    let _ = std::fs::create_dir_all(&scripts_dir);
+    // Exact-case dedupe: a case-sensitive file system gets both spellings, a case-insensitive
+    // one keeps the first.
+    let mut seen: HashSet<&str> = HashSet::new();
+    for p in packs {
+        if let Some((parent, _)) = p.path.rsplit_once('/') {
+            if seen.insert(parent) {
+                let _ = std::fs::create_dir_all(scripts_dir.join(parent));
+            }
         }
     }
-    let (method_bodies, bytecode_bytes) = {
-        let guard = merges.lock().expect("batch merge");
-        let m = guard[i].as_ref().expect("shard merge");
-        (m.method_bodies, m.bytecode_bytes)
-    };
-    let elapsed = prescan_started.elapsed();
-    results.lock().expect("batch results")[i] = Some(BatchItemResult { method_bodies, bytecode_bytes, elapsed, outcome: Ok(BatchOutcome { files, errors }) });
-}
-
-/// Exports one unsharded SWF into `<output_root>/<key>/` along the serial exporter's path.
-fn export_one(item: PrescanItem, key: &str, output_root: &Path, deobfuscate: bool) -> Result<BatchOutcome, String> {
-    let target = output_root.join(key);
-    let exporter = Exporter::with_parsed(&item.swf, item.abcs, deobfuscate);
-    let (written, errors) = exporter.write_all(&target, &[Kind::Scripts], Options::default());
-    Ok(BatchOutcome { files: written.len(), errors })
 }
 
 /// Builds the shared owner of one eligible SWF: index, immutable context pieces and the pack
 /// plan with serial-order paths. `Err` hands the item back to the whole-SWF serial path when
 /// any ABC can not be proven order-independent.
-fn prepare(item: PrescanItem, deobfuscate: bool) -> Result<Arc<Prepared>, PrescanItem> {
+fn prepare(item: LoadedSwf, deobfuscate: bool) -> Result<PreparedPlan, LoadedSwf> {
     let index = crate::abc::decomp::index_for(&item.abcs.iter().map(|(_, a)| a).collect::<Vec<_>>());
     let swf_ctx = SwfContext::of(&item.swf);
     let embeds = Exporter::new(&item.swf).as3_embeds(false);
@@ -376,30 +592,28 @@ fn prepare(item: PrescanItem, deobfuscate: bool) -> Result<Arc<Prepared>, Presca
             }
         }
     }
-    Ok(Arc::new(Prepared { swf: item.swf, abcs: item.abcs, index, swf_ctx, embeds, ctxs, packs, method_bodies: item.method_bodies, bytecode_bytes: item.bytecode_bytes }))
+    // The SWF itself is kept only for its AS1/2 scripts; a pure AS3 SWF is released here.
+    let has_as2 = !crate::action::scripts::export_paths(&crate::action::scripts::tree(&item.swf)).is_empty();
+    let LoadedSwf { swf, abcs, method_bodies, bytecode_bytes } = item;
+    let as2_swf = has_as2.then_some(swf);
+    Ok(PreparedPlan { prepared: Arc::new(Prepared { abcs, index, swf_ctx, embeds, ctxs }), packs, as2_swf, method_bodies, bytecode_bytes })
 }
 
-/// Renders one micro-batch of packs with one context per ABC involved, each output tagged
-/// with its serial order.
-fn render_packs(prepared: &Prepared, chunk: &[PackPlan], deobfuscate: bool) -> Vec<(usize, String, String)> {
+/// Renders one micro-batch of packs with one context per ABC involved and writes each file
+/// right after it is rendered; no rendered text outlives its pack.
+fn render_and_write_packs(prepared: &Prepared, chunk: &[PackPlan], scripts_dir: &Path, deobfuscate: bool) -> (usize, Vec<String>) {
     let mut ctxs: HashMap<usize, Ctx<'_>> = HashMap::new();
-    chunk
-        .iter()
-        .map(|p| {
-            let ctx = ctxs.entry(p.abc).or_insert_with(|| pack_ctx(&prepared.abcs[p.abc].1, &prepared.ctxs[p.abc], &prepared.index, &prepared.swf_ctx, &prepared.embeds, deobfuscate));
-            let pack = Pack { script: p.script, traits: p.traits.clone(), is_simple: p.is_simple };
-            let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| script::pack_source(ctx, &pack))).unwrap_or_else(|_| "/*\r\n * Decompilation error\r\n */\r\n".into());
-            (p.order, p.path.clone(), text)
-        })
-        .collect()
-}
-
-/// Renders the AS1/2 scripts of a sharded SWF; runs after the packs in the merge, so a
-/// colliding path keeps the last written value.
-fn render_as2(prepared: &Prepared, deobfuscate: bool) -> Vec<(String, String)> {
-    let exporter = Exporter::new(&prepared.swf);
-    exporter.set_deobfuscate(deobfuscate);
-    exporter.export_as2_scripts(false).into_iter().map(|(_, f)| (f.name, String::from_utf8_lossy(&f.data).into_owned())).collect()
+    let (mut files, mut errors) = (0usize, Vec::new());
+    for p in chunk {
+        let ctx = ctxs.entry(p.abc).or_insert_with(|| pack_ctx(&prepared.abcs[p.abc].1, &prepared.ctxs[p.abc], &prepared.index, &prepared.swf_ctx, &prepared.embeds, deobfuscate));
+        let pack = Pack { script: p.script, traits: p.traits.clone(), is_simple: p.is_simple };
+        let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| script::pack_source(ctx, &pack))).unwrap_or_else(|_| "/*\r\n * Decompilation error\r\n */\r\n".into());
+        match write_exported_fast(scripts_dir, &p.path, text.as_bytes()) {
+            Ok(()) => files += 1,
+            Err(e) => errors.push(e),
+        }
+    }
+    (files, errors)
 }
 
 /// Builds a pack context from the prepared, immutable pieces; `ids` stays fresh per context.
@@ -483,7 +697,9 @@ fn pack_weight(abc: &Abc, script: usize, traits: &[usize]) -> u64 {
         }
     }
     n + bytes
-}#[cfg(test)]
+}
+
+#[cfg(test)]
 mod shard_tests {
     use super::*;
     use crate::abc::pool::{mn, ns, str_id};
@@ -595,7 +811,7 @@ mod shard_tests {
         }
         let bodies: usize = abcs.iter().map(|(_, a)| a.bodies.len()).sum();
         assert!(bodies > PACK_SHARD_MIN_BODIES, "{bodies} bodies");
-        let item = PrescanItem { swf, abcs, method_bodies: bodies, bytecode_bytes: 1000 };
+        let item = LoadedSwf { swf, abcs, method_bodies: bodies, bytecode_bytes: 1000 };
         let prepared = prepare(item, false).ok().expect("the clean ABC shards");
         // 40 class packs plus the script's own trailing pack.
         assert_eq!(prepared.packs.len(), 41, "one pack per class trait");
@@ -615,28 +831,7 @@ mod shard_tests {
         let at = swf.timeline.tags.iter().position(|t| t.code == crate::tags::code::END).unwrap_or(swf.timeline.tags.len());
         swf.insert_tag(&[at], crate::tags::Tag::new(crate::tags::code::DO_ABC2, body)).unwrap();
         let abcs = parse_abc_tags(&swf);
-        let item = PrescanItem { swf, abcs, method_bodies: bodies, bytecode_bytes: 1000 };
+        let item = LoadedSwf { swf, abcs, method_bodies: bodies, bytecode_bytes: 1000 };
         assert!(prepare(item, false).is_err(), "an ambiguous ABC keeps the whole SWF serial");
-    }
-}
-
-/// Creates the script directories of a sharded SWF in the serial pack order, so the
-/// spelling each directory keeps on a case-insensitive file system is the one the serial
-/// export creates first, no matter which micro-batch finishes first.
-fn precreate_script_dirs(target: &Path, outs: &[(usize, String, String)]) {
-    if outs.is_empty() {
-        return;
-    }
-    let scripts_dir = target.join(Kind::Scripts.dir());
-    let _ = std::fs::create_dir_all(&scripts_dir);
-    // Exact-case dedupe: a case-sensitive file system gets both spellings, a case-insensitive
-    // one keeps the first.
-    let mut seen: HashSet<&str> = HashSet::new();
-    for (_, p, _) in outs {
-        if let Some((parent, _)) = p.rsplit_once('/') {
-            if seen.insert(parent) {
-                let _ = std::fs::create_dir_all(scripts_dir.join(parent));
-            }
-        }
     }
 }

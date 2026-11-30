@@ -42,6 +42,11 @@ impl BigStackPool {
         self.pool.install(f)
     }
 
+    /// Number of worker threads in the pool.
+    pub(crate) fn threads(&self) -> usize {
+        self.pool.current_num_threads()
+    }
+
     /// Runs `f` on every worker of the pool, blocking until all of them have returned
     /// (crate-private: the batch scheduler gives each worker a task loop).
     pub(crate) fn broadcast<F>(&self, f: F)
