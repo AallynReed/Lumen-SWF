@@ -162,7 +162,8 @@ pub struct Exporter<'a> {
     jpeg_tables: Option<&'a [u8]>,
     renderer: Renderer<'a>,
     as3: OnceLock<As3>,
-    as2_fields: OnceLock<crate::action::decomp::uninit::Uninitialized>,
+    /// AS1/2 field detection, cached lazily for each deobfuscation mode.
+    as2_fields: [OnceLock<crate::action::decomp::uninit::Uninitialized>; 2],
     /// Automatic deobfuscation of every script this exporter decompiles, AS1/2 and AS3 alike.
     deobfuscate: Cell<bool>,
 }
@@ -200,7 +201,7 @@ impl<'a> Exporter<'a> {
     /// hands to every script this exporter decompiles.
     pub fn with_deobfuscate(swf: &'a Swf, deobfuscate: bool) -> Exporter<'a> {
         let jpeg_tables = swf.timeline.tags.iter().find(|t| t.code == JPEG_TABLES).map(|t| &t.body[..]);
-        Exporter { swf, names: Names::new(swf), jpeg_tables, renderer: Renderer::new(swf), as3: OnceLock::new(), as2_fields: OnceLock::new(), deobfuscate: Cell::new(deobfuscate) }
+        Exporter { swf, names: Names::new(swf), jpeg_tables, renderer: Renderer::new(swf), as3: OnceLock::new(), as2_fields: Default::default(), deobfuscate: Cell::new(deobfuscate) }
     }
 
     pub fn swf(&self) -> &'a Swf {
@@ -213,7 +214,6 @@ impl<'a> Exporter<'a> {
     }
 
     /// Updates the deobfuscation setting of an existing exporter (a UI preference toggle).
-    /// The cached AS1/2 field detection keeps the setting it was first built with.
     pub fn set_deobfuscate(&self, on: bool) {
         self.deobfuscate.set(on);
     }
@@ -890,14 +890,14 @@ impl<'a> Exporter<'a> {
 
     /// Decompiled ActionScript of one AS1/2 script.
     pub fn as2_source(&self, s: &crate::action::scripts::Source) -> String {
-        let fields = self.as2_fields.get_or_init(|| crate::action::decomp::swf_uninitialized_with(self.swf, self.deobfuscate.get()));
-        crate::action::decomp::source_text_with_cfg(self.swf, s, fields, self.deobfuscate.get(), &|_| {})
+        self.as2_source_with(s, &|_| {})
     }
 
     /// `as2_source` with a tree operation run on the decompiled statements before printing.
     pub fn as2_source_with(&self, s: &crate::action::scripts::Source, op: &(dyn Fn(&crate::abc::decomp::item::List) + Sync)) -> String {
-        let fields = self.as2_fields.get_or_init(|| crate::action::decomp::swf_uninitialized_with(self.swf, self.deobfuscate.get()));
-        crate::action::decomp::source_text_with_cfg(self.swf, s, fields, self.deobfuscate.get(), op)
+        let deobfuscate = self.deobfuscate.get();
+        let fields = self.as2_fields[usize::from(deobfuscate)].get_or_init(|| crate::action::decomp::swf_uninitialized_with(self.swf, deobfuscate));
+        crate::action::decomp::source_text_with_cfg(self.swf, s, fields, deobfuscate, op)
     }
 
     /// Writes `export_all` into `dir/<kind>/…`. Returns written paths and per-asset errors.

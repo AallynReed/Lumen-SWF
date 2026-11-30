@@ -105,6 +105,52 @@ fn as2_source_follows_the_deobfuscate_flag_on_a_jump_only_block() {
     assert_ne!(plain, deobfuscated, "the flag must change the AS1/2 source of one decoded list");
 }
 
+#[test]
+fn as2_class_fields_follow_the_exporter_toggle() {
+    use lumen::action::compile::{compile, Target};
+    use lumen::action::scripts::{export_paths, tree, Kind};
+    use lumen::tags::{code, Tag};
+
+    let actions = |text| compile(text, 10, Target::Actions, &[], None).unwrap().actions.to_bytes();
+    let mut init = 1u16.to_le_bytes().to_vec();
+    init.extend(actions("class CacheProbe { function CacheProbe() {} }"));
+    let mut exports = vec![1, 0, 1, 0]; // One exported sprite, with character ID 1.
+    exports.extend_from_slice(b"__Packages.CacheProbe\0");
+    let swf = lumen::Swf::new(
+        10,
+        lumen::types::Rect { x_min: 0, x_max: 0, y_min: 0, y_max: 0 },
+        24.0,
+        1,
+        vec![
+            Tag::new(code::DEFINE_SPRITE, vec![1, 0, 1, 0, 0x40, 0, 0, 0]),
+            Tag::new(code::EXPORT_ASSETS, exports),
+            Tag::new(code::DO_INIT_ACTION, init),
+            // These assignments are outside the class, so only the field scan adds declarations.
+            Tag::new(code::DO_ACTION, actions("if (1!=5) { CacheProbe.liveField = 1; } else { CacheProbe.deadField = 2; }")),
+            Tag::new(code::SHOW_FRAME, vec![]),
+            Tag::new(code::END, vec![]),
+        ],
+    );
+    let (_, class) = export_paths(&tree(&swf)).into_iter().find(|(_, s)| s.kind == Kind::DoInitAction).expect("AS2 class initializer");
+    let plain = Exporter::new(&swf).as2_source(&class);
+    let deobfuscated = Exporter::with_deobfuscate(&swf, true).as2_source(&class);
+    for source in [&plain, &deobfuscated] {
+        assert!(source.contains("class CacheProbe") && source.contains("var liveField;"), "{source}");
+    }
+    assert!(plain.contains("var deadField;"), "{plain}");
+    assert!(!deobfuscated.contains("deadField"), "{deobfuscated}");
+
+    for initial in [false, true] {
+        let exporter = Exporter::with_deobfuscate(&swf, initial);
+        for mode in [initial, !initial, initial] {
+            exporter.set_deobfuscate(mode);
+            let expected = if mode { &deobfuscated } else { &plain };
+            assert_eq!(&exporter.as2_source(&class), expected, "initial mode {initial}, current mode {mode}");
+            assert_eq!(&exporter.as2_source_with(&class, &|_| {}), expected, "source with hook, current mode {mode}");
+        }
+    }
+}
+
 /// A minimal AS3 ABC whose only method folds a constant condition when traps are removed.
 fn as3_flag_dependent_abc() -> lumen::abc::Abc {
     use lumen::abc::{asm::assemble_method, pcode::method_pcode, Abc, MethodBody, MethodInfo, Script};
