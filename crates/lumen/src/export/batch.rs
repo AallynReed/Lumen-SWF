@@ -12,13 +12,13 @@ use std::time::{Duration, Instant};
 use rayon::prelude::*;
 
 use super::unique_pack_path;
-use super::{parse_abc_tags, write_exported_fast, Exporter, Kind};
+use super::{pack_rel_path, parse_abc_tags, write_exported_fast, Exporter, Kind};
 use crate::abc::decomp::ctx::{Config, Ctx};
 use crate::abc::decomp::names::{allocates_ident, embed_stem, is_valid_name, strip_api_mark, Dotted, Idents as IdentsPool};
 use crate::abc::decomp::pool::BigStackPool;
 use crate::abc::decomp::script::{self, Pack};
 use crate::abc::decomp::SwfContext;
-use crate::abc::{ns_kind, Abc};
+use crate::abc::Abc;
 use crate::Swf;
 
 /// SWFs with more method bodies than this are sharded into pack micro-batches; all others
@@ -64,6 +64,15 @@ pub struct BatchItemResult {
     pub elapsed: Duration,
     /// `Err` when reading or parsing the SWF failed; the batch continues with other inputs.
     pub outcome: Result<BatchOutcome, String>,
+}
+
+impl BatchOutcome {
+    /// The outcome of one exported SWF, with its per-file errors in a stable order so the same
+    /// input reports them the same on one worker and on many.
+    fn new(files: usize, mut errors: Vec<String>) -> Self {
+        errors.sort();
+        BatchOutcome { files, errors }
+    }
 }
 
 /// Statistics of one `batch` run.
@@ -453,7 +462,7 @@ pub fn batch(pool: &BigStackPool, inputs: &[BatchInput], output_root: &Path, deo
                                 if packs.is_empty() {
                                     drop(prepared);
                                     let (files, errors) = as2_swf.map_or((0, Vec::new()), |swf| write_as2_scripts(&swf, &target, deobfuscate));
-                                    record(i, method_bodies, bytecode_bytes, Ok(BatchOutcome { files, errors }));
+                                    record(i, method_bodies, bytecode_bytes, Ok(BatchOutcome::new(files, errors)));
                                 } else {
                                     packs.sort_by(|a, b| b.weight.cmp(&a.weight).then(a.order.cmp(&b.order)));
                                     let mut tasks: Vec<PackTask> = Vec::with_capacity(packs.len().div_ceil(PACKS_PER_MICRO_BATCH));
@@ -501,8 +510,7 @@ pub fn batch(pool: &BigStackPool, inputs: &[BatchInput], output_root: &Path, deo
                         st.files += files;
                         st.errors.extend(errors);
                     }
-                    st.errors.sort();
-                    record(index, st.method_bodies, st.bytecode_bytes, Ok(BatchOutcome { files: st.files, errors: st.errors }));
+                    record(index, st.method_bodies, st.bytecode_bytes, Ok(BatchOutcome::new(st.files, st.errors)));
                     release_heavy(&sched, st.admitted_bytes, false);
                 }
             }
@@ -519,15 +527,13 @@ fn export_loaded(loaded: LoadedSwf, key: &str, output_root: &Path, deobfuscate: 
     let target = output_root.join(key);
     let exporter = Exporter::with_parsed(&loaded.swf, loaded.abcs, deobfuscate);
     let (files, errors) = exporter.write_scripts(&target);
-    BatchOutcome { files, errors }
+    BatchOutcome::new(files, errors)
 }
 
 /// Writes the AS1/2 scripts of a sharded SWF; runs after every pack is on disk, so a colliding
 /// path keeps the last written value.
 fn write_as2_scripts(swf: &Swf, target: &Path, deobfuscate: bool) -> (usize, Vec<String>) {
-    let exporter = Exporter::new(swf);
-    exporter.set_deobfuscate(deobfuscate);
-    exporter.write_as2_scripts(target)
+    Exporter::with_deobfuscate(swf, deobfuscate).write_as2_scripts(target)
 }
 
 /// Creates the script directories of a sharded SWF in the serial pack order, so the spelling
@@ -574,19 +580,8 @@ fn prepare(item: LoadedSwf, deobfuscate: bool) -> Result<PreparedPlan, LoadedSwf
         let ctx = pack_ctx(abc, &ctxs[ai], &index, &swf_ctx, &embeds, deobfuscate);
         for script in 0..abc.scripts.len() {
             for pack in script::packs(&ctx, script) {
-                let mut name = format!("script_{script}");
-                let mut package: Vec<String> = Vec::new();
-                for &t in &pack.traits {
-                    let tn = abc.scripts[script].traits[t].name;
-                    let k = ctx.names().simple_ns_kind(tn);
-                    if k == ns_kind::PACKAGE || k == ns_kind::PACKAGE_INTERNAL {
-                        name = ctx.names().name(tn, &[], false, true);
-                        let pkg = ctx.names().simple_ns_name(tn).unwrap_or_default();
-                        package = pkg.printable(&ctx.ids).split('.').filter(|p| !p.is_empty()).map(crate::names::make_file_name).collect::<Vec<_>>();
-                    }
-                }
-                package.push(format!("{}.as", crate::names::make_file_name(&name)));
-                let path = unique_pack_path(package.join("/"), ".as", &mut used);
+                let (rel, _) = pack_rel_path(abc, script, &pack.traits, &ctx.names(), &ctx.ids, ".as", false);
+                let path = unique_pack_path(rel, ".as", &mut used);
                 let weight = pack_weight(abc, script, &pack.traits);
                 packs.push(PackPlan { order: packs.len(), abc: ai, script, traits: pack.traits, is_simple: pack.is_simple, path, weight });
             }
