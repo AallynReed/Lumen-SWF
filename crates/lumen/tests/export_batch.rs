@@ -100,6 +100,46 @@ fn a_failing_input_does_not_stop_the_batch() {
 }
 
 #[test]
+fn error_order_is_deterministic_across_worker_counts() {
+    // 40 classes x 12 methods is 561 method bodies: the batch shards it on a multi-worker pool
+    // and exports it whole on a one-worker pool, so both paths report the same write failures.
+    let base = lumen::Swf::new(
+        10,
+        lumen::types::Rect { x_min: 0, x_max: 0, y_min: 0, y_max: 0 },
+        24.0,
+        1,
+        vec![lumen::tags::Tag::new(lumen::tags::code::SHOW_FRAME, vec![]), lumen::tags::Tag::new(lumen::tags::code::END, vec![])],
+    );
+    let swf = with_synth_abc(base, 0, 40, 12, &[]);
+    let root = temp_root("error-order");
+    written_save(&swf, &root);
+    let inputs = [BatchInput { input: root.join("swf.swf"), key: "k".into() }];
+    // The first four packs hold the case-colliding `Dup` names; occupying their paths with
+    // directories makes the write fail on both paths with the same messages.
+    let failing = ["Dup.as", "dup_2.as", "Dup2.as", "Dup3.as"];
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    for threads in [1, 4] {
+        let out = root.join(format!("out-{threads}"));
+        let scripts = out.join("k").join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        for name in failing {
+            std::fs::create_dir_all(scripts.join(name)).unwrap();
+        }
+        let pool = BigStackPool::new(threads, 8 << 20).unwrap();
+        let stats = batch::batch(&pool, &inputs, &out, false);
+        let o = stats.results[0].outcome.as_ref().expect("export succeeded");
+        let prefix = format!("{}", out.display());
+        let errors: Vec<String> = o.errors.iter().map(|e| e.replace(&prefix, "<OUT>")).collect();
+        assert_eq!(errors.len(), failing.len(), "workers {threads}: {errors:?}");
+        assert!(errors.windows(2).all(|w| w[0] <= w[1]), "workers {threads}: errors are sorted: {errors:?}");
+        seen.push(errors);
+        std::fs::remove_dir_all(&out).ok();
+    }
+    assert_eq!(seen[0], seen[1], "one worker and four workers report the same errors in the same order");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn single_worker_batch_streams_in_order_and_reports_the_timing_split() {
     let Some(as3) = corpus("as3/as3.swf") else {
         eprintln!("test corpus not found; skipping");
