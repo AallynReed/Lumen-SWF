@@ -99,6 +99,41 @@ fn a_failing_input_does_not_stop_the_batch() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+#[test]
+fn single_worker_batch_streams_in_order_and_reports_the_timing_split() {
+    let Some(as3) = corpus("as3/as3.swf") else {
+        eprintln!("test corpus not found; skipping");
+        return;
+    };
+    // ok, failing, ok: one pass in input order, recovery after a failure, no schedule.
+    let inputs = [
+        BatchInput { input: as3.clone(), key: "a".into() },
+        BatchInput { input: PathBuf::from("missing.swf"), key: "gone".into() },
+        BatchInput { input: as3, key: "b".into() },
+    ];
+    let pool = BigStackPool::new(1, 8 << 20).unwrap();
+    let root = temp_root("one-worker");
+    let stats = batch::batch(&pool, &inputs, &root, false);
+    assert_eq!(stats.prescan, std::time::Duration::ZERO, "the 1T path has no prescan pass");
+    assert!(stats.export > std::time::Duration::ZERO, "export covers the single-pass load");
+    assert!(stats.wall >= stats.export);
+    assert_eq!(stats.results.len(), 3);
+    let [a, gone, b] = stats.results.as_slice() else {
+        panic!("results are in input order");
+    };
+    // Workload metadata comes from the same single pass that exports.
+    assert!(a.method_bodies > 0 && a.bytecode_bytes > 0);
+    let oa = a.outcome.as_ref().expect("a exported");
+    assert!(oa.errors.is_empty() && oa.files > 0);
+    assert!(gone.outcome.is_err(), "the missing input failed in place");
+    let ob = b.outcome.as_ref().expect("b exported after the failure");
+    assert!(ob.errors.is_empty() && ob.files > 0);
+    assert!(!root.join("gone").exists(), "the failed input wrote nothing");
+    // Elapsed stays cumulative from the batch start along the ordered pass.
+    assert!(a.elapsed <= gone.elapsed && gone.elapsed <= b.elapsed);
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// One ABC of `classes` classes with `methods` instance methods each; classes 0/1 collide in
 /// file name so the serial dedupe produces the `_2` form.
 fn synth_abc(tag: usize, classes: usize, methods: usize, extra: &[&str]) -> lumen::abc::Abc {
@@ -224,6 +259,58 @@ fn an_ambiguous_abc_keeps_the_whole_swf_on_the_serial_path() {
     assert!(o.errors.is_empty(), "{}", o.errors.join("\n"));
     let got = collect(&root.join("serial"));
     assert_same_files("fallback", &got, &reference);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn multiple_heavy_swfs_stream_under_bounded_admission() {
+    let Some(base) = corpus("as2/as2.swf") else {
+        eprintln!("test corpus not found; skipping");
+        return;
+    };
+    let base_swf = lumen::Swf::parse(&std::fs::read(&base).unwrap()).unwrap();
+    let add_packages = |mut swf: lumen::Swf, tag: usize, heavy_class: usize| {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(format!("abc{tag}").as_bytes());
+        body.push(0);
+        body.extend_from_slice(&synth_abc_packages(tag, 40, 12, heavy_class, 3, &[]).to_bytes());
+        let at = swf.timeline.tags.iter().position(|t| t.code == lumen::tags::code::END).unwrap_or(swf.timeline.tags.len());
+        swf.insert_tag(&[at], lumen::tags::Tag::new(lumen::tags::code::DO_ABC2, body)).unwrap();
+        swf
+    };
+    // Five heavy SWFs (more than 500 bodies each, mixing flat and case-folded package layouts
+    // over an AS1/2 base) and two light ones; each is its own serial reference.
+    let mut swfs: Vec<lumen::Swf> = Vec::new();
+    for n in 0..5usize {
+        let swf = if n % 2 == 0 { with_synth_abc(base_swf.clone(), n, 40, 12, &[]) } else { add_packages(base_swf.clone(), n, 1 + n) };
+        swfs.push(swf);
+    }
+    swfs.push(base_swf.clone());
+    swfs.push(with_synth_abc(base_swf.clone(), 9, 3, 2, &[]));
+    let root = temp_root("admission");
+    let mut inputs = Vec::new();
+    let mut references = Vec::new();
+    for (n, swf) in swfs.iter().enumerate() {
+        std::fs::write(root.join(format!("in{n}.swf")), swf.save(&lumen::SaveOptions { compression: lumen::Compression::None, encrypt: false }).unwrap()).unwrap();
+        inputs.push(BatchInput { input: root.join(format!("in{n}.swf")), key: format!("k{n}") });
+        let reference_root = root.join(format!("ref{n}"));
+        lumen::export::Exporter::new(swf).write_all(&reference_root, &[lumen::export::Kind::Scripts], lumen::export::Options::default());
+        references.push(collect(&reference_root));
+    }
+    for threads in [1, 2, 4, 8] {
+        let pool = BigStackPool::new(threads, 8 << 20).unwrap();
+        let out = root.join(format!("out-{threads}"));
+        let stats = batch::batch(&pool, &inputs, &out, false);
+        assert_eq!(stats.results.len(), inputs.len());
+        for (n, r) in stats.results.iter().enumerate() {
+            let o = r.outcome.as_ref().expect("export succeeded");
+            assert!(o.errors.is_empty(), "{}", o.errors.join("\n"));
+            assert_eq!(o.files, references[n].len(), "workers {threads}, input {n}: file count");
+            assert_same_files(&format!("workers {threads}, input {n}"), &collect(&out.join(format!("k{n}"))), &references[n]);
+        }
+        std::fs::remove_dir_all(&out).ok();
+    }
     std::fs::remove_dir_all(&root).ok();
 }
 
