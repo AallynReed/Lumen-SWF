@@ -84,6 +84,20 @@ With a Flex SDK (FLEX_HOME, or +flexlib=<sdk>/frameworks) the SDK's flex-config.
         #[arg(long)]
         pcode: bool,
     },
+    /// Export the scripts of every SWF listed in a manifest with one pool of large-stack workers
+    #[command(after_help = "Examples:
+  lumen-swf-cli export-batch manifest.txt outroot
+  lumen-swf-cli export-batch manifest.txt outroot --threads 16")]
+    ExportBatch {
+        /// UTF-8 manifest with one `input[\toutput-key]` per line; inputs are relative to the
+        /// manifest's directory
+        manifest: PathBuf,
+        /// Root directory the output keys are created under
+        output_root: PathBuf,
+        /// Worker threads of the batch pool
+        #[arg(long, default_value_t = 8)]
+        threads: usize,
+    },
     /// Render a character (by id) or a root frame (frame:N, 1-based) to .svg or .png
     #[command(after_help = "Examples:
   lumen-swf-cli render movie.swf 12 shape.svg
@@ -539,14 +553,14 @@ fn tag_at<'a>(swf: &'a Swf, path: &str) -> Result<&'a lumen::Tag> {
     swf.tag(&p).ok_or_else(|| anyhow!("no tag at '{path}'"))
 }
 
-/// The AS3 method of `name` labelled `label`, with the ABC tag that holds it.
-fn as3_method(swf: &Swf, name: &str, label: &str) -> Result<(Vec<usize>, lumen::abc::Abc, lumen::abc::scripts::MethodRef)> {
+/// The AS3 method of `name` labelled `label`, with its ABC tag and script index.
+fn as3_method(swf: &Swf, name: &str, label: &str) -> Result<(Vec<usize>, lumen::abc::Abc, usize, lumen::abc::scripts::MethodRef)> {
     use lumen::abc::scripts::{entries, methods};
     for (path, abc) in abcs(swf) {
         let Some(e) = entries(&abc).into_iter().find(|e| e.full_name() == name) else { continue };
         let all = methods(&abc, &e);
         return match all.iter().find(|m| m.label == label) {
-            Some(m) => Ok((path, abc.clone(), m.clone())),
+            Some(m) => Ok((path, abc, e.script, m.clone())),
             None => Err(anyhow!("{name} has no method '{label}'; it has: {}", all.iter().map(|m| m.label.as_str()).collect::<Vec<_>>().join(", "))),
         };
     }
@@ -558,9 +572,84 @@ fn save(swf: &Swf, out: &PathBuf) -> Result<()> {
     std::fs::write(out, swf.save(&opts)?).with_context(|| format!("writing {}", out.display()))
 }
 
+/// Parses and validates a batch manifest: every non-empty line is `input[\toutput-key]`, the
+/// input relative to the manifest's directory (absolute paths pass through) and the key a
+/// relative directory under the output root (default: the input's file stem). Empty fields,
+/// unsafe keys, duplicate targets and nested keys are rejected with their line number before
+/// scheduling.
+fn parse_batch_manifest(manifest: &Path) -> Result<Vec<lumen::export::batch::BatchInput>> {
+    let text = std::fs::read_to_string(manifest).with_context(|| format!("reading {}", manifest.display()))?;
+    // An editor on Windows may save the manifest with a UTF-8 BOM. It is not part of the first
+    // line's input, and dropping it before `lines` keeps every line number as written.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text.as_str());
+    let dir = manifest.parent().unwrap_or(Path::new("."));
+    let mut inputs = Vec::new();
+    // (normalized components, line, key) of the accepted keys, for duplicate and nesting checks.
+    let mut accepted: Vec<(Vec<String>, usize, String)> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bad = |msg: String| anyhow!("manifest line {}: {msg}", n + 1);
+        let (input, key) = match line.split_once('\t') {
+            Some((i, k)) => (i.trim(), k.trim()),
+            None => (line, ""),
+        };
+        if input.is_empty() {
+            return Err(bad("empty input path".into()));
+        }
+        let input = dir.join(input);
+        let key = if key.is_empty() {
+            input.file_stem().and_then(|s| s.to_str()).ok_or_else(|| bad(format!("input '{}' has no file stem", input.display())))?.to_string()
+        } else {
+            key.to_string()
+        };
+        // Only plain components are accepted: `..`, `.`, absolute and drive-relative keys
+        // (`C:foo`) could escape or alias the output root.
+        let comps: Vec<String> = Path::new(&key)
+            .components()
+            .map(|c| match c {
+                std::path::Component::Normal(s) => Ok(s.to_string_lossy().into_owned()),
+                _ => Err(format!("output key '{key}' must be a relative path of plain components")),
+            })
+            .collect::<Result<_, _>>()
+            .map_err(bad)?;
+        if comps.is_empty() {
+            return Err(bad(format!("output key '{key}' is empty")));
+        }
+        // Normalize keys case-insensitively, with trailing dots and spaces stripped, on every
+        // platform: a manifest is a portable artifact, so the same keys must be accepted or rejected
+        // identically on Windows, macOS (APFS) and a case-sensitive Linux file system, and two keys
+        // must never race for the same physical directory.
+        let comps = comps.into_iter().map(|c| c.to_lowercase().trim_end_matches(['.', ' ']).to_string()).collect::<Vec<_>>();
+        if comps.iter().any(|c| c.is_empty()) {
+            return Err(bad(format!("output key '{key}' has a component that is empty after normalization")));
+        }
+        // The scripts folder of a key is where its export writes; two keys conflict when one
+        // scripts folder contains the other, while plain siblings stay allowed.
+        let mut script_path = comps.clone();
+        script_path.push("scripts".into());
+        if let Some(prev) = accepted.iter().find(|(c, _, _)| *c == script_path) {
+            return Err(bad(format!("duplicate output key '{key}' (line {})", prev.1)));
+        }
+        if let Some((_, prev, other)) = accepted.iter().find(|(c, _, _)| {
+            let (long, short) = if script_path.len() >= c.len() { (&script_path[..], &c[..]) } else { (&c[..], &script_path[..]) };
+            long.starts_with(short)
+        }) {
+            return Err(bad(format!("output key '{key}' overlaps output key '{other}' (line {prev})")));
+        }
+        accepted.push((script_path, n + 1, key.clone()));
+        inputs.push(lumen::export::batch::BatchInput { input, key });
+    }
+    if inputs.is_empty() {
+        return Err(anyhow!("the manifest has no entries"));
+    }
+    Ok(inputs)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    lumen::set_auto_deobfuscate(cli.deobfuscate);
     match cli.cmd {
         Cmd::Mxmlc { args } => {
             let (opts, output, configs) = mxmlc_options(&args)?;
@@ -655,10 +744,36 @@ fn main() -> Result<()> {
                 kinds.iter().map(|k| Kind::parse(k).ok_or_else(|| anyhow!("unknown kind '{k}'"))).collect::<Result<_>>()?
             };
             let opts = Options { png_only: png, wav_only: wav, shapes_png, frames_svg, texts_svg, zoom, scripts_pcode: pcode };
-            let (written, errors) = Exporter::new(&swf).write_all(&outdir, &kinds, opts);
+            let (written, errors) = Exporter::with_deobfuscate(&swf, cli.deobfuscate).write_all(&outdir, &kinds, opts);
             println!("{} files written to {}", written.len(), outdir.display());
             for e in &errors {
                 eprintln!("error: {e}");
+            }
+        }
+        Cmd::ExportBatch { manifest, output_root, threads } => {
+            let inputs = parse_batch_manifest(&manifest)?;
+            let pool = lumen::abc::decomp::BigStackPool::new(threads.max(1), 32 << 20)?;
+            let stats = lumen::export::batch::batch(&pool, &inputs, &output_root, cli.deobfuscate);
+            println!("prescan {:.1?}, export {:.1?}, wall {:.1?}", stats.prescan, stats.export, stats.wall);
+            let mut failed = 0;
+            for (input, r) in inputs.iter().zip(&stats.results) {
+                match &r.outcome {
+                    Ok(o) => {
+                        for e in &o.errors {
+                            eprintln!("error: {}: {e}", input.input.display());
+                        }
+                        failed += usize::from(!o.errors.is_empty());
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        failed += 1;
+                    }
+                }
+            }
+            let files: usize = stats.results.iter().map(|r| r.outcome.as_ref().ok().map_or(0, |o| o.files)).sum();
+            println!("{} of {} inputs exported, {} files", inputs.len() - failed, inputs.len(), files);
+            if failed > 0 {
+                return Err(anyhow!("{failed} inputs failed"));
             }
         }
         Cmd::Render { file, what, out, zoom } => {
@@ -705,7 +820,10 @@ fn main() -> Result<()> {
         }
         Cmd::Pcode { file, name, method: Some(label) } => {
             let swf = open(&file)?;
-            let (_, abc, m) = as3_method(&swf, &name, &label)?;
+            let (_, mut abc, script, m) = as3_method(&swf, &name, &label)?;
+            if cli.deobfuscate {
+                lumen::abc::decomp::deobf::remove_traps_script(&mut abc, script);
+            }
             print!("{}", m.pcode(&abc));
         }
         Cmd::Pcode { file, name, method: None } => {
@@ -714,14 +832,14 @@ fn main() -> Result<()> {
             for (_, abc) in abcs(&swf) {
                 for e in lumen::abc::scripts::entries(&abc) {
                     if e.full_name() == name {
-                        print!("{}", lumen::abc::scripts::entry_pcode(&abc, &e));
+                        print!("{}", lumen::abc::scripts::entry_pcode_with(&abc, &e, cli.deobfuscate));
                         found = true;
                     }
                 }
             }
             for (n, src) in as2_scripts(&swf) {
                 if n == name {
-                    print!("{}", lumen::action::pcode::to_pcode(&src.actions(&swf)));
+                    print!("{}", lumen::action::pcode::to_pcode(&src.actions_with(&swf, cli.deobfuscate)));
                     found = true;
                 }
             }
@@ -735,11 +853,12 @@ fn main() -> Result<()> {
             let refs: Vec<&lumen::abc::Abc> = all.iter().map(|(_, a)| a).collect();
             let index = lumen::abc::decomp::index_for(&refs);
             let ctx = lumen::abc::decomp::SwfContext::of(&swf);
+            let cfg = lumen::abc::decomp::ctx::Config { deobfuscate: cli.deobfuscate, ..Default::default() };
             let mut found = false;
             for (_, abc) in &all {
                 for e in lumen::abc::scripts::entries(abc) {
                     if e.full_name() == name {
-                        print!("{}", lumen::abc::decomp::entry_source(&index, abc, &e, &ctx));
+                        print!("{}", lumen::abc::decomp::entry_source_with(&index, abc, &e, &ctx, cfg.clone()));
                         found = true;
                     }
                 }
@@ -751,7 +870,7 @@ fn main() -> Result<()> {
         Cmd::As2 { file, name } => {
             let swf = open(&file)?;
             let src = as2_scripts(&swf).into_iter().find(|(n, _)| *n == name).map(|(_, s)| s).ok_or_else(|| anyhow!("no script named '{name}'"))?;
-            print!("{}", Exporter::new(&swf).as2_source(&src));
+            print!("{}", Exporter::with_deobfuscate(&swf, cli.deobfuscate).as2_source(&src));
         }
         Cmd::Replace { input, output, target, data, method, raw, chars } => {
             let mut swf = open(&input)?;
@@ -769,7 +888,7 @@ fn main() -> Result<()> {
                     None => lumen::importers::import(&mut swf, &p, &bytes)?,
                 }
             } else if let Some(label) = method {
-                let (path, mut abc, m) = as3_method(&swf, &target, &label)?;
+                let (path, mut abc, _, m) = as3_method(&swf, &target, &label)?;
                 lumen::abc::asm::assemble_method(&mut abc, m.method, m.owner, &text())?;
                 swf.set_abc(&path, &abc)?;
             } else if let Some((_, src)) = as2_scripts(&swf).into_iter().find(|(n, _)| *n == target) {
@@ -790,7 +909,7 @@ fn main() -> Result<()> {
             } else if let Some((path, id)) = abcs(&swf).iter().find_map(|(p, a)| lumen::abc::scripts::entries(a).into_iter().find(|e| e.full_name() == target).map(|e| (p.clone(), e.id()))) {
                 let dir = data.parent().map(Path::to_path_buf).unwrap_or_default();
                 let include = |name: &str| std::fs::read(dir.join(name)).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
-                lumen::edit::set_script_source_with(&mut swf, &path, &id, &text(), &include).map_err(|e| anyhow!("line {}: {}", e.line, e.message))?;
+                lumen::edit::set_script_source_with_cfg(&mut swf, &path, &id, &text(), &include, cli.deobfuscate).map_err(|e| anyhow!("line {}: {}", e.line, e.message))?;
             } else {
                 return Err(anyhow!("no character or script '{target}'"));
             }
@@ -830,7 +949,7 @@ fn main() -> Result<()> {
                 None => lumen::xfl::FlaVersion::Cs6,
             };
             let mtime = std::fs::metadata(&input).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
-            let opts = lumen::xfl::Options { compressed, version, export_script: !no_scripts, timestamp: mtime, ..Default::default() };
+            let opts = lumen::xfl::Options { compressed, version, export_script: !no_scripts, deobfuscate: cli.deobfuscate, timestamp: mtime, ..Default::default() };
             let base = output.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "movie".into());
             let dir = output.parent().map(Path::to_path_buf).unwrap_or_default();
             let out = lumen::xfl::convert(&swf, &base, &opts)?;

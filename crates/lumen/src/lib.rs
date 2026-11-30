@@ -34,8 +34,4 @@ pub use error::{Error, Result};
 pub use swf::{SaveOptions, Swf};
 pub use tags::Tag;
 
-/// Turns automatic deobfuscation on or off for everything decompiled afterwards.
-pub fn set_auto_deobfuscate(on: bool) {
-    abc::decomp::ctx::AUTO_DEOBFUSCATE.store(on, std::sync::atomic::Ordering::Relaxed);
-}
 pub mod xfl;

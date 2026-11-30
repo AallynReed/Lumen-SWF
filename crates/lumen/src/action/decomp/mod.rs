@@ -36,6 +36,16 @@ thread_local! {
     static SP: RefCell<Option<Rc<SpCtx>>> = const { RefCell::new(None) };
 }
 
+/// Restores the previous `SP` value when dropped, so an unwinding panic in a persistent worker
+/// cannot leave second-pass state behind for the tasks that run after it.
+struct SpGuard(Option<Rc<SpCtx>>);
+
+impl Drop for SpGuard {
+    fn drop(&mut self) {
+        SP.with(|c| *c.borrow_mut() = self.0.clone());
+    }
+}
+
 fn key_of(tr: &ActTr, start_ip: usize) -> Key {
     let list = &tr.actions[..tr.len];
     let addr = |a: Option<&Action>| a.map_or(u64::MAX, |a| a.address);
@@ -45,6 +55,7 @@ fn key_of(tr: &ActTr, start_ip: usize) -> Key {
 fn fork(tr: &ActTr) -> ActTr {
     let mut t = ActTr::new(tr.actions.clone(), tr.len, tr.version, tr.path.clone(), tr.inside_do_init, tr.inside_function, HashMap::new(), tr.vars.clone(), tr.funcs.clone());
     t.reg_names = tr.reg_names.clone();
+    t.deobfuscate = tr.deobfuscate;
     t
 }
 
@@ -53,9 +64,11 @@ enum Once {
     SecondPass(ASecondPass, List),
 }
 
-fn translate_once(tr: &ActTr, start_ip: usize) -> Once {
+/// Builds the AS1/2 graph of a record exactly as `translate_once` does (`make_graph` on the
+/// action list, with the translator's `Config.deobfuscate`), and hands it to `f`.
+fn with_as2_graph<R>(tr: &ActTr, start_ip: usize, f: impl FnOnce(&mut G<'_, '_, '_>) -> R) -> R {
     let abc = Abc::empty();
-    let ctx = Ctx::new(&abc, Config::default());
+    let ctx = Ctx::new(&abc, Config { deobfuscate: tr.deobfuscate, ..Default::default() });
     let body = MethodBody { method: 0, max_stack: 0, max_regs: 0, init_scope_depth: 0, max_scope_depth: 0, code: vec![], exceptions: vec![], traits: vec![] };
     let dummy = Tr {
         ctx: &ctx,
@@ -74,14 +87,20 @@ fn translate_once(tr: &ActTr, start_ip: usize) -> Once {
     let mut g = G::new(&dummy);
     g.act = Some(tr);
     g.heads = g.make_graph(&[]);
-    if g.heads.is_empty() {
-        return Once::Ok(empty_list());
-    }
-    let mut ld = Ld::new(Rc::new(Cell::new(0)));
-    match g.as2_translate(&mut ld) {
-        Ok(l) => Once::Ok(l),
-        Err((d, first)) => Once::SecondPass(d, first),
-    }
+    f(&mut g)
+}
+
+fn translate_once(tr: &ActTr, start_ip: usize) -> Once {
+    with_as2_graph(tr, start_ip, |g| {
+        if g.heads.is_empty() {
+            return Once::Ok(empty_list());
+        }
+        let mut ld = Ld::new(Rc::new(Cell::new(0)));
+        match g.as2_translate(&mut ld) {
+            Ok(l) => Once::Ok(l),
+            Err((d, first)) => Once::SecondPass(d, first),
+        }
+    })
 }
 
 /// `ActionGraph.translateViaGraph`.
@@ -130,26 +149,33 @@ pub fn translate_via_graph(mut tr: ActTr, start_ip: usize) -> Result<List, Strin
 
 /// `Action.actionsToTree` for a whole action record.
 pub fn actions_to_tree(list: &ActionList, inside_do_init: bool, path: &str, uninit: &Rc<uninit::Uninitialized>) -> Result<List, String> {
+    actions_to_tree_with_cfg(list, inside_do_init, path, uninit, false)
+}
+
+/// `actions_to_tree` with the `Config.deobfuscate` of the decompiler that renders the tree, so the
+/// graph it structures drops blocks made of a single jump (`flattenJumps`).
+pub fn actions_to_tree_with_cfg(list: &ActionList, inside_do_init: bool, path: &str, uninit: &Rc<uninit::Uninitialized>, deobfuscate: bool) -> Result<List, String> {
     let list = &cleaner::clean(list);
     let actions = Rc::new(list.actions.clone());
     let len = actions.len();
     let vars = Rc::new(RefCell::new(JMap::default()));
     let funcs = Rc::new(RefCell::new(JMap::default()));
     let ctx = Rc::new(SpCtx::default());
+    let outer = SP.with(|c| c.borrow().clone());
     ctx.collecting.set(true);
     SP.with(|c| *c.borrow_mut() = Some(ctx.clone()));
+    let _sp = SpGuard(outer);
     let mk = || {
         let mut t = ActTr::new(actions.clone(), len, list.version, path.to_string(), inside_do_init, false, HashMap::new(), vars.clone(), funcs.clone());
         t.uninit = uninit.clone();
+        t.deobfuscate = deobfuscate;
         t
     };
     let _ = translate_via_graph(mk(), 0);
     *vars.borrow_mut() = JMap::default();
     *funcs.borrow_mut() = JMap::default();
     ctx.collecting.set(false);
-    let r = translate_via_graph(mk(), 0);
-    SP.with(|c| *c.borrow_mut() = None);
-    r
+    translate_via_graph(mk(), 0)
 }
 
 /// `Helper.appendTimeoutCommentAs2`.
@@ -181,24 +207,28 @@ pub fn actions_to_source(list: &ActionList, inside_do_init: bool, header: Option
 
 /// `actions_to_source` with a `treeOperation` run on the decompiled top-level statements.
 pub fn actions_to_source_with(list: &ActionList, inside_do_init: bool, header: Option<&str>, path: &str, uninit: &uninit::Uninitialized, op: &(dyn Fn(&List) + Sync)) -> String {
+    actions_to_source_with_cfg(list, inside_do_init, header, path, uninit, false, op)
+}
+
+/// `actions_to_source_with` with automatic deobfuscation of the record, matching the
+/// `Config.deobfuscate` the AS3 decompiler receives.
+pub fn actions_to_source_with_cfg(list: &ActionList, inside_do_init: bool, header: Option<&str>, path: &str, uninit: &uninit::Uninitialized, deobfuscate: bool, op: &(dyn Fn(&List) + Sync)) -> String {
     crate::abc::decomp::with_big_stack(|| {
         let uninit = Rc::new(uninit.clone());
-        let tree = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::abc::decomp::method::with_deadline(|| actions_to_tree(list, inside_do_init, path, &uninit))));
+        // `actions_to_tree` restores the thread's `SP` and deadline through scope guards, so a
+        // caught panic or timeout here leaves no second-pass state for the next task.
+        let tree = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::abc::decomp::method::with_deadline(|| actions_to_tree_with_cfg(list, inside_do_init, path, &uninit, deobfuscate))));
         let tree = match tree {
             Ok(Some(t)) => Ok(t),
             Ok(None) => {
-                SP.with(|c| *c.borrow_mut() = None);
                 let mut w = Writer::new();
                 timeout_comment(&mut w, list.actions.len());
                 return w.finish();
             }
-            Err(e) => {
-                SP.with(|c| *c.borrow_mut() = None);
-                Err(e)
-            }
+            Err(e) => Err(e),
         };
         let abc = Abc::empty();
-        let ctx = Ctx::new(&abc, Config::default());
+        let ctx = Ctx::new(&abc, Config { deobfuscate, ..Default::default() });
         let mut ld = LocalData::new(&ctx);
         ld.as2 = true;
         let mut w = Writer::new();
@@ -252,17 +282,22 @@ pub fn is_class_source(swf: &crate::Swf, names: &crate::names::Names, s: &super:
 /// `SWF.calculateAs2UninitializedClassTraits`: decompiles every script once to find the fields
 /// AS2 classes use without declaring.
 pub fn swf_uninitialized(swf: &crate::Swf) -> uninit::Uninitialized {
+    swf_uninitialized_with(swf, false)
+}
+
+/// `swf_uninitialized` with automatic deobfuscation while reading each script.
+pub fn swf_uninitialized_with(swf: &crate::Swf, deobfuscate: bool) -> uninit::Uninitialized {
     let names = crate::names::Names::new(swf);
     let sources: Vec<super::scripts::Source> = super::scripts::export_paths(&super::scripts::tree(swf)).into_iter().map(|(_, s)| s).collect();
     if !sources.iter().any(|s| is_class_source(swf, &names, s)) {
         return Default::default();
     }
-    let lists: Vec<(bool, bool, ActionList)> = sources.iter().map(|s| (is_class_source(swf, &names, s), s.kind == super::scripts::Kind::DoInitAction, s.actions(swf))).collect();
+    let lists: Vec<(bool, bool, ActionList)> = sources.iter().map(|s| (is_class_source(swf, &names, s), s.kind == super::scripts::Kind::DoInitAction, s.actions_with(swf, deobfuscate))).collect();
     crate::abc::decomp::with_big_stack(|| {
         let empty = Rc::new(uninit::Uninitialized::default());
         let (mut classes, mut others) = (Vec::new(), Vec::new());
         for (is_class, init, list) in &lists {
-            let tree = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| actions_to_tree(list, *init, "", &empty))).ok().and_then(|r| r.ok()).unwrap_or_else(empty_list);
+            let tree = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| actions_to_tree_with_cfg(list, *init, "", &empty, deobfuscate))).ok().and_then(|r| r.ok()).unwrap_or_else(empty_list);
             if *is_class {
                 classes.push(tree);
             } else {
@@ -280,10 +315,15 @@ pub fn source_text(swf: &crate::Swf, s: &super::scripts::Source, uninit: &uninit
 
 /// `source_text` with a tree operation run before printing.
 pub fn source_text_with(swf: &crate::Swf, s: &super::scripts::Source, uninit: &uninit::Uninitialized, op: &(dyn Fn(&List) + Sync)) -> String {
+    source_text_with_cfg(swf, s, uninit, false, op)
+}
+
+/// `source_text_with` with automatic deobfuscation while reading and printing the script.
+pub fn source_text_with_cfg(swf: &crate::Swf, s: &super::scripts::Source, uninit: &uninit::Uninitialized, deobfuscate: bool, op: &(dyn Fn(&List) + Sync)) -> String {
     let names = crate::names::Names::new(swf);
     let empty = uninit::Uninitialized::default();
     let u = if is_class_source(swf, &names, s) { uninit } else { &empty };
-    actions_to_source_with(&s.actions(swf), s.kind == super::scripts::Kind::DoInitAction, s.header.as_deref(), "", u, op)
+    actions_to_source_with_cfg(&s.actions_with(swf, deobfuscate), s.kind == super::scripts::Kind::DoInitAction, s.header.as_deref(), "", u, deobfuscate, op)
 }
 
 fn dotted(it: &It) -> Option<String> {
@@ -305,4 +345,70 @@ pub fn class_traits(tree: &List) -> Vec<(String, Vec<String>, Option<String>)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod sp_tests {
+    use super::*;
+
+    #[test]
+    fn sp_guard_restores_the_outer_value_through_a_panic() {
+        let marker = Rc::new(SpCtx::default());
+        SP.with(|c| *c.borrow_mut() = Some(marker.clone()));
+        let r = std::panic::catch_unwind(|| {
+            let _sp = SpGuard(SP.with(|c| c.borrow().clone()));
+            SP.with(|c| *c.borrow_mut() = None);
+            panic!("boom");
+        });
+        assert!(r.is_err());
+        let restored = SP.with(|c| c.borrow().clone());
+        assert!(restored.is_some_and(|v| Rc::ptr_eq(&v, &marker)));
+        SP.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+mod deobfuscate_tests {
+    use super::*;
+
+    /// The parts reachable from the graph heads as `(start, end)`, following the graph's edges.
+    fn reachable_parts(list: &ActionList, deobfuscate: bool) -> Vec<(i32, i32)> {
+        let mut tr = ActTr::new(Rc::new(list.actions.clone()), list.actions.len(), list.version, String::new(), false, false, HashMap::new(), Rc::new(RefCell::new(JMap::default())), Rc::new(RefCell::new(JMap::default())));
+        tr.deobfuscate = deobfuscate;
+        with_as2_graph(&tr, 0, |g| {
+            let mut seen = vec![false; g.parts.len()];
+            let mut out = Vec::new();
+            let mut q: std::collections::VecDeque<usize> = g.heads.iter().copied().collect();
+            while let Some(p) = q.pop_front() {
+                if std::mem::replace(&mut seen[p], true) {
+                    continue;
+                }
+                out.push((g.parts[p].start, g.parts[p].end));
+                q.extend(g.parts[p].next.iter().copied());
+            }
+            out
+        })
+    }
+
+    fn is_jump_only_part(list: &ActionList, parts: &[(i32, i32)]) -> bool {
+        let actions = &list.actions;
+        parts.iter().any(|&(start, end)| start == end && start >= 0 && actions.get(start as usize).is_some_and(|a| matches!(a.op, crate::action::Op::Jump { .. })))
+    }
+
+    /// A `Jump` to the next block is bypassed only when `flattenJumps` runs, so the graph the
+    /// translator produces for the same decoded list depends on `ActTr.deobfuscate`, which
+    /// `translate_once` copies into the `Config` the graph reads.
+    #[test]
+    fn deobfuscate_flag_flattens_a_jump_only_block() {
+        let list = crate::action::asm::parse_pcode(
+            "ConstantPool \"a\" \"b\"\nPush 1\nIf loc1\nPush \"a\"\nTrace\nJump locEnd\nloc1:Jump loc2\nloc2:Push \"b\"\nTrace\nlocEnd:",
+            10,
+        )
+        .unwrap();
+        let plain = reachable_parts(&list, false);
+        let flagged = reachable_parts(&list, true);
+        assert!(is_jump_only_part(&list, &plain), "without the flag the jump-only block stays on a graph edge: {plain:?}");
+        assert!(!is_jump_only_part(&list, &flagged), "with the flag the jump-only block is bypassed: {flagged:?}");
+        assert_ne!(plain, flagged, "the flag must change the production graph");
+    }
 }

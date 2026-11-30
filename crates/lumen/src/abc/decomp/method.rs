@@ -59,6 +59,16 @@ thread_local! {
 /// Panic payload for a method that ran past its time limit.
 struct Timeout;
 
+/// Restores the thread's previous deadline when dropped, so an unwinding panic in a persistent
+/// worker cannot leave a stale deadline behind for the tasks that run after it.
+struct DeadlineGuard(Option<std::time::Instant>);
+
+impl Drop for DeadlineGuard {
+    fn drop(&mut self) {
+        DEADLINE.set(self.0);
+    }
+}
+
 const TIMEOUT_ERROR: &str = "\u{0}timeout";
 
 /// Aborts the current conversion once its time limit has passed.
@@ -70,14 +80,15 @@ pub fn check_deadline() {
     }
 }
 
-/// Runs `f` under the per-script time limit; `None` when it ran out.
+/// Runs `f` under the per-script time limit; `None` when it ran out. Nested calls inherit the
+/// outer deadline instead of restarting it.
 pub fn with_deadline<T>(f: impl FnOnce() -> T) -> Option<T> {
     let outer = DEADLINE.get();
+    let _guard = DeadlineGuard(outer);
     if outer.is_none() {
         DEADLINE.set(Some(std::time::Instant::now() + std::time::Duration::from_secs(TIMEOUT_SECS)));
     }
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-    DEADLINE.set(outer);
     match r {
         Ok(v) => Some(v),
         Err(e) if e.is::<Timeout>() && outer.is_none() => None,
@@ -201,11 +212,16 @@ pub fn convert(ctx: &Ctx, req: &MethodReq, cd: &mut ConvertData, seen: &HashSet<
 /// `convert` printing into a given null writer, so callers can tell whether anything was printed.
 pub fn convert_into(ctx: &Ctx, req: &MethodReq, cd: &mut ConvertData, seen: &HashSet<usize>, w: &mut Writer) -> Result<Converted, String> {
     let outer = DEADLINE.get();
-    if outer.is_none() {
-        DEADLINE.set(Some(std::time::Instant::now() + std::time::Duration::from_secs(TIMEOUT_SECS)));
-    }
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| convert_inner(ctx, req, cd, seen, w)));
-    DEADLINE.set(outer);
+    // The guard's scope ends before the match: the timeout fallback below counts instructions
+    // with `prepare_code`, which must not run under the already expired deadline and unwind a
+    // second time.
+    let r = {
+        let _guard = DeadlineGuard(outer);
+        if outer.is_none() {
+            DEADLINE.set(Some(std::time::Instant::now() + std::time::Duration::from_secs(TIMEOUT_SECS)));
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| convert_inner(ctx, req, cd, seen, w)))
+    };
     match r {
         Ok(v) => v,
         Err(e) if e.is::<Timeout>() => {
@@ -295,6 +311,41 @@ pub fn error_comment(w: &mut Writer, msg: &str) {
     w.append(" * Error type: ").append(msg).new_line();
     w.append(" */").new_line();
     w.append("throw new flash.errors.IllegalOperationError(\"Not decompiled due to error\");").new_line();
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[test]
+    fn panic_and_timeout_leave_no_deadline_behind() {
+        assert!(DEADLINE.get().is_none());
+        // A plain panic resumes outward and the guard restores the previous value.
+        let r = std::panic::catch_unwind(|| with_deadline(|| {
+            DEADLINE.set(Some(std::time::Instant::now()));
+            panic!("boom");
+        }));
+        assert!(r.is_err());
+        assert!(DEADLINE.get().is_none());
+        // A timeout with no outer deadline is reported as `None`, not unwound.
+        assert_eq!(with_deadline(|| {
+            DEADLINE.set(Some(std::time::Instant::now() - std::time::Duration::from_secs(1)));
+            check_deadline();
+        }), None);
+        assert!(DEADLINE.get().is_none());
+        // Nested calls inherit the outer deadline and resume its timeout to the outer catch.
+        assert_eq!(
+            with_deadline(|| {
+                DEADLINE.set(Some(std::time::Instant::now() - std::time::Duration::from_secs(1)));
+                with_deadline(|| {
+                    assert!(DEADLINE.get().is_some(), "nested calls inherit the outer deadline");
+                    check_deadline();
+                });
+            }),
+            None
+        );
+        assert!(DEADLINE.get().is_none());
+    }
 }
 
 fn register_count(code: &Code) -> usize {

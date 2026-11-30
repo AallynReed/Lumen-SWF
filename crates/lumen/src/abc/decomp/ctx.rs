@@ -20,12 +20,9 @@ pub struct Config {
     pub file_writer: bool,
 }
 
-/// The global automatic deobfuscation setting new configs start from.
-pub static AUTO_DEOBFUSCATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 impl Default for Config {
     fn default() -> Self {
-        Config { display_dup_instructions: false, qname_obfuscated_in_brackets: false, register_name_format: "_loc%d_".into(), local_names_from_debug: true, param_names: false, deobfuscate: AUTO_DEOBFUSCATE.load(std::sync::atomic::Ordering::Relaxed), pcode: false, file_writer: false }
+        Config { display_dup_instructions: false, qname_obfuscated_in_brackets: false, register_name_format: "_loc%d_".into(), local_names_from_debug: true, param_names: false, deobfuscate: false, pcode: false, file_writer: false }
     }
 }
 

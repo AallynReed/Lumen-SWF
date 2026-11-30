@@ -151,6 +151,16 @@ pub fn entry_pcode(abc: &Abc, e: &Entry) -> String {
     out
 }
 
+/// P-code of an entry with optional trap removal on a copy of its ABC.
+pub fn entry_pcode_with(abc: &Abc, e: &Entry, deobfuscate: bool) -> String {
+    if !deobfuscate {
+        return entry_pcode(abc, e);
+    }
+    let mut abc = abc.clone();
+    super::decomp::deobf::remove_traps_script(&mut abc, e.script);
+    entry_pcode(&abc, e)
+}
+
 /// A method that can be edited on its own in the p-code trait list.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MethodRef {

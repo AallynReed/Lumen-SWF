@@ -893,6 +893,16 @@ fn traits_remove_traps(abc: &mut Abc, traits: &[crate::abc::Trait], script: i32,
     n
 }
 
+/// Removes traps from one script's initializer and all of its traits.
+pub fn remove_traps_script(abc: &mut Abc, script: usize) -> usize {
+    let Some(sc) = abc.scripts.get(script) else { return 0 };
+    let init = sc.init;
+    let traits = sc.traits.clone();
+    let mut n = remove_traps(abc, init, true, script as i32, -1) as usize;
+    n += traits_remove_traps(abc, &traits, script as i32, -1, true);
+    n
+}
+
 /// Removes traps from every trait method of every script.
 pub fn remove_traps_all(abc: &mut Abc) -> usize {
     let mut n = 0;

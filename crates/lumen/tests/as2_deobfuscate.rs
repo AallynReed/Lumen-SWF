@@ -1,16 +1,15 @@
 //! `ActionScript2DeobfuscatorTest`, with automatic deobfuscation on.
 
 use lumen::action::compile::{compile, Target};
-use lumen::action::decomp::actions_to_source;
-use lumen::action::{read_action_list, ActionList};
+use lumen::action::decomp::actions_to_source_with_cfg;
+use lumen::action::{read_action_list_with, ActionList};
 
 const VERSION: u8 = 10;
 
 fn source(list: &ActionList) -> String {
     let bytes = list.to_bytes();
-    lumen::set_auto_deobfuscate(true);
-    let read = read_action_list(&bytes, 0, bytes.len(), list.version);
-    actions_to_source(&read, false, None, "", &Default::default()).replace("\r\n", "\n")
+    let read = read_action_list_with(&bytes, 0, bytes.len(), list.version, true);
+    actions_to_source_with_cfg(&read, false, None, "", &Default::default(), true, &|_| {}).replace("\r\n", "\n")
 }
 
 fn recompile(src: &str) -> String {
