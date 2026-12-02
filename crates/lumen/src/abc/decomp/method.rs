@@ -130,7 +130,7 @@ pub struct Converted {
 pub fn local_reg_names(ctx: &Ctx, method: usize, code: &Code, max_regs: usize) -> HashMap<i32, String> {
     let abc = ctx.abc;
     let mi = &abc.methods[method];
-    let mut ret = HashMap::new();
+    let mut ret = HashMap::with_capacity(mi.param_types.len() + 4);
     for i in 1..=mi.param_types.len() {
         let mut name = format!("param{i}");
         if mi.flags & method_flags::HAS_PARAM_NAMES != 0 && ctx.cfg.param_names {
@@ -162,8 +162,8 @@ pub fn local_reg_names(ctx: &Ctx, method: usize, code: &Code, max_regs: usize) -
 /// activation slot named after it.
 pub fn activation_param_names(ctx: &Ctx, method: usize, code: &Code) -> HashMap<i32, String> {
     let abc = ctx.abc;
-    let mut out = HashMap::new();
-    let (Some(body), mi) = (abc.body(method), &abc.methods[method]) else { return out };
+    let (Some(body), mi) = (abc.body(method), &abc.methods[method]) else { return HashMap::new() };
+    let mut out = HashMap::with_capacity(mi.param_types.len() + 2);
     if mi.flags & method_flags::NEED_ACTIVATION == 0 {
         return out;
     }
