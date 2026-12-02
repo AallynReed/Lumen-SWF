@@ -10,6 +10,8 @@ pub mod uninit;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::convert::Infallible;
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
 use crate::abc::decomp::ctx::{Config, Ctx, LocalData};
@@ -213,7 +215,68 @@ pub fn actions_to_source_with(list: &ActionList, inside_do_init: bool, header: O
 /// `actions_to_source_with` with automatic deobfuscation of the record, matching the
 /// `Config.deobfuscate` the AS3 decompiler receives.
 pub fn actions_to_source_with_cfg(list: &ActionList, inside_do_init: bool, header: Option<&str>, path: &str, uninit: &uninit::Uninitialized, deobfuscate: bool, op: &(dyn Fn(&List) + Sync)) -> String {
-    crate::abc::decomp::with_big_stack(|| {
+    source_cfg_impl::<Infallible, fn(&[It]) -> ControlFlow<Infallible, Infallible>>(list, inside_do_init, header, path, uninit, deobfuscate, op, None).source.unwrap_or_default()
+}
+
+/// Decompiled source and the value returned by the AST hook of
+/// [`actions_to_source_with_ast`].
+pub struct AstSource<R> {
+    /// Decompiled source. `None` when the hook returned [`ControlFlow::Break`] to skip it.
+    pub source: Option<String>,
+    /// The hook's value. `None` when decompilation failed or timed out before the hook ran.
+    pub ast: Option<R>,
+}
+
+/// `actions_to_source_with` plus an AST hook run on the finalized top-level statements.
+///
+/// The hook sees the same `[It]` slice the source is printed from, after the label dry run
+/// has set `label_used` and `label_required`, so an inspection does not need a source string.
+/// [`ControlFlow::Continue`] prints the source and returns it; [`ControlFlow::Break`] skips
+/// printing and returns only the hook's value, without building a source string.
+///
+/// The items are `Rc`-shared and mutated in place by the decompiler; the hook receives `&[It]`
+/// and must treat them as read-only. It runs synchronously on the big-stack worker inside the
+/// decompilation call (a scoped callback), so it cannot be stored or invoked later.
+pub fn actions_to_source_with_ast<R: Send>(
+    list: &ActionList,
+    inside_do_init: bool,
+    header: Option<&str>,
+    path: &str,
+    uninit: &uninit::Uninitialized,
+    op: &(dyn Fn(&List) + Sync),
+    ast: impl FnOnce(&[It]) -> ControlFlow<R, R> + Send,
+) -> AstSource<R> {
+    actions_to_source_with_ast_cfg(list, inside_do_init, header, path, uninit, false, op, ast)
+}
+
+/// `actions_to_source_with_ast` with automatic deobfuscation of the record.
+pub fn actions_to_source_with_ast_cfg<R: Send>(
+    list: &ActionList,
+    inside_do_init: bool,
+    header: Option<&str>,
+    path: &str,
+    uninit: &uninit::Uninitialized,
+    deobfuscate: bool,
+    op: &(dyn Fn(&List) + Sync),
+    ast: impl FnOnce(&[It]) -> ControlFlow<R, R> + Send,
+) -> AstSource<R> {
+    source_cfg_impl(list, inside_do_init, header, path, uninit, deobfuscate, op, Some(ast))
+}
+
+/// Shared body of `actions_to_source_with_cfg` and its AST variants. `ast: None` is fully
+/// specialized away, so the legacy path keeps its single dry-run-and-print `catch_unwind`.
+#[allow(clippy::too_many_arguments)]
+fn source_cfg_impl<R: Send, F: FnOnce(&[It]) -> ControlFlow<R, R> + Send>(
+    list: &ActionList,
+    inside_do_init: bool,
+    header: Option<&str>,
+    path: &str,
+    uninit: &uninit::Uninitialized,
+    deobfuscate: bool,
+    op: &(dyn Fn(&List) + Sync),
+    ast: Option<F>,
+) -> AstSource<R> {
+    crate::abc::decomp::with_big_stack(move || {
         let uninit = Rc::new(uninit.clone());
         // `actions_to_tree` restores the thread's `SP` and deadline through scope guards, so a
         // caught panic or timeout here leaves no second-pass state for the next task.
@@ -223,7 +286,7 @@ pub fn actions_to_source_with_cfg(list: &ActionList, inside_do_init: bool, heade
             Ok(None) => {
                 let mut w = Writer::new();
                 timeout_comment(&mut w, list.actions.len());
-                return w.finish();
+                return AstSource { source: Some(w.finish()), ast: None };
             }
             Err(e) => Err(e),
         };
@@ -231,12 +294,9 @@ pub fn actions_to_source_with_cfg(list: &ActionList, inside_do_init: bool, heade
         let ctx = Ctx::new(&abc, Config { deobfuscate, ..Default::default() });
         let mut ld = LocalData::new(&ctx);
         ld.as2 = true;
+        let mut ast_value: Option<R> = None;
+        let mut skipped = false;
         let mut w = Writer::new();
-        if let Some(h) = header {
-            w.append_no_hilight(h);
-            w.append_no_hilight("{").new_line();
-            w.indent();
-        }
         match tree {
             Ok(Ok(tree)) => {
                 op(&tree);
@@ -248,26 +308,81 @@ pub fn actions_to_source_with_cfg(list: &ActionList, inside_do_init: bool, heade
                     }
                 }
                 let items: Vec<It> = tree.borrow().clone();
+                // Set once the real print starts. A panic in the dry run or in the hook still
+                // sees the header the old code had written before its `mem::replace`; a panic
+                // during the real print must fall back to the old empty-writer bytes instead.
+                let mut rendering = false;
                 let printed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // `Writer::nul` finalizes `label_used`/`label_required`, so the hook sees the
+                    // item tree the source is printed from.
                     crate::abc::decomp::print::graph_to_string(&items, &mut Writer::nul(), &ld);
-                    let mut w2 = std::mem::replace(&mut w, Writer::new());
+                    if let Some(ast) = ast {
+                        match ast(&items) {
+                            // Inspection only: no source is built after the hook declines it.
+                            ControlFlow::Break(r) => return (Some(r), None),
+                            ControlFlow::Continue(r) => ast_value = Some(r),
+                        }
+                    }
+                    rendering = true;
+                    let mut w2 = Writer::new();
+                    open_header(&mut w2, header);
                     crate::abc::decomp::print::graph_to_string(&items, &mut w2, &ld);
-                    w2
+                    close_header(&mut w2, header);
+                    (ast_value.take(), Some(w2))
                 }));
                 match printed {
-                    Ok(w2) => w = w2,
-                    Err(_) => error_comment(&mut w, "Exception"),
+                    Ok((v, Some(w2))) => {
+                        ast_value = v;
+                        w = w2;
+                    }
+                    Ok((v, None)) => {
+                        ast_value = v;
+                        skipped = true;
+                    }
+                    Err(_) if rendering => {
+                        // The old code had swapped the header writer out before the real print, so
+                        // its panic fallback was the comment in an empty writer plus the closing
+                        // brace, with no header.
+                        error_comment(&mut w, "Exception");
+                        close_header(&mut w, header);
+                    }
+                    Err(_) => {
+                        // Dry run or hook failed: the header is still there, as it was before.
+                        open_header(&mut w, header);
+                        error_comment(&mut w, "Exception");
+                        close_header(&mut w, header);
+                    }
                 }
             }
-            Ok(Err(e)) => error_comment(&mut w, &e),
-            Err(_) => error_comment(&mut w, "Exception"),
+            Ok(Err(e)) => {
+                open_header(&mut w, header);
+                error_comment(&mut w, &e);
+                close_header(&mut w, header);
+            }
+            Err(_) => {
+                open_header(&mut w, header);
+                error_comment(&mut w, "Exception");
+                close_header(&mut w, header);
+            }
         }
-        if header.is_some() {
-            w.unindent();
-            w.append_no_hilight("}").new_line();
-        }
-        w.finish()
+        let source = (!skipped).then(|| w.finish());
+        AstSource { source, ast: ast_value }
     })
+}
+
+fn open_header(w: &mut Writer, header: Option<&str>) {
+    if let Some(h) = header {
+        w.append_no_hilight(h);
+        w.append_no_hilight("{").new_line();
+        w.indent();
+    }
+}
+
+fn close_header(w: &mut Writer, header: Option<&str>) {
+    if header.is_some() {
+        w.unindent();
+        w.append_no_hilight("}").new_line();
+    }
 }
 
 /// Whether a source is an AS2 class initializer (`needsCalculatingAS2UninitializeClassTraits`).

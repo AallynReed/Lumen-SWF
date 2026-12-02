@@ -124,6 +124,36 @@ pub struct Converted {
     pub local_reg_names: HashMap<i32, String>,
 }
 
+/// A function closure converted while printing a root method's converted tree
+/// (`NewFunctionAVM2Item.appendTo`). Collected by `ClosureCollector` while an opt-in pass prints
+/// that tree into the root's dry writer, after the closure's own nested closures, so records
+/// arrive in completion (postorder) order.
+///
+/// A reference to a method already on the call stack keeps its `\u{a7}\u{a7}method(N)` text and
+/// converts nothing (recursion is not a separate converted body), and a `NewFunction` without a
+/// body prints its empty block, so neither gets a record. Records are also not an exact mapping of
+/// every `K::NewFunction` node: occurrences whose conversion finished are listed (including
+/// failed conversions, recorded as `Err`), and a slot value moved out of its root list is listed
+/// through the initializer's extracted value rather than through a node of that root list, even
+/// when the declaration rendering omits the value.
+///
+/// A panic while a closure body is printing unwinds through the open occurrence scopes, so those
+/// scopes produce no record and their already-completed descendants are rolled back with them,
+/// keeping every `parent` resolvable within the pass; the root conversion catches the panic and
+/// reports `Err`, which marks that root's body incomplete. A panic while printing a moved
+/// declaration value is outside that catch and fails the whole inspection.
+pub struct ClosureRecord {
+    /// Occurrence ID, allocated before the closure's body printed; unique within a pass.
+    pub id: usize,
+    /// Occurrence ID of the closure whose body contains this one, if any.
+    pub parent: Option<usize>,
+    /// Method whose converted tree this closure was printed under.
+    pub root: usize,
+    /// Method converted for the closure.
+    pub method: usize,
+    pub result: Result<Converted, String>,
+}
+
 /// `MethodBody.getLocalRegNames`.
 pub fn local_reg_names(ctx: &Ctx, method: usize, code: &Code, max_regs: usize) -> HashMap<i32, String> {
     let abc = ctx.abc;
@@ -825,6 +855,18 @@ fn collect_uninitialized_inherited<'a>(ctx: &Ctx<'a>, class_index: i32, cd: &Con
     }
 }
 
+/// The script-initializer removal: a package or package-internal script slot's assigned value
+/// leaves the converted list for its package/declaration, so no print of the root tree reaches
+/// it. This is the exact condition `initializer_slots` uses; callers that need the opt-in
+/// closure capture add their own initializer-kind and command checks.
+pub(super) fn script_slot_moves_to_declaration(names: &super::names::Names<'_>, class_index: i32, t: &Trait) -> bool {
+    if class_index != -1 {
+        return false;
+    }
+    let k = names.simple_ns_kind(t.name);
+    k == crate::abc::ns_kind::PACKAGE || k == crate::abc::ns_kind::PACKAGE_INTERNAL
+}
+
 /// Class and script initializers: assigned slot values become `TraitSlotConst` items.
 fn initializer_slots(ctx: &Ctx, req: &MethodReq, cd: &ConvertData, list: &List, init: &[Trait]) {
     let abc = ctx.abc;
@@ -846,8 +888,7 @@ fn initializer_slots(ctx: &Ctx, req: &MethodReq, cd: &ConvertData, list: &List, 
         let ti = list.borrow()[i].clone();
         if let Some((_, a, tix)) = cmd_assigned.iter().find(|(c, _, _)| same(c, &ti)) {
             let t = &init[*tix];
-            let ns_kind = names.simple_ns_kind(t.name);
-            if req.class_index == -1 && (ns_kind == crate::abc::ns_kind::PACKAGE || ns_kind == crate::abc::ns_kind::PACKAGE_INTERNAL) {
+            if script_slot_moves_to_declaration(&names, req.class_index, t) {
                 list.borrow_mut().remove(i);
                 continue;
             }
@@ -1315,9 +1356,23 @@ pub fn print_new_function(it: &It, w: &mut Writer, ld: &LocalData) {
         call_stack.push(method);
         let req = MethodReq { method, is_static, script_index: script, class_index: class, init_traits: None, init_trait_classes: Vec::new(), initializer: 0, fqn: ld.fqn.clone(), call_stack, scope, path: format!("{path}/inner") };
         let mut cd = ConvertData::default();
-        match convert(ctx, &req, &mut cd, &ld.seen_methods) {
-            Ok(conv) => to_source(ctx, &req, &conv, &ld.seen_methods, ld.class_index, w),
-            Err(e) => error_comment(w, &e),
+        // The occurrence opens before the body prints, so nested closures name it as their parent.
+        // Only the opt-in inspection pass pays for the root lookup and scope bookkeeping; default
+        // printing leaves `scope` as `None`.
+        let scope = if w.is_inspect() {
+            // The first call-stack entry is the root method; it is always present.
+            let root = ld.call_stack.first().copied().unwrap_or(method);
+            w.closure_scope(root)
+        } else {
+            None
+        };
+        let r = convert(ctx, &req, &mut cd, &ld.seen_methods);
+        match &r {
+            Ok(conv) => to_source(ctx, &req, conv, &ld.seen_methods, ld.class_index, w),
+            Err(e) => error_comment(w, e),
+        }
+        if let Some(scope) = scope {
+            w.close_closure(scope, method, r);
         }
     }
     w.end_block();

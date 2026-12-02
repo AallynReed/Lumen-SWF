@@ -235,6 +235,17 @@ impl Idents {
         self.map.borrow().clone()
     }
 
+    /// A copy of the allocation list, for a probe print whose allocations must not outlive it.
+    /// Paired with [`Idents::restore`].
+    pub(crate) fn snapshot(&self) -> Vec<(String, String)> {
+        self.map.borrow().clone()
+    }
+
+    /// Restores `snapshot`, discarding every allocation made after it was taken.
+    pub(crate) fn restore(&self, snapshot: Vec<(String, String)>) {
+        *self.map.borrow_mut() = snapshot;
+    }
+
     fn map_get(&self, s: &str) -> Option<String> {
         self.map.borrow().iter().find(|(k, _)| k == s).map(|(_, v)| v.clone())
     }

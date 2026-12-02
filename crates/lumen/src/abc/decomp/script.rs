@@ -1,14 +1,15 @@
 //! AS3 source of whole scripts: script packs, trait printing and import resolution.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 
 use super::code::{op, Code};
 use super::ctx::{Ctx, LocalData};
 use super::index;
 use super::item::*;
-use super::method::{self, ConvertData, Converted, MethodReq, TRAIT_CLASS_INITIALIZER, TRAIT_INSTANCE_INITIALIZER, TRAIT_SCRIPT_INITIALIZER};
-use super::names::Dotted;
-use super::writer::Writer;
+use super::method::{self, ClosureRecord, ConvertData, Converted, MethodReq, TRAIT_CLASS_INITIALIZER, TRAIT_INSTANCE_INITIALIZER, TRAIT_SCRIPT_INITIALIZER};
+use super::names::{Dotted, Idents};
+use super::writer::{ClosureCollector, Writer};
 use crate::abc::opcodes::Operand;
 use crate::abc::{instance_flags, method_flags, ns_kind, trait_attr, Abc, Multiname, Trait, TraitData};
 
@@ -73,7 +74,7 @@ pub fn packs(ctx: &Ctx, script: usize) -> Vec<Pack> {
 /// Each pack's class path with its script's dependencies, as `SwfToSwcExporter` lists them.
 pub fn swc_packs(ctx: &Ctx, with_deps: bool) -> Vec<(Dotted, Vec<(Dotted, u8)>)> {
     let names = ctx.names();
-    let sp = Sp { ctx, cd: ConvertData::default(), convs: HashMap::new(), class_init_empty: HashMap::new(), script_init_empty: true, fla_ignored: HashMap::new() };
+    let sp = Sp { ctx, cd: ConvertData::default(), convs: HashMap::new(), class_init_empty: HashMap::new(), script_init_empty: true, fla_ignored: HashMap::new(), inspect: false, declaration_initializers: DeclarationInitializerLog::default() };
     let mut out = Vec::new();
     for script in 0..ctx.abc.scripts.len() {
         let mut deps = Deps::default();
@@ -151,6 +152,56 @@ fn push_dep(deps: &mut Deps, d: Dep) {
     }
 }
 
+/// A slot/const initializer expression that the printed declaration owns instead of the
+/// initializer method's converted body.
+///
+/// The expression is the extraction record's value (`ConvertData.assigned`), borrowed for the
+/// inspection callback; it is exactly the item the declaration prints after `=`.
+pub struct DeclarationInitializer<'a> {
+    /// Script index of the trait that owns the declaration.
+    pub script: usize,
+    /// Class index of the trait, or -1 for a script trait.
+    pub class: i32,
+    /// Namespace-qualified trait name, as `Multiname.getNameWithNamespace` renders it.
+    pub name: &'a Dotted,
+    /// The trait is a class static member; false for instance traits and script traits.
+    pub is_static: bool,
+    /// Method whose conversion produced the value.
+    pub method: usize,
+    /// The expression the declaration prints after `=`.
+    pub value: &'a It,
+}
+
+/// One recorded declaration initializer. `assigned` indexes `ConvertData.assigned`, so the log
+/// borrows the extraction's expression tree instead of cloning it.
+struct DeclarationInitializerRecord {
+    assigned: usize,
+    script: usize,
+    class: i32,
+    name: Dotted,
+    is_static: bool,
+    method: usize,
+}
+
+/// Opt-in collection of declaration initializers, deduplicated by extracted assigned value.
+#[derive(Default)]
+struct DeclarationInitializerLog {
+    values: Vec<DeclarationInitializerRecord>,
+}
+
+impl DeclarationInitializerLog {
+    fn contains(&self, assigned: usize) -> bool {
+        self.values.iter().any(|v| v.assigned == assigned)
+    }
+
+    fn record(&mut self, assigned: usize, script: usize, class: i32, is_static: bool, name: Dotted, method: usize) {
+        if self.contains(assigned) {
+            return;
+        }
+        self.values.push(DeclarationInitializerRecord { assigned, script, class, name, is_static, method });
+    }
+}
+
 /// Printing state of one script pack.
 struct Sp<'c, 'a> {
     ctx: &'c Ctx<'a>,
@@ -160,6 +211,117 @@ struct Sp<'c, 'a> {
     script_init_empty: bool,
     /// Instance traits left out in FLA mode, by class.
     fla_ignored: HashMap<usize, Vec<String>>,
+    /// Opt-in: report closures converted while printing, on the dry print of every root.
+    inspect: bool,
+    /// Opt-in: declaration initializer records; empty (and unallocated) on the default path.
+    declaration_initializers: DeclarationInitializerLog,
+}
+
+impl<'c, 'a> Sp<'c, 'a> {
+    /// Runs the conversion pass and a null-writer rendering pass, collecting the closures
+    /// converted under each root method. Only the opt-in hooks call this; the default
+    /// `pack_source` neither flags nor collects.
+    ///
+    /// Every root converts in `convert_body`, whose dry print writes to a null writer; in opt-in
+    /// mode that print reports the closures printed from that root's converted tree, whether or
+    /// not `append_pack` later renders the body. The null rendering pass reaches the print-time
+    /// fallback, whose conversion reports on its own null writer; rendering itself does not report.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `ctx.cfg.pcode` is set: p-code mode prints bodies without conversion, so the
+    /// inspection would otherwise succeed with an empty AST. `pack_source` itself still supports
+    /// p-code.
+    fn prepare_pack(&mut self, pack: &Pack) -> Vec<ClosureRecord> {
+        assert!(!self.ctx.cfg.pcode, "AST inspection requires pcode = false: p-code mode has no converted bodies");
+        self.inspect = true;
+        let collector = ClosureCollector::start();
+        self.convert_pack(pack);
+        self.append_pack(pack, &mut Writer::nul());
+        self.inspect = false;
+        collector.drain()
+    }
+
+    fn ast<'r>(&'r self, closures: &'r [ClosureRecord]) -> PackAst<'r> {
+        let mut order: Vec<usize> = self.convs.keys().copied().collect();
+        order.sort_unstable();
+        PackAst {
+            convs: &self.convs,
+            order,
+            class_init_empty: &self.class_init_empty,
+            script_init_empty: self.script_init_empty,
+            closures,
+            cd: &self.cd,
+            declaration_initializers: &self.declaration_initializers.values,
+        }
+    }
+}
+
+/// Converted bodies of one script pack, borrowed from the per-pack printing state.
+pub struct PackAst<'a> {
+    convs: &'a HashMap<usize, Result<Converted, String>>,
+    /// Method indices in the fixed order `methods` yields.
+    order: Vec<usize>,
+    class_init_empty: &'a HashMap<usize, bool>,
+    script_init_empty: bool,
+    closures: &'a [ClosureRecord],
+    cd: &'a ConvertData,
+    declaration_initializers: &'a [DeclarationInitializerRecord],
+}
+
+impl<'a> PackAst<'a> {
+    /// Converted bodies in method order.
+    pub fn methods(&self) -> impl Iterator<Item = (usize, &'a Result<Converted, String>)> + '_ {
+        self.order.iter().map(|&m| (m, &self.convs[&m]))
+    }
+
+    pub fn method(&self, method: usize) -> Option<&'a Result<Converted, String>> {
+        self.convs.get(&method)
+    }
+
+    /// Closures converted while printing, in the order their printing finished: a nested closure
+    /// comes before the closure that contains it. Repeated `(parent, method)` pairs are separate
+    /// occurrences in that order. Every `parent` resolves to a record in this slice: a scope
+    /// that fails mid-print rolls its completed descendants back instead of leaving them
+    /// orphaned, and the root's `Err` marks the body incomplete.
+    pub fn closures(&self) -> &'a [ClosureRecord] {
+        self.closures
+    }
+
+    /// Slot/const initializer expressions printed with their declaration instead of inside an
+    /// initializer method's converted body, borrowed from the extraction records that produced
+    /// them.
+    ///
+    /// Records arrive in extraction order first, then declarations not already recorded, in
+    /// rendering order. A value is listed once per extracted assignment, including scalar
+    /// values; rendering a declaration does not duplicate an extraction record.
+    ///
+    /// Extraction records do not require the declaration itself to render in this pack: a
+    /// trailing pack with no traits still reports the script slots its initializer moved out.
+    /// They therefore describe the extracted declaration expression, not the rendered text: a
+    /// declaration omitted by visibility or FLA rendering can still have its extraction record.
+    /// Render-time records cover only declarations this pass actually printed.
+    pub fn declaration_initializers(&self) -> impl Iterator<Item = DeclarationInitializer<'a>> + 'a {
+        let records: &'a [DeclarationInitializerRecord] = self.declaration_initializers;
+        let cd: &'a ConvertData = self.cd;
+        let assigned = &cd.assigned;
+        records.iter().map(move |r| DeclarationInitializer {
+            script: r.script,
+            class: r.class,
+            name: &r.name,
+            is_static: r.is_static,
+            method: r.method,
+            value: &assigned[r.assigned].1.value,
+        })
+    }
+
+    pub fn class_init_empty(&self, class: usize) -> Option<bool> {
+        self.class_init_empty.get(&class).copied()
+    }
+
+    pub fn script_init_empty(&self) -> bool {
+        self.script_init_empty
+    }
 }
 
 fn call_prop(it: &It) -> Option<(String, crate::abc::decomp::item::List)> {
@@ -185,13 +347,102 @@ fn prop_get(it: &It) -> Option<(It, Option<String>)> {
     }
 }
 
+/// Whether printing a value can convert a closure, including values whose closure is nested in
+/// an array or object literal.
+fn holds_new_function(value: &It) -> bool {
+    is::new_function(value) || all_sub_items(value).iter().any(is::new_function)
+}
+
+/// Restores the identifier pool's allocation list when dropped, unwind included. An extra probe
+/// print of a moved initializer value must leave the pool exactly as it found it: the mainline
+/// render prints the value only with its owning declaration, in whichever pack renders it, and
+/// an embed identifier allocated here would reorder the pool and change the printed names, and
+/// with them the paths of packs computed after this one.
+struct ProbeIdents<'a> {
+    ids: &'a Idents,
+    snapshot: Vec<(String, String)>,
+}
+
+impl<'a> ProbeIdents<'a> {
+    fn new(ids: &'a Idents) -> ProbeIdents<'a> {
+        ProbeIdents { ids, snapshot: ids.snapshot() }
+    }
+}
+
+impl Drop for ProbeIdents<'_> {
+    fn drop(&mut self) {
+        self.ids.restore(std::mem::take(&mut self.snapshot));
+    }
+}
+
+/// Prints a moved declaration value into a discarded inspecting writer, so its closures convert
+/// and report exactly as they would when the declaration renders. The root is the initializer
+/// method that produced the value.
+fn print_moved_value(ctx: &Ctx<'_>, req: &MethodReq<'_>, value: &It) {
+    let mut ld = LocalData::new(ctx);
+    ld.fqn = req.fqn.clone();
+    ld.class_index = req.class_index;
+    ld.call_stack = vec![req.method];
+    ld.instance_initializer = !req.is_static && req.class_index >= 0;
+    // This print only converts and reports closures, so the root's mark and text-length tracking
+    // (initializer-empty flags) stay as conversion left them.
+    let mut w = Writer::nul();
+    w.set_inspect(true);
+    // The probe still resolves names through the shared `ctx.ids`; the pool snapshot keeps the
+    // extra print from shifting later embed-name allocations away from the mainline order.
+    let pool = ProbeIdents::new(&ctx.ids);
+    super::print::ts(value, &mut w, &ld);
+    drop(pool);
+}
+
 /// AS3 source of a script pack (`ScriptPack.toSource`).
 pub fn pack_source(ctx: &Ctx, pack: &Pack) -> String {
-    let mut sp = Sp { ctx, cd: ConvertData::default(), convs: HashMap::new(), class_init_empty: HashMap::new(), script_init_empty: true, fla_ignored: HashMap::new() };
+    let mut sp = Sp { ctx, cd: ConvertData::default(), convs: HashMap::new(), class_init_empty: HashMap::new(), script_init_empty: true, fla_ignored: HashMap::new(), inspect: false, declaration_initializers: DeclarationInitializerLog::default() };
     sp.convert_pack(pack);
     let mut w = if ctx.cfg.file_writer { Writer::stream() } else { Writer::new() };
     sp.append_pack(pack, &mut w);
     w.finish()
+}
+
+/// Runs `inspect` on one pack's converted bodies after the conversion pass and a null-writer
+/// printing pass, without producing the source. The conversion and printing are the ones the
+/// printed source uses; the default `pack_source` does neither pass extra.
+///
+/// `inspect` is called once, synchronously, on the caller's thread and stack frame, and must only
+/// read the views it is given: it runs before any source is produced and its result is returned
+/// unchanged. A panic in it propagates to the caller exactly as one during `pack_source` does.
+///
+/// # Panics
+///
+/// Panics before calling `inspect` when `ctx.cfg.pcode` is set: p-code mode has no converted
+/// bodies, so a successful return would be an empty, false AST. The callback is not invoked.
+pub fn inspect_pack<R>(ctx: &Ctx, pack: &Pack, inspect: impl FnOnce(PackAst<'_>) -> R) -> R {
+    let mut sp = Sp { ctx, cd: ConvertData::default(), convs: HashMap::new(), class_init_empty: HashMap::new(), script_init_empty: true, fla_ignored: HashMap::new(), inspect: false, declaration_initializers: DeclarationInitializerLog::default() };
+    let closures = sp.prepare_pack(pack);
+    inspect(sp.ast(&closures))
+}
+
+/// The source `pack_source` prints, with one chance to inspect the converted bodies and either
+/// keep the normal rendering (`Continue`) or replace it (`Break`). `inspect` runs once,
+/// synchronously, on the caller's thread and stack frame, and only reads its views; a panic in it
+/// propagates as one during `pack_source` does.
+///
+/// # Panics
+///
+/// Panics before calling `inspect` when `ctx.cfg.pcode` is set: p-code mode has no converted
+/// bodies, so the callback would receive an empty, false AST. The callback is not invoked and no
+/// source is produced. Normal p-code output through `pack_source` is unaffected.
+pub fn pack_source_with_ast<R>(ctx: &Ctx, pack: &Pack, inspect: impl FnOnce(PackAst<'_>) -> ControlFlow<R, R>) -> (R, Option<String>) {
+    let mut sp = Sp { ctx, cd: ConvertData::default(), convs: HashMap::new(), class_init_empty: HashMap::new(), script_init_empty: true, fla_ignored: HashMap::new(), inspect: false, declaration_initializers: DeclarationInitializerLog::default() };
+    let closures = sp.prepare_pack(pack);
+    match inspect(sp.ast(&closures)) {
+        ControlFlow::Continue(r) => {
+            let mut w = if ctx.cfg.file_writer { Writer::stream() } else { Writer::new() };
+            sp.append_pack(pack, &mut w);
+            (r, Some(w.finish()))
+        }
+        ControlFlow::Break(r) => (r, None),
+    }
 }
 
 /// Text with its own indentation, line by line under the writer's.
@@ -252,8 +503,51 @@ impl<'c, 'a> Sp<'c, 'a> {
             w.append(" ");
             return;
         }
+        // The root's conversion prints its tree once into this null writer; in opt-in mode that
+        // print reports the closures under this root. Call sites always pass a throwaway writer.
+        if self.inspect {
+            w.set_inspect(true);
+        }
         let r = method::convert_into(self.ctx, req, &mut self.cd, &HashSet::new(), w);
         self.convs.insert(req.method, r);
+        if self.inspect && matches!(req.initializer, TRAIT_INSTANCE_INITIALIZER | TRAIT_SCRIPT_INITIALIZER) {
+            self.print_moved_initializers(req);
+        }
+    }
+
+    /// Slot values that conversion removed from the root's converted list are printed later with
+    /// the owning declaration (or not at all), so no print of that root tree reaches them. The
+    /// removal rule is the extraction's own, exposed by `method::script_slot_moves_to_declaration`.
+    /// In opt-in mode each such value is recorded from the extraction record, and values holding
+    /// closures are printed once here under the initializer method that assigned them, with the
+    /// same expression entry the declaration uses.
+    fn print_moved_initializers(&mut self, req: &MethodReq) {
+        let Some(init) = req.init_traits else { return };
+        // A failed conversion may have partially updated `assigned`; only a converted root is
+        // reported here. The declaration render below records values that still print.
+        let Some(Ok(_)) = self.convs.get(&req.method) else { return };
+        let names = self.ctx.names();
+        let owner_script = req.script_index.max(0) as usize;
+        let owner_is_static = req.class_index >= 0 && req.is_static;
+        // `ConvertData.assigned` holds entries in the order conversion extracted them, which is
+        // the initializer trait/statement order, so records and occurrence IDs stay deterministic.
+        let assigned = &self.cd.assigned;
+        for (i, (p, a)) in assigned.iter().enumerate() {
+            if a.method != req.method || a.command.is_none() {
+                continue;
+            }
+            let Some(t) = init.iter().find(|t| std::ptr::eq(*t, *p)) else { continue };
+            let removed = req.initializer == TRAIT_INSTANCE_INITIALIZER
+                || (req.initializer == TRAIT_SCRIPT_INITIALIZER && method::script_slot_moves_to_declaration(&names, req.class_index, t));
+            if !removed {
+                continue;
+            }
+            let name = names.name_with_ns(t.name, true);
+            self.declaration_initializers.record(i, owner_script, req.class_index, owner_is_static, name, a.method);
+            if holds_new_function(&a.value) {
+                print_moved_value(self.ctx, req, &a.value);
+            }
+        }
     }
 
     fn print_body(&mut self, req: &MethodReq, class_index: i32, w: &mut Writer) {
@@ -262,6 +556,9 @@ impl<'c, 'a> Sp<'c, 'a> {
             return;
         }
         if !self.convs.contains_key(&req.method) {
+            // Dry conversion into a null writer before the real print. In opt-in mode
+            // `convert_body` reports the closures of this conversion on that writer; the print
+            // below goes to the rendering writer, which does not report.
             let mut nw = Writer::nul();
             self.convert_body(req, &mut nw);
         }
@@ -546,6 +843,28 @@ impl<'c, 'a> Sp<'c, 'a> {
         w.new_line();
     }
 
+    /// Records the initializer value this declaration prints, in opt-in mode. Extraction already
+    /// recorded values it moved out of a successfully converted initializer; a failed conversion,
+    /// or an assigned value extraction did not move, is recorded here. Its closures convert here
+    /// too, because no body print reached them.
+    fn record_declaration_initializer(&mut self, t: &'a Trait, is_static: bool, script: usize, class: i32, fqn: &[Dotted]) {
+        let Some((assigned, method)) = self.cd.assigned.iter().enumerate().find_map(|(i, (p, a))| std::ptr::eq(*p, t).then_some((i, a.method))) else { return };
+        if self.declaration_initializers.contains(assigned) {
+            return;
+        }
+        let name = self.names().name_with_ns(t.name, true);
+        let owner_is_static = class >= 0 && is_static;
+        self.declaration_initializers.record(assigned, script, class, owner_is_static, name, method);
+        if holds_new_function(&self.cd.assigned[assigned].1.value) {
+            let mut req = MethodReq::new(method);
+            req.is_static = is_static;
+            req.script_index = script as i32;
+            req.class_index = class;
+            req.fqn = fqn.to_vec();
+            print_moved_value(self.ctx, &req, &self.cd.assigned[assigned].1.value);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn trait_to_string(&mut self, t: &'a Trait, is_static: bool, script: usize, class: i32, w: &mut Writer, fqn: &mut Vec<Dotted>, inside_interface: bool) {
         match t.data {
@@ -553,6 +872,9 @@ impl<'c, 'a> Sp<'c, 'a> {
             TraitData::Method { method, .. } | TraitData::Getter { method, .. } | TraitData::Setter { method, .. } => self.method_to_string(t, method, is_static, script, class, w, fqn, inside_interface),
             TraitData::Function { method, .. } => self.function_to_string(t, method, is_static, script, class, w, fqn, inside_interface),
             TraitData::Slot { .. } | TraitData::Const { .. } => {
+                if self.inspect {
+                    self.record_declaration_initializer(t, is_static, script, class, fqn);
+                }
                 let cd = self.cd.clone();
                 slot_to_string(self.ctx, &cd, t, is_static, class, w, fqn, inside_interface);
             }
@@ -1446,4 +1768,200 @@ pub fn print_trait_slot_const(it: &It, w: &mut Writer, ld: &LocalData) {
     cd.assigned.push((t as *const Trait, method::Assigned { command: None, value, initializer, method }));
     let inside_interface = class > -1 && abc.instances.get(class as usize).is_some_and(|i| i.flags & instance_flags::INTERFACE != 0);
     slot_to_string(ld.ctx, &cd, t, is_static, class, w, &ld.fqn, inside_interface);
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use crate::abc::decomp::ctx::Config;
+    use crate::abc::{MethodBody, MethodInfo};
+
+    fn add_method(abc: &mut Abc) -> usize {
+        let m = abc.methods.len();
+        abc.methods.push(MethodInfo { param_types: vec![], return_type: 0, name: 0, flags: 0, optional: vec![], param_names: vec![] });
+        let b = abc.bodies.len();
+        abc.bodies.push(MethodBody { method: m, max_stack: 3, max_regs: 2, init_scope_depth: 0, max_scope_depth: 1, code: vec![0x47], exceptions: vec![], traits: vec![] });
+        abc.body_of.push(Some(b));
+        m
+    }
+
+    fn assemble(abc: &mut Abc, m: usize, code: &str) {
+        let text = crate::abc::pcode::method_pcode(abc, m);
+        let start = text.find("      code\n").unwrap() + "      code\n".len();
+        let end = text.find("      end ; code").unwrap();
+        let text = format!("{}{code}\n{}", &text[..start], &text[end..]);
+        crate::abc::asm::assemble_method(abc, m, None, &text).unwrap();
+    }
+
+    /// One script-level function whose body stores a closure; the script has a second method too.
+    fn function_with_closure() -> (Abc, usize, usize) {
+        let mut abc = Abc::parse(&Abc::empty().to_bytes()).unwrap();
+        let f = add_method(&mut abc);
+        let g = add_method(&mut abc);
+        assemble(&mut abc, f, r#"getlocal0
+pushscope
+getlocal0
+newfunction 1
+setproperty QName(PackageNamespace(""),"h")
+returnvoid"#);
+        assemble(&mut abc, g, "getlocal0\npushscope\nreturnvoid");
+        let ns = crate::abc::pool::ns(&mut abc, ns_kind::PACKAGE, "");
+        let name = crate::abc::pool::qname(&mut abc, ns, "fn");
+        abc.scripts.push(crate::abc::Script { init: f, traits: vec![Trait { name, attrs: 0, data: TraitData::Function { slot_id: 0, method: f }, metadata: vec![] }] });
+        (abc, f, g)
+    }
+
+    /// `print_body` converts a body that the conversion pass skipped, into a null writer. In
+    /// opt-in mode that null writer reports the closures of the converted body, so a fallback
+    /// conversion (here forced by starting at `append_pack` with an empty `convs`) is not lost.
+    /// Production pre-converts every root, so this path is defensive; the test pins that it keeps
+    /// the hook contract if it ever runs.
+    #[test]
+    fn fallback_conversion_reports_its_closures() {
+        let (abc, f, g) = function_with_closure();
+        let ctx = Ctx::new(&abc, Config::default());
+        let pack = Pack { script: 0, traits: vec![0], is_simple: false };
+        let mut sp = Sp { ctx: &ctx, cd: ConvertData::default(), convs: HashMap::new(), class_init_empty: HashMap::new(), script_init_empty: true, fla_ignored: HashMap::new(), inspect: true, declaration_initializers: DeclarationInitializerLog::default() };
+        assert!(sp.convs.is_empty(), "the conversion pass is deliberately skipped");
+        let collector = ClosureCollector::start();
+        sp.append_pack(&pack, &mut Writer::nul());
+        let closures = collector.drain();
+        assert!(matches!(sp.convs.get(&f), Some(Ok(_))), "print_body converted the skipped body");
+        assert_eq!(closures.len(), 1, "the fallback conversion reported its closure: {closures_len}", closures_len = closures.len());
+        assert_eq!(closures[0].method, g);
+        assert_eq!(closures[0].root, f);
+        assert_eq!(closures[0].parent, None);
+        assert!(sp.inspect, "the opt-in flag is still the caller's to clear");
+    }
+
+    /// With a collector active, default printing must still report nothing: it never asks for a
+    /// closure scope and never records a declaration initializer.
+    #[test]
+    fn default_printing_reports_nothing() {
+        let (abc, _, _) = function_with_closure();
+        let ctx = Ctx::new(&abc, Config::default());
+        let pack = Pack { script: 0, traits: vec![0], is_simple: false };
+        let mut sp = Sp { ctx: &ctx, cd: ConvertData::default(), convs: HashMap::new(), class_init_empty: HashMap::new(), script_init_empty: true, fla_ignored: HashMap::new(), inspect: false, declaration_initializers: DeclarationInitializerLog::default() };
+        let collector = ClosureCollector::start();
+        sp.convert_pack(&pack);
+        sp.append_pack(&pack, &mut Writer::nul());
+        let closures = collector.drain();
+        assert!(closures.is_empty(), "default printing must not report closures");
+        assert!(sp.declaration_initializers.values.is_empty(), "default printing must not record declaration initializers");
+    }
+
+    /// A script whose initializer assigns each package slot a scalar through `setslot` on the
+    /// global object: the same shape `initializer_slots` moves out of the converted list.
+    fn scalar_slot_script(count: usize) -> (Abc, usize) {
+        let mut abc = Abc::parse(&Abc::empty().to_bytes()).unwrap();
+        let init = add_method(&mut abc);
+        let mut code = String::from("getlocal0\npushscope\n");
+        for i in 0..count {
+            code.push_str(&format!("getglobalscope\npushbyte {}\nsetslot {}\n", i + 1, i));
+        }
+        code.push_str("returnvoid");
+        assemble(&mut abc, init, &code);
+        let kinds = [ns_kind::PACKAGE, ns_kind::PACKAGE_INTERNAL];
+        let mut traits = Vec::new();
+        for i in 0..count {
+            let ns = crate::abc::pool::ns(&mut abc, kinds[i], &format!("pkg{i}"));
+            let name = crate::abc::pool::qname(&mut abc, ns, &format!("slot{i}"));
+            traits.push(Trait { name, attrs: 0, data: TraitData::Slot { slot_id: i, type_name: 0, value: None }, metadata: vec![] });
+        }
+        abc.scripts.push(crate::abc::Script { init, traits });
+        (abc, init)
+    }
+
+    /// In a multi-definition script the initializer converts in the trailing pack with no traits,
+    /// so no declaration of that pack reaches `trait_to_string`; the extraction must still report
+    /// the moved scalar values, and their borrowed values must be the extracted expressions.
+    #[test]
+    fn trailing_pack_reports_moved_scalar_declaration_initializers() {
+        let (abc, init) = scalar_slot_script(2);
+        let ctx = Ctx::new(&abc, Config::default());
+        let pack = packs(&ctx, 0).into_iter().find(|p| p.traits.is_empty()).expect("the trailing script pack");
+        let reported: Vec<(usize, i32, bool, Dotted, usize, bool)> = inspect_pack(&ctx, &pack, |ast| {
+            ast.declaration_initializers().map(|d| (d.script, d.class, d.is_static, d.name.clone(), d.method, is::new_function(d.value))).collect()
+        });
+        assert_eq!(reported.len(), 2, "both moved package slot values: {reported:?}");
+        assert_eq!(reported[0], (0, -1, false, Dotted::new(&["pkg0", "slot0"]), init, false));
+        assert_eq!(reported[1], (0, -1, false, Dotted::new(&["pkg1", "slot1"]), init, false), "assignment order");
+    }
+
+    /// A single-definition script also renders the declaration; extraction and rendering must
+    /// collapse to one record for one extracted assignment.
+    #[test]
+    fn declaration_initializer_is_reported_once_per_extracted_value() {
+        let (abc, init) = scalar_slot_script(1);
+        let ctx = Ctx::new(&abc, Config::default());
+        let pack = packs(&ctx, 0).into_iter().find(|p| p.is_simple).expect("the simple script pack");
+        assert_eq!(pack.traits, vec![0]);
+        let reported: Vec<(i32, Dotted, usize, bool)> = inspect_pack(&ctx, &pack, |ast| {
+            ast.declaration_initializers().map(|d| (d.class, d.name.clone(), d.method, is::new_function(d.value))).collect()
+        });
+        assert_eq!(reported, vec![(-1, Dotted::new(&["pkg0", "slot0"]), init, false)], "extraction and declaration rendering deduplicate");
+    }
+
+    /// A declaration value can print even when its initializer's conversion failed and left only
+    /// a partial extraction record behind. The opt-in declaration fallback records it and prints
+    /// it into an inspecting writer, so the closure is still reported under the initializer root.
+    #[test]
+    fn failed_initializer_declaration_still_reports_its_closures() {
+        let (abc, init) = scalar_slot_script(1);
+        let ctx = Ctx::new(&abc, Config::default());
+        let mut sp = Sp { ctx: &ctx, cd: ConvertData::default(), convs: HashMap::new(), class_init_empty: HashMap::new(), script_init_empty: true, fla_ignored: HashMap::new(), inspect: true, declaration_initializers: DeclarationInitializerLog::default() };
+        sp.convs.insert(init, Err("simulated conversion failure".into()));
+        let value = bare(
+            K::NewFunction { name: "f".into(), path: "f".into(), is_static: false, script: 0, class: -1, method: init, scope: Vec::new() },
+            prec::PRIMARY,
+        );
+        let trait_ptr = &abc.scripts[0].traits[0] as *const Trait;
+        sp.cd.assigned.push((trait_ptr, method::Assigned { command: None, value, initializer: TRAIT_SCRIPT_INITIALIZER, method: init }));
+        let collector = ClosureCollector::start();
+        sp.record_declaration_initializer(&abc.scripts[0].traits[0], false, 0, -1, &[]);
+        let closures = collector.drain();
+        assert_eq!(sp.declaration_initializers.values.len(), 1, "the partial extraction value is still observed");
+        assert_eq!(closures.len(), 1, "the declaration print converted the moved closure: {closures_len}", closures_len = closures.len());
+        assert_eq!(closures[0].method, init);
+        assert_eq!(closures[0].root, init);
+    }
+
+    /// `scalar_slot_script` whose first slot gets a closure reading an embed-form name: printing
+    /// that closure body is what allocates in the identifier pool during the probe.
+    fn closure_slot_script() -> (Abc, usize, usize) {
+        let mut abc = Abc::parse(&Abc::empty().to_bytes()).unwrap();
+        let init = add_method(&mut abc);
+        let g = add_method(&mut abc);
+        assemble(&mut abc, init, "getlocal0\npushscope\ngetglobalscope\nnewfunction 1\nsetslot 1\ngetglobalscope\npushbyte 0\nsetslot 2\nreturnvoid");
+        assemble(&mut abc, g, "getlocal0\npushscope\ngetlocal0\ngetproperty QName(PackageNamespace(\"\"),\"Embed$9-1\")\nreturnvalue");
+        let pkg = crate::abc::pool::ns(&mut abc, ns_kind::PACKAGE, "");
+        let mut traits = Vec::new();
+        for i in 0..2 {
+            let name = crate::abc::pool::qname(&mut abc, pkg, &format!("slot{i}"));
+            traits.push(Trait { name, attrs: 0, data: TraitData::Slot { slot_id: i, type_name: 0, value: None }, metadata: vec![] });
+        }
+        abc.scripts.push(crate::abc::Script { init, traits });
+        (abc, init, g)
+    }
+
+    /// The probe print of a moved initializer value runs on a throwaway writer, but printing
+    /// still resolves names through the shared `ctx.ids`. The probe must leave the pool exactly
+    /// as it found it: an embed identifier allocated here would reorder later allocations, so
+    /// pack paths computed after this pack would diverge from the mainline output.
+    #[test]
+    fn probe_print_of_moved_value_leaves_the_ident_pool_unchanged() {
+        let (abc, init, g) = closure_slot_script();
+        let ctx = Ctx::new(&abc, Config::default());
+        let before = ctx.ids.renamed();
+        assert!(before.is_empty());
+        let pack = packs(&ctx, 0).into_iter().find(|p| p.traits.is_empty()).expect("the trailing script pack");
+        let (closures, moved) = inspect_pack(&ctx, &pack, |ast| {
+            let summaries: Vec<(usize, usize)> = ast.closures().iter().map(|c| (c.method, c.root)).collect();
+            (summaries, ast.declaration_initializers().count())
+        });
+        assert_eq!(moved, 1, "the closure-holding slot value is reported as a moved declaration initializer");
+        assert_eq!(closures.len(), 1, "the probe converted the moved closure");
+        assert_eq!(closures[0], (g, init), "the closure is reported under the initializer root");
+        assert_eq!(ctx.ids.renamed(), before, "the probe print must not allocate pooled identifiers");
+    }
 }
