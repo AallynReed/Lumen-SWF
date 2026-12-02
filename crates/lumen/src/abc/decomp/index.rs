@@ -6,6 +6,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use super::ctx::{Ctx, LocalData};
 use super::item::*;
 use super::names::{Dotted, Idents, Names};
@@ -162,17 +164,17 @@ pub struct AbcIndex {
     abc_ids: Vec<usize>,
     classes: HashMap<ClassKey, usize>,
     class_list: Vec<ClassInfo>,
-    instance_props: HashMap<PropKey, TraitInfo>,
-    class_props: HashMap<PropKey, TraitInfo>,
+    instance_props: FxHashMap<PropKey, TraitInfo>,
+    class_props: FxHashMap<PropKey, TraitInfo>,
     script_props: HashMap<NsKey, TraitInfo>,
-    instance_ambiguous: HashMap<(String, TySpec), Vec<u8>>,
-    class_ambiguous: HashMap<(String, TySpec), Vec<u8>>,
-    ns_maps: Vec<HashMap<String, Dotted>>,
+    instance_ambiguous: FxHashMap<(String, TySpec), Vec<u8>>,
+    class_ambiguous: FxHashMap<(String, TySpec), Vec<u8>>,
+    ns_maps: Vec<FxHashMap<String, Dotted>>,
     trait_paths: Vec<(Dotted, String)>,
     /// `package_objects` and `names_in_package` of this level, by package, built on first use: a script pack asks
     /// for them once per import, which would otherwise scan every class of the SWF each time.
-    package_objects: OnceLock<HashMap<Dotted, Vec<String>>>,
-    package_names: OnceLock<HashMap<Dotted, Vec<String>>>,
+    package_objects: OnceLock<FxHashMap<Dotted, Vec<String>>>,
+    package_names: OnceLock<FxHashMap<Dotted, Vec<String>>>,
 }
 
 fn raw_names(abc: &Abc) -> (Idents, HashMap<String, Dotted>, HashSet<usize>) {
@@ -245,7 +247,7 @@ impl AbcIndex {
             let tns = Self::own_ns(abc, t.name);
             let tkind = names.ns_kind(tns);
             let amb = match kind {
-                0 => None::<&mut HashMap<(String, TySpec), Vec<u8>>>,
+                0 => None::<&mut FxHashMap<(String, TySpec), Vec<u8>>>,
                 1 => Some(&mut self.instance_ambiguous),
                 _ => Some(&mut self.class_ambiguous),
             };
@@ -331,7 +333,7 @@ impl AbcIndex {
                 self.trait_paths.push((pkg, names.name(t.name, &[], true, false)));
             }
         }
-        let mut map = HashMap::new();
+        let mut map = FxHashMap::default();
         for script in &abc.scripts {
             for t in &script.traits {
                 if let TraitData::Slot { value: Some(v), .. } | TraitData::Const { value: Some(v), .. } = t.data {
@@ -349,7 +351,7 @@ impl AbcIndex {
     /// Object names `getPackageObjects` lists for a package.
     pub fn package_objects(&self, pkg: &Dotted) -> Vec<String> {
         let own = self.package_objects.get_or_init(|| {
-            let mut by: HashMap<Dotted, Vec<String>> = HashMap::new();
+            let mut by: FxHashMap<Dotted, Vec<String>> = FxHashMap::default();
             for k in self.classes.keys() {
                 if let (Some(p), TySpec::Type(d, _)) = (&k.pkg, &k.ty) {
                     by.entry(p.clone()).or_default().push(d.last().to_string());
@@ -360,7 +362,7 @@ impl AbcIndex {
             }
             by
         });
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut out: Vec<String> = Vec::new();
         for n in own.get(pkg).into_iter().flatten().cloned().chain(self.parent.iter().flat_map(|p| p.package_objects(pkg))) {
             if seen.insert(n.clone()) {
@@ -373,7 +375,7 @@ impl AbcIndex {
     /// Names of the top-level definitions in `pkg` across the indexed ABCs (not the player library).
     pub fn names_in_package(&self, pkg: &Dotted) -> Vec<String> {
         let by = self.package_names.get_or_init(|| {
-            let mut by: HashMap<Dotted, Vec<String>> = HashMap::new();
+            let mut by: FxHashMap<Dotted, Vec<String>> = FxHashMap::default();
             for (p, n) in &self.trait_paths {
                 by.entry(p.clone()).or_default().push(n.clone());
             }

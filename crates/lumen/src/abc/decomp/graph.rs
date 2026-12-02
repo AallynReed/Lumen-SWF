@@ -3,6 +3,8 @@
 
 use std::collections::VecDeque;
 
+use rustc_hash::FxHashSet;
+
 use super::item::*;
 use super::item::PartId as P;
 use super::ld::Ld;
@@ -132,8 +134,8 @@ impl<'t, 'c, 'a> G<'t, 'c, 'a> {
     /// `GraphPart.hasPathTo`; with `collect`, gathers every reachable part instead.
     fn has_path_to(&self, ld: &Ld, from: P, target: Option<P>, loops: &[usize], throws: &[ThrowState], first_can_be_continue: bool, mut collect: Option<&mut Vec<P>>) -> bool {
         let mut todo: Vec<P> = vec![from];
-        let mut visited: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
-        let mut collected: std::collections::HashSet<P> = std::collections::HashSet::new();
+        let mut visited: FxHashSet<(i32, i32)> = FxHashSet::default();
+        let mut collected: FxHashSet<P> = FxHashSet::default();
         let mut first = first_can_be_continue;
         'todo: while let Some(this) = todo.pop() {
             super::method::check_deadline();

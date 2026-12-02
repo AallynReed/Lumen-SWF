@@ -4,6 +4,8 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use rustc_hash::FxHashSet;
+
 use super::code::{op, Code};
 use super::ctx::{Ctx, LocalData};
 use super::graph::G;
@@ -600,7 +602,7 @@ fn init_traits(ctx: &Ctx, req: &MethodReq, cd: &mut ConvertData, list: &List, in
     class_traits.push((-1, init));
     let activation: Vec<&Multiname> = abc.body(req.method).map(|b| b.traits.iter().filter(|t| t.name > 0).filter_map(|t| mn(t.name)).collect()).unwrap_or_default();
     let mut inherited: Vec<&Multiname> = Vec::new();
-    let mut inherited_names: HashSet<usize> = HashSet::new();
+    let mut inherited_names: FxHashSet<usize> = FxHashSet::default();
     if !req.is_static {
         collect_uninitialized_inherited(ctx, req.class_index, cd, &mut inherited, &mut inherited_names);
     }
@@ -661,7 +663,7 @@ fn init_traits(ctx: &Ctx, req: &MethodReq, cd: &mut ConvertData, list: &List, in
                                         subs.push(value.clone());
                                         let later: Vec<&Multiname> = init.iter().skip(j + 1).filter(|t| t.name > 0).filter_map(|t| mn(t.name)).collect();
                                         let mut un: Vec<&Multiname> = Vec::new();
-                                        let mut un_names: HashSet<usize> = HashSet::new();
+                                        let mut un_names: FxHashSet<usize> = FxHashSet::default();
                                         collect_uninitialized(ctx, init, cd, &mut un, &mut un_names);
                                         un.extend(inherited.iter().copied());
                                         un_names.extend(inherited_names.iter().copied());
@@ -784,7 +786,7 @@ fn set_function_name(ctx: &Ctx, value: &It, t: &Trait, fqn: &[Dotted]) {
     }
 }
 
-fn collect_uninitialized<'a>(ctx: &Ctx<'a>, traits: &'a [Trait], cd: &ConvertData, out: &mut Vec<&'a Multiname>, out_names: &mut HashSet<usize>) {
+fn collect_uninitialized<'a>(ctx: &Ctx<'a>, traits: &'a [Trait], cd: &ConvertData, out: &mut Vec<&'a Multiname>, out_names: &mut FxHashSet<usize>) {
     for t in traits {
         let value = match &t.data {
             TraitData::Slot { value, .. } | TraitData::Const { value, .. } => value,
@@ -804,12 +806,12 @@ fn collect_uninitialized<'a>(ctx: &Ctx<'a>, traits: &'a [Trait], cd: &ConvertDat
     }
 }
 
-fn collect_uninitialized_inherited<'a>(ctx: &Ctx<'a>, class_index: i32, cd: &ConvertData, out: &mut Vec<&'a Multiname>, out_names: &mut HashSet<usize>) {
+fn collect_uninitialized_inherited<'a>(ctx: &Ctx<'a>, class_index: i32, cd: &ConvertData, out: &mut Vec<&'a Multiname>, out_names: &mut FxHashSet<usize>) {
     let abc = ctx.abc;
     if class_index < 0 || class_index as usize >= abc.instances.len() {
         return;
     }
-    let mut visited = HashSet::new();
+    let mut visited = FxHashSet::default();
     let mut walk = class_index as usize;
     while walk < abc.instances.len() && visited.insert(walk) {
         let ii = &abc.instances[walk];
@@ -955,9 +957,9 @@ fn package_script_slots(ctx: &Ctx, list: &List, init: &[Trait]) {
 
 struct DeclState {
     /// Registers the code `kill`s: the temporaries mxmlc's code generator allocates.
-    killed: HashSet<i32>,
+    killed: FxHashSet<i32>,
     /// `setlocal N` instructions, N > 3, right after a `dup`: mxmlc's peephole form of `setlocal N; getlocal N`.
-    peephole: HashSet<usize>,
+    peephole: FxHashSet<usize>,
     declared_slots: Vec<usize>,
     declared_props: Vec<String>,
 }
@@ -1047,7 +1049,7 @@ fn is_compound_set(it: &It) -> bool {
 
 /// Whether `sub`'s value is first stored in a temporary register the code later kills, as mxmlc's code generator
 /// does for `r op= v;` followed by a read of `r`.
-fn stored_through_temporary(sub: &It, killed: &HashSet<i32>) -> bool {
+fn stored_through_temporary(sub: &It, killed: &FxHashSet<i32>) -> bool {
     let mut v = sub.borrow().value.clone();
     while let Some(x) = v {
         if let K::SetLocal { reg, .. } = &x.borrow().k {
