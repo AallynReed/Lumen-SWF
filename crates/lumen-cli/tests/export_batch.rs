@@ -99,7 +99,10 @@ fn export_batch_skips_comments_and_rejects_extra_fields_and_device_names() {
     let root = temp_root("fields");
     let cases = [
         ("extra.txt", "# inputs\nx.swf\tk\textra\n", "line 2"),
-        ("nul.txt", "x.swf\tNUL\n", "reserved"),
+        // The manifest file itself must not be named `nul.txt`: on Windows any path whose stem
+        // is a reserved device name reads back as the empty NUL device, and the CLI would see
+        // an empty manifest instead of the key it must reject.
+        ("nulkey.txt", "x.swf\tNUL\n", "reserved"),
         ("com.txt", "x.swf\tout/com1.txt\n", "reserved"),
         ("sigma.txt", "x.swf\tAΣ\ny.swf\taς\n", "line 2"),
     ];

@@ -6,6 +6,9 @@ use lumen::export::{Exporter, Kind, Options};
 use lumen::tree::{self, Node};
 use lumen::{Compression, SaveOptions, Swf};
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(name = "lumen-swf-cli", version = option_env!("LUMEN_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")), about = "Lumen-SWF command line")]
 struct Cli {

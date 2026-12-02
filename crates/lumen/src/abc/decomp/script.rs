@@ -1,6 +1,9 @@
 //! AS3 source of whole scripts: script packs, trait printing and import resolution.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+
+use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 
 use super::code::{op, Code};
 use super::ctx::{Ctx, LocalData};
@@ -73,7 +76,7 @@ pub fn packs(ctx: &Ctx, script: usize) -> Vec<Pack> {
 /// Each pack's class path with its script's dependencies, as `SwfToSwcExporter` lists them.
 pub fn swc_packs(ctx: &Ctx, with_deps: bool) -> Vec<(Dotted, Vec<(Dotted, u8)>)> {
     let names = ctx.names();
-    let sp = Sp { ctx, cd: ConvertData::default(), convs: HashMap::new(), class_init_empty: HashMap::new(), script_init_empty: true, fla_ignored: HashMap::new() };
+    let sp = Sp { ctx, cd: ConvertData::default(), convs: FxHashMap::default(), class_init_empty: FxHashMap::default(), script_init_empty: true, fla_ignored: FxHashMap::default() };
     let mut out = Vec::new();
     for script in 0..ctx.abc.scripts.len() {
         let mut deps = Deps::default();
@@ -118,7 +121,7 @@ struct Dep {
 #[derive(Default)]
 struct Deps {
     list: Vec<Dep>,
-    set: HashSet<Dep>,
+    set: FxHashSet<Dep>,
 }
 
 impl Deps {
@@ -155,11 +158,11 @@ fn push_dep(deps: &mut Deps, d: Dep) {
 struct Sp<'c, 'a> {
     ctx: &'c Ctx<'a>,
     cd: ConvertData,
-    convs: HashMap<usize, Result<Converted, String>>,
-    class_init_empty: HashMap<usize, bool>,
+    convs: FxHashMap<usize, Result<Converted, String>>,
+    class_init_empty: FxHashMap<usize, bool>,
     script_init_empty: bool,
     /// Instance traits left out in FLA mode, by class.
-    fla_ignored: HashMap<usize, Vec<String>>,
+    fla_ignored: FxHashMap<usize, Vec<String>>,
 }
 
 fn call_prop(it: &It) -> Option<(String, crate::abc::decomp::item::List)> {
@@ -187,7 +190,7 @@ fn prop_get(it: &It) -> Option<(It, Option<String>)> {
 
 /// AS3 source of a script pack (`ScriptPack.toSource`).
 pub fn pack_source(ctx: &Ctx, pack: &Pack) -> String {
-    let mut sp = Sp { ctx, cd: ConvertData::default(), convs: HashMap::new(), class_init_empty: HashMap::new(), script_init_empty: true, fla_ignored: HashMap::new() };
+    let mut sp = Sp { ctx, cd: ConvertData::default(), convs: FxHashMap::default(), class_init_empty: FxHashMap::default(), script_init_empty: true, fla_ignored: FxHashMap::default() };
     sp.convert_pack(pack);
     let mut w = if ctx.cfg.file_writer { Writer::stream() } else { Writer::new() };
     sp.append_pack(pack, &mut w);
@@ -1052,7 +1055,7 @@ impl<'c, 'a> Sp<'c, 'a> {
                 script_names.push(names.name(st.name, &[], true, true));
             }
         }
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         script_names.retain(|n| seen.insert(n.clone()));
         let mut deps = Deps::default();
         let mut uses: Vec<String> = Vec::new();
@@ -1081,11 +1084,11 @@ impl<'c, 'a> Sp<'c, 'a> {
             }
             let from_nf: Vec<Dotted> = nf.iter().map(|d| d.id.clone()).collect();
             let defined: Vec<Dotted> = abc.scripts[script].traits.iter().filter(|st| is_package_kind(names.simple_ns_kind(st.name))).map(|st| names.name_with_ns(st.name, true)).collect();
-            let (from_traits, from_nf): (HashSet<&Dotted>, HashSet<&Dotted>) = (from_traits.iter().collect(), from_nf.iter().collect());
+            let (from_traits, from_nf): (FxHashSet<&Dotted>, FxHashSet<&Dotted>) = (from_traits.iter().collect(), from_nf.iter().collect());
             deps.retain(|d| !(defined.contains(&d.id) && !from_traits.contains(&d.id) && !from_nf.contains(&d.id)));
         }
         let mut imports: Vec<Dotted> = Vec::new();
-        let mut import_ids: HashSet<&Dotted> = HashSet::with_capacity(deps.len());
+        let mut import_ids: FxHashSet<&Dotted> = FxHashSet::default();
         for d in deps.iter() {
             if import_ids.insert(&d.id) && !BUILT_IN_CLASSES.contains(&d.id.raw().as_str()) {
                 imports.push(d.id.clone());
@@ -1106,7 +1109,7 @@ impl<'c, 'a> Sp<'c, 'a> {
                 }
             }
         }
-        let all: HashSet<Dotted> = imports.iter().cloned().collect();
+        let all: FxHashSet<Dotted> = imports.iter().cloned().collect();
         imports.retain(|i| i.last() == "*" || !all.contains(&i.without_last().add("*", "")));
         if let Some(ig) = &ignore {
             if !ig.is_empty() {
@@ -1118,7 +1121,7 @@ impl<'c, 'a> Sp<'c, 'a> {
         }
         let mut unique: Vec<String> = Vec::new();
         {
-            let mut seen: HashSet<&str> = HashSet::with_capacity(imported.len());
+            let mut seen: FxHashSet<&str> = FxHashSet::default();
             let mut keep = Vec::with_capacity(imported.len());
             for n in &imported {
                 keep.push(seen.insert(n.as_str()));
