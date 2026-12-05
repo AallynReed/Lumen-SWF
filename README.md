@@ -161,6 +161,10 @@ cargo test -p lumen --release
 | `src-tauri` | Desktop shell (Tauri 2) |
 | `web` | UI |
 
+## Acknowledgements
+
+Thanks to [FinBird](https://github.com/FinBird) for their many contributions and steady work on improving the project's quality.
+
 ## License
 
 GPL-3.0-or-later. Third-party notices are in [NOTICE](NOTICE).
