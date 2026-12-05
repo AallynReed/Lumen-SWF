@@ -34,6 +34,15 @@ impl Stack {
         self.output_queue.clear();
     }
 
+    pub(super) fn reset_simulation(&mut self) {
+        self.clear();
+        self.pop = None;
+        self.connected = None;
+        self.max_temp.set(0);
+        self.marks.clear();
+        self.empty_pop_count = 0;
+    }
+
     pub fn set_connected_output(&mut self, output: Option<List>) {
         self.connected = output;
     }

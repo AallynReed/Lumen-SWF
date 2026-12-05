@@ -309,24 +309,30 @@ impl Code {
     /// `AVM2Code.visitCode(body)`: for every position, the positions it is reached from.
     pub fn visit_refs(&self) -> Vec<Vec<i32>> {
         let mut refs: Vec<Vec<i32>> = vec![Vec::new(); self.ins.len()];
-        self.visit_from(0, 0, &mut refs);
-        for e in &self.exceptions {
-            if let Some(t) = self.adr2pos(e.target as i64) {
-                self.visit_from(t, -1, &mut refs);
-            }
-        }
+        self.walk_reachable(|ip, previous| {
+            refs[ip].push(previous);
+            refs[ip].len() == 1
+        });
         refs
     }
 
-    fn visit_from(&self, ip: usize, last: i32, refs: &mut [Vec<i32>]) {
+    fn walk_reachable(&self, mut first_visit: impl FnMut(usize, i32) -> bool) {
+        self.visit_from(0, 0, &mut first_visit);
+        for e in &self.exceptions {
+            if let Some(t) = self.adr2pos(e.target as i64) {
+                self.visit_from(t, -1, &mut first_visit);
+            }
+        }
+    }
+
+    fn visit_from(&self, ip: usize, last: i32, first_visit: &mut impl FnMut(usize, i32) -> bool) {
         let mut q: VecDeque<(usize, i32)> = VecDeque::from([(ip, last)]);
         while let Some((mut ip, mut last)) = q.pop_front() {
             while ip < self.ins.len() {
-                refs[ip].push(last);
-                last = ip as i32;
-                if refs[ip].len() > 1 {
+                if !first_visit(ip, last) {
                     break;
                 }
+                last = ip as i32;
                 let ins = &self.ins[ip];
                 if ins.is_exit() {
                     break;
@@ -644,10 +650,11 @@ impl Code {
     /// `removeDeadCode`: unreachable code, zero jumps, labels and debug lines; the lowest
     /// position changed, or -1.
     pub fn remove_dead_code(&mut self) -> i32 {
-        let refs = self.visit_refs();
+        let mut reachable = vec![false; self.ins.len()];
+        self.walk_reachable(|ip, _| !std::mem::replace(&mut reachable[ip], true));
         let mut min = -1;
         for i in (0..self.ins.len()).rev() {
-            if refs[i].is_empty() {
+            if !reachable[i] {
                 min = i as i32;
                 self.ins[i].ignored = true;
             }

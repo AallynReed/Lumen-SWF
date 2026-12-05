@@ -355,6 +355,9 @@ fn convert_inner(ctx: &Ctx, req: &MethodReq, cd: &mut ConvertData, seen: &HashSe
     let code = prepare_code(ctx, body, deobfuscate, req.method, req.is_static, req.script_index, req.class_index);
     let names = local_reg_names(ctx, req.method, &Code::new(abc, body), body.max_regs);
     let items = to_graph_target_items(ctx, req, cd, &code, &names);
+    if deobfuscate {
+        super::ast_deobf::simplify(&items, &code);
+    }
     let mut seen = seen.clone();
     seen.insert(req.method);
     let mut ld = LocalData::new(ctx);
