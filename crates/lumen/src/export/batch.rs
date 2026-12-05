@@ -400,6 +400,8 @@ struct LoadedSwf {
     /// Per parsed ABC: the inventory's absence-trust decision, read before the parsed ABCs
     /// move into the execution.
     abc_trust: Vec<bool>,
+    /// Precomputed per-ABC context seeds carried from inspection planning.
+    ctx_seeds: Vec<Option<super::inspection::AbcCtxSeed>>,
 }
 
 /// Reads and parses one SWF with its ABC tags; the file bytes are released before the ABC
@@ -417,7 +419,7 @@ fn load_swf(path: &Path, rounds: &RoundsAcc) -> Result<LoadedSwf, String> {
     let (method_bodies, bytecode_bytes) = abcs
         .iter()
         .fold((0usize, 0u64), |(n, b), (_, a)| (n + a.bodies.len(), b + a.bodies.iter().map(|body| body.code.len() as u64).sum::<u64>()));
-    Ok(LoadedSwf { swf, abcs, method_bodies, bytecode_bytes, inspection: None, index: None, abc_trust: Vec::new() })
+    Ok(LoadedSwf { swf, abcs, method_bodies, bytecode_bytes, inspection: None, index: None, abc_trust: Vec::new(), ctx_seeds: Vec::new() })
 }
 
 /// The immutable per-SWF state the pack shards share: parsed once, indexed once, read-only
@@ -759,7 +761,7 @@ where
         let mut diags: Vec<super::inspection::Diagnostic> = Vec::new();
         // Plan first (one SerialPack per manifest pack, no conversion), then hand the
         // finalized view to the caller's selector exactly once.
-        let (serial, index_arc, prep_msgs) = plan_serial(&mut inv, self.deobfuscate);
+        let (serial, index_arc, ctx_seeds, prep_msgs) = plan_serial(&mut inv, self.deobfuscate);
         let selection = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.plan)(&inv))) {
             Ok(sel) => sel,
             Err(payload) => {
@@ -818,7 +820,7 @@ where
         let (method_bodies, bytecode_bytes) = abcs
             .iter()
             .fold((0usize, 0u64), |(n, b), (_, a)| (n + a.bodies.len(), b + a.bodies.iter().map(|body| body.code.len() as u64).sum::<u64>()));
-        Ok(LoadedSwf { swf, abcs, method_bodies, bytecode_bytes, inspection: Some(plan), index: Some(index_arc), abc_trust })
+        Ok(LoadedSwf { swf, abcs, method_bodies, bytecode_bytes, inspection: Some(plan), index: Some(index_arc), abc_trust, ctx_seeds })
     }
 
     /// The heavy path never re-plans: the load's plan is the decision. An ABC the safety
@@ -826,24 +828,56 @@ where
     /// only when a selected pack actually lives in such an ABC: an unproven ABC the plan
     /// never touches has no shared-state concern, so the rest still shards.
     fn prepared(&self, loaded: LoadedSwf) -> Result<PreparedPlan, LoadedSwf> {
-        let LoadedSwf { swf, abcs, method_bodies, bytecode_bytes, inspection, index, abc_trust } = loaded;
-        let Some(plan) = inspection else { return Err(LoadedSwf { swf, abcs, method_bodies, bytecode_bytes, inspection: None, index, abc_trust }) };
-        // Shard preparation computes names for every parsed ABC. Serial execution only
-        // builds contexts for enumerated groups and can skip a blocked ABC entirely.
+        let LoadedSwf { swf, abcs, method_bodies, bytecode_bytes, inspection, index, abc_trust, mut ctx_seeds } = loaded;
+        let Some(plan) = inspection else { return Err(LoadedSwf { swf, abcs, method_bodies, bytecode_bytes, inspection: None, index, abc_trust, ctx_seeds }) };
+        if plan.matched.is_empty() {
+            return Ok(PreparedPlan {
+                prepared: Arc::new(Prepared {
+                    abcs,
+                    index: index.unwrap_or_default(),
+                    swf_ctx: SwfContext::default(),
+                    embeds: HashMap::new(),
+                    ctxs: Vec::new(),
+                    abc_trust,
+                }),
+                packs: Vec::new(),
+                as2_swf: None,
+                method_bodies,
+                bytecode_bytes,
+                inspection: Some(plan),
+            });
+        }
+        // Shard preparation computes names only for parsed ABCs with matched packs. Serial
+        // execution only builds contexts for enumerated groups and can skip a blocked ABC.
         let needs_serial = plan.serial.first_blocked_abc.is_some()
             || plan.serial.packs.iter().any(|p| {
                 plan.matched.contains(&(p.abc, p.script, p.pack))
                     && (!plan.serial.skippable[p.group] || p.path.is_none())
             });
         if needs_serial {
-            return Err(LoadedSwf { swf, abcs, method_bodies, bytecode_bytes, inspection: Some(plan), index, abc_trust });
+            return Err(LoadedSwf { swf, abcs, method_bodies, bytecode_bytes, inspection: Some(plan), index, abc_trust, ctx_seeds });
         }
         let index = index.expect("the inspection load always produces an index");
         let swf_ctx = SwfContext::of(&swf);
         let embeds = Exporter::new(&swf).as3_embeds(false);
+        let mut matched_abcs = vec![false; abcs.len()];
+        for &(ai, _, _) in &plan.matched {
+            if ai < matched_abcs.len() {
+                matched_abcs[ai] = true;
+            }
+        }
         let mut ctxs = Vec::with_capacity(abcs.len());
-        for (_, abc) in &abcs {
-            ctxs.push(ShardCtx { custom_ns: index.custom_namespaces(abc), display_ns: crate::abc::usages::colliding_multinames(abc) });
+        for (ai, (_, abc)) in abcs.iter().enumerate() {
+            if !matched_abcs[ai] {
+                ctxs.push(ShardCtx { custom_ns: HashMap::new(), display_ns: HashSet::new() });
+            } else if let Some((custom_ns, display_ns)) = ctx_seeds.get_mut(ai).and_then(Option::take) {
+                ctxs.push(ShardCtx {
+                    custom_ns,
+                    display_ns: display_ns.unwrap_or_else(|| crate::abc::usages::colliding_multinames(abc)),
+                });
+            } else {
+                ctxs.push(ShardCtx { custom_ns: index.custom_namespaces(abc), display_ns: crate::abc::usages::colliding_multinames(abc) });
+            }
         }
         // Every planned pack joins the shard plan — a selected pack whose path planning left
         // unproven above already sent the SWF to the serial path, so the remaining ones all
@@ -869,16 +903,16 @@ where
 
     /// Whole-SWF serial path: the load's plan and parse serve the serial driver directly.
     fn whole(&self, index: usize, loaded: LoadedSwf, key: &str) -> (usize, Vec<String>, Vec<AstVisit<R>>) {
-        let LoadedSwf { swf, abcs, method_bodies: _, bytecode_bytes: _, inspection, index: index_arc, abc_trust } = loaded;
+        let LoadedSwf { swf, abcs, method_bodies: _, bytecode_bytes: _, inspection, index: index_arc, abc_trust, mut ctx_seeds } = loaded;
         let Some(mut plan) = inspection else { return (0, vec![format!("{key}: the inspection plan is missing")], Vec::new()) };
         let missing_index = index_arc.is_none();
         let outcome = match index_arc {
-            Some(index_arc) => execute_serial(&swf, abcs, &mut plan.serial, &index_arc, &plan.matched, self.deobfuscate, &abc_trust, self.inspect, plan.input_id),
+            Some(index_arc) => execute_serial(&swf, abcs, &mut plan.serial, &index_arc, &plan.matched, self.deobfuscate, &abc_trust, &mut ctx_seeds, self.inspect, plan.input_id),
             None => {
                 // The load planned but the index was not carried (defensive): rebuild once
                 // here rather than fail the input.
                 let index = crate::abc::decomp::index_for(&abcs.iter().map(|(_, a)| a).collect::<Vec<_>>());
-                execute_serial(&swf, abcs, &mut plan.serial, &index, &plan.matched, self.deobfuscate, &abc_trust, self.inspect, plan.input_id)
+                execute_serial(&swf, abcs, &mut plan.serial, &index, &plan.matched, self.deobfuscate, &abc_trust, &mut ctx_seeds, self.inspect, plan.input_id)
             }
         };
         let errors = outcome.failed.iter().map(|(o, _)| format!("{}: decompilation error", plan.serial.packs[*o].path.as_deref().unwrap_or("<unknown>"))).collect();
@@ -1602,7 +1636,7 @@ fn prepare_with(mut item: LoadedSwf, deobfuscate: bool, keep_as2: bool) -> Resul
     }
     // The SWF itself is kept only for its AS1/2 scripts; a pure AS3 SWF is released here.
     let has_as2 = keep_as2 && !crate::action::scripts::export_paths(&crate::action::scripts::tree(&item.swf)).is_empty();
-    let LoadedSwf { swf, abcs, method_bodies, bytecode_bytes, inspection, index: _, abc_trust } = item;
+    let LoadedSwf { swf, abcs, method_bodies, bytecode_bytes, inspection, index: _, abc_trust, ctx_seeds: _ } = item;
     let as2_swf = has_as2.then_some(swf);
     let abc_trust = if abc_trust.is_empty() { vec![true; abcs.len()] } else { abc_trust };
     Ok(PreparedPlan { prepared: Arc::new(Prepared { abcs, index, swf_ctx, embeds, ctxs, abc_trust }), packs, as2_swf, method_bodies, bytecode_bytes, inspection })
@@ -1877,7 +1911,7 @@ mod shard_tests {
         }
         let bodies: usize = abcs.iter().map(|(_, a)| a.bodies.len()).sum();
         assert!(bodies > PACK_SHARD_MIN_BODIES, "{bodies} bodies");
-        let item = LoadedSwf { swf, abcs, method_bodies: bodies, bytecode_bytes: 1000, inspection: None, index: None, abc_trust: Vec::new() };
+        let item = LoadedSwf { swf, abcs, method_bodies: bodies, bytecode_bytes: 1000, inspection: None, index: None, abc_trust: Vec::new(), ctx_seeds: Vec::new() };
         let prepared = prepare(item, false).ok().expect("the clean ABC shards");
         // 40 class packs plus the script's own trailing pack.
         assert_eq!(prepared.packs.len(), 41, "one pack per class trait");
@@ -1897,7 +1931,7 @@ mod shard_tests {
         let at = swf.timeline.tags.iter().position(|t| t.code == crate::tags::code::END).unwrap_or(swf.timeline.tags.len());
         swf.insert_tag(&[at], crate::tags::Tag::new(crate::tags::code::DO_ABC2, body)).unwrap();
         let abcs = parse_abc_tags(&swf);
-        let item = LoadedSwf { swf, abcs, method_bodies: bodies, bytecode_bytes: 1000, inspection: None, index: None, abc_trust: Vec::new() };
+        let item = LoadedSwf { swf, abcs, method_bodies: bodies, bytecode_bytes: 1000, inspection: None, index: None, abc_trust: Vec::new(), ctx_seeds: Vec::new() };
         assert!(prepare(item, false).is_err(), "an ambiguous ABC keeps the whole SWF serial");
     }
 

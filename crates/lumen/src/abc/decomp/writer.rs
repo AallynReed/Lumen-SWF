@@ -71,7 +71,7 @@ impl Writer {
             return None;
         }
         let root_occurrence = super::inspection::root_in_flight();
-        let scope = CLOSURES.with(|c| c.borrow_mut().begin(root, root_occurrence, method));
+        let scope = CLOSURES.with(|c| c.borrow_mut().begin(root, root_occurrence));
         super::inspection::open_closure_occurrence(scope.id, method);
         Some(scope)
     }
@@ -330,9 +330,6 @@ pub(crate) struct ClosureScope {
     /// [`root_in_flight`](super::inspection::root_in_flight) at scope open; `None` outside any
     /// root conversion's dry print, never a guessed linkage.
     root_occurrence: Option<usize>,
-    /// The `NewFunction` method of the occurrence this scope opens; the evidence pass keys its
-    /// per-occurrence events on it.
-    method: usize,
     open: bool,
     records_len: usize,
 }
@@ -385,12 +382,12 @@ impl ClosureState {
         ClosureState { next: 0, stack: Vec::new(), records: Vec::new(), counts: ConversionCounts::EMPTY }
     }
 
-    fn begin(&mut self, root: usize, root_occurrence: Option<usize>, method: usize) -> ClosureScope {
+    fn begin(&mut self, root: usize, root_occurrence: Option<usize>) -> ClosureScope {
         let id = self.next;
         self.next += 1;
         let parent = self.stack.last().map(|s| s.id);
         self.stack.push(OpenScope { id, node: None });
-        ClosureScope { id, parent, root, root_occurrence, method, open: true, records_len: self.records.len() }
+        ClosureScope { id, parent, root, root_occurrence, open: true, records_len: self.records.len() }
     }
 }
 

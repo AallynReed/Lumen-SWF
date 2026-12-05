@@ -385,17 +385,30 @@ fn is_branch(op: u8) -> bool {
 /// decoder reports those failures separately. This function returns the instruction list
 /// alone.
 pub fn disassemble(code: &[u8], handlers: &[usize], dialect: Dialect) -> Vec<Instruction> {
-    disassemble_full(code, handlers, dialect).0
+    disassemble_impl::<false>(code, handlers, dialect).0
+}
+
+/// [`disassemble`] plus whether any bytecode could not be decoded, without allocating a failure list.
+pub(crate) fn disassemble_checked(code: &[u8], handlers: &[usize], dialect: Dialect) -> (Vec<Instruction>, bool) {
+    let (out, _, has_failures) = disassemble_impl::<false>(code, handlers, dialect);
+    (out, has_failures)
 }
 
 /// [`disassemble`] plus the decode-failure report: byte offsets where decoding gave up
 /// (`None` for an unknown opcode byte, `Some(op)` where an opcode's operands were truncated).
 /// Crate-internal: the public entry is [`disassemble`].
+#[cfg(test)]
 pub(crate) fn disassemble_full(code: &[u8], handlers: &[usize], dialect: Dialect) -> (Vec<Instruction>, Vec<(usize, Option<u8>)>) {
+    let (out, failures, _) = disassemble_impl::<true>(code, handlers, dialect);
+    (out, failures)
+}
+
+fn disassemble_impl<const COLLECT_FAILURES: bool>(code: &[u8], handlers: &[usize], dialect: Dialect) -> (Vec<Instruction>, Vec<(usize, Option<u8>)>, bool) {
     let n = code.len();
     let mut owner: Vec<Option<usize>> = vec![None; n];
     let mut found: Vec<Instruction> = Vec::new();
     let mut decode_failures: Vec<(usize, Option<u8>)> = Vec::new();
+    let mut has_failures = false;
     let mut addresses: std::collections::VecDeque<usize> = std::collections::VecDeque::from(vec![0]);
     addresses.extend(handlers.iter().copied());
     let mut switches: std::collections::VecDeque<usize> = Default::default();
@@ -418,7 +431,10 @@ pub(crate) fn disassemble_full(code: &[u8], handlers: &[usize], dialect: Dialect
             let start = pos;
             let op = code[pos];
             let Some(d) = def_in(op, dialect) else {
-                decode_failures.push((start, None));
+                has_failures = true;
+                if COLLECT_FAILURES {
+                    decode_failures.push((start, None));
+                }
                 break;
             };
             if op == LOOKUPSWITCH {
@@ -457,7 +473,10 @@ pub(crate) fn disassemble_full(code: &[u8], handlers: &[usize], dialect: Dialect
             if ok.is_err() {
                 // An operand ran past the end of the code (or a lookupswitch overlapped):
                 // the byte region is unencodable, distinct from ordinary unreachable code.
-                decode_failures.push((start, Some(op)));
+                has_failures = true;
+                if COLLECT_FAILURES {
+                    decode_failures.push((start, Some(op)));
+                }
                 break;
             }
             let end = r.pos();
@@ -526,7 +545,7 @@ pub(crate) fn disassemble_full(code: &[u8], handlers: &[usize], dialect: Dialect
             }
         }
     }
-    (out, decode_failures)
+    (out, decode_failures, has_failures)
 }
 
 #[cfg(test)]

@@ -307,13 +307,6 @@ impl Coverage {
     }
 }
 
-/// The stable identity of an input, borrowed form.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InputIdentity<'a> {
-    pub id: InputId,
-    pub key: &'a str,
-}
-
 /// The owned form, for reports that outlive the inventory view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedInputIdentity {
@@ -478,16 +471,6 @@ pub mod raw {
         }).collect();
         let packs = inv.packs().into_iter().map(|p| PackReport::<()>::raw(&p)).collect();
         InputReport { identity: OwnedInputIdentity::new(inv.identity().id, inv.identity().key), abcs, packs, inventory_coverage: inv.coverage(), ast_coverage: Coverage::NotRequested, stats: None, diagnostics }
-    }
-
-    /// The raw report of a batch of inventories, in the given order. Each input keeps its own
-    /// diagnostics; the batch level only folds the manifest coverage.
-    pub fn batch_report<'a>(invs: impl IntoIterator<Item = &'a InputView<'a>>) -> BatchInspectionReport<()> {
-        let mut inputs = Vec::new();
-        for inv in invs {
-            inputs.push(input_report(inv));
-        }
-        BatchInspectionReport { inventory_coverage: Coverage::fold(inputs.iter().map(|i| &i.inventory_coverage)), ast_coverage: Coverage::fold(inputs.iter().map(|i| &i.ast_coverage)), inputs, batch: None }
     }
 
     /// The synthesized report of one input that failed before its inventory was built:

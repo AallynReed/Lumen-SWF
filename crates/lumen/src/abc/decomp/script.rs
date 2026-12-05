@@ -41,8 +41,17 @@ fn is_package_kind(k: u8) -> bool {
 
 /// `ScriptInfo.getPacks`.
 pub fn packs(ctx: &Ctx, script: usize) -> Vec<Pack> {
-    let names = ctx.names();
-    let traits = &ctx.abc.scripts[script].traits;
+    packs_for_abc(ctx.abc, script)
+}
+
+/// `ScriptInfo.getPacks` directly on an `Abc` without constructing a `Ctx` or scanning
+/// colliding multinames.
+pub fn packs_for_abc(abc: &Abc, script: usize) -> Vec<Pack> {
+    let ids = Idents::default();
+    let custom_ns = std::collections::HashMap::new();
+    let display_ns = std::collections::HashSet::new();
+    let names = super::names::Names { abc, ids: &ids, custom_ns: &custom_ns, display_ns: &display_ns };
+    let traits = &abc.scripts[script].traits;
     let kind = |t: &Trait| names.simple_ns_kind(t.name);
     let mut initial_private: Vec<usize> = Vec::new();
     for (j, t) in traits.iter().enumerate() {
@@ -62,7 +71,7 @@ pub fn packs(ctx: &Ctx, script: usize) -> Vec<Pack> {
             continue;
         }
         initial_private.clear();
-        ret.push(Pack { script, traits: crate::abc::scripts::pack_traits(ctx.abc, script, j), is_simple });
+        ret.push(Pack { script, traits: crate::abc::scripts::pack_traits(abc, script, j), is_simple });
     }
     if ret.is_empty() && !initial_private.is_empty() {
         for &t in &initial_private {
@@ -138,10 +147,6 @@ impl Deps {
 
     fn iter(&self) -> std::slice::Iter<'_, Dep> {
         self.list.iter()
-    }
-
-    fn len(&self) -> usize {
-        self.list.len()
     }
 
     fn retain(&mut self, f: impl FnMut(&Dep) -> bool) {
@@ -702,18 +707,21 @@ impl<'c, 'a> Sp<'c, 'a> {
             w.append(" ");
             return;
         }
-        // Counted at the conversion's entry; the result is filled in when it returns. The
-        // instance's occurrence id stays open while its dry print runs, so closure occurrences
-        // printed from this tree name their root instance by id.
-        inspection::note_body_entry(owner, req.method);
-        // The root's conversion prints its tree once into this null writer; in opt-in mode that
-        // print reports the closures under this root. Call sites always pass a throwaway writer.
-        if self.inspect {
+        let (r, root_occurrence) = if self.inspect {
+            // Counted at the conversion's entry; the result is filled in when it returns. The
+            // instance's occurrence id stays open while its dry print runs, so closure occurrences
+            // printed from this tree name their root instance by id.
+            inspection::note_body_entry(owner, req.method);
+            // The root's conversion prints its tree once into this null writer; in opt-in mode that
+            // print reports the closures under this root. Call sites always pass a throwaway writer.
             w.set_inspect(true);
-        }
-        let r = method::convert_into(self.ctx, req, &mut self.cd, &HashSet::new(), w);
-        inspection::note_body_result(&r);
-        let root_occurrence = inspection::last_body_id().filter(|_| r.is_ok());
+            let r = method::convert_into(self.ctx, req, &mut self.cd, &HashSet::new(), w);
+            inspection::note_body_result(&r);
+            let root_occurrence = inspection::last_body_id().filter(|_| r.is_ok());
+            (r, root_occurrence)
+        } else {
+            (method::convert_into(self.ctx, req, &mut self.cd, &HashSet::new(), w), None)
+        };
         self.convs.insert(req.method, r);
         if self.inspect && matches!(req.initializer, TRAIT_INSTANCE_INITIALIZER | TRAIT_SCRIPT_INITIALIZER) {
             self.print_moved_initializers(req, root_occurrence);
@@ -800,7 +808,9 @@ impl<'c, 'a> Sp<'c, 'a> {
             Ok(conv) => {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| method::to_source(self.ctx, req, conv, &HashSet::new(), class_index, w)));
                 if r.is_err() {
-                    inspection::note_print_panic(req.method);
+                    if self.inspect {
+                        inspection::note_print_panic(req.method);
+                    }
                     method::error_comment(w, "printing failed");
                 }
             }

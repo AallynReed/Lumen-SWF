@@ -232,9 +232,9 @@ pub struct Code {
 pub(crate) fn disassemble_code(abc: &Abc, body: &MethodBody) -> (Code, bool) {
     let handlers: Vec<usize> = body.exceptions.iter().map(|e| e.target).collect();
     let dialect = Dialect::of(abc.major, abc.minor);
-    let (ins, decode_failures) = crate::abc::opcodes::disassemble_full(&body.code, &handlers, dialect);
+    let (ins, decode_damaged) = crate::abc::opcodes::disassemble_checked(&body.code, &handlers, dialect);
     let ins = ins.into_iter().map(Ins::from).collect();
-    (Code { ins, exceptions: body.exceptions.clone(), start_ip: 0 }, !decode_failures.is_empty())
+    (Code { ins, exceptions: body.exceptions.clone(), start_ip: 0 }, decode_damaged)
 }
 
 impl Code {
@@ -488,6 +488,9 @@ impl Code {
 
     /// `AVM2DeobfuscatorPushFalseIfFalse`: `pushfalse; iffalse` becomes `nop; jump`.
     pub fn push_false_if_false(&mut self) {
+        if !self.ins.windows(2).any(|w| w[0].code == op::PUSHFALSE && w[1].code == op::IFFALSE) {
+            return;
+        }
         let refs = self.visit_refs();
         for ip in 1..self.ins.len() {
             if self.ins[ip].code != op::IFFALSE || self.ins[ip - 1].code != op::PUSHFALSE {
@@ -751,11 +754,12 @@ impl Code {
 
     /// `getLocalRegNamesFromDebug`.
     pub fn local_reg_names_from_debug(&self, abc: &Abc, max_regs: usize, reg_format: &dyn Fn(i32) -> String) -> HashMap<i32, String> {
-        let reserved: Vec<String> = (0..max_regs as i32).map(reg_format).collect();
+        let mut reserved: Option<Vec<String>> = None;
         let mut by_index: HashMap<i32, String> = HashMap::new();
         let mut by_name: HashMap<String, i32> = HashMap::new();
         for ins in &self.ins {
             if ins.code == op::DEBUG && ins.op(0) == 1 {
+                let reserved = reserved.get_or_insert_with(|| (0..max_regs as i32).map(reg_format).collect());
                 let v = abc.str(ins.op(1) as usize).to_string();
                 if reserved.contains(&v) {
                     continue;

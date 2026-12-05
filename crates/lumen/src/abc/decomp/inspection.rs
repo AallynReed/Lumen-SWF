@@ -299,15 +299,26 @@ pub fn coverage(abc: &super::Abc, ast: &super::script::PackAst<'_>, method: usiz
 }
 
 thread_local! {
+    /// Fast boolean guard checked before touching `PASS`'s `RefCell`.
+    static PASS_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Opt-in pass state; empty and inactive unless a pass guard is alive. The default
-    /// conversion path only reads the `active` flag and allocates nothing.
+    /// conversion path only reads the `PASS_ACTIVE` flag and allocates nothing.
     static PASS: std::cell::RefCell<PassState> = std::cell::RefCell::new(PassState { active: false, bodies: Vec::new(), events: Vec::new(), print_panics: Vec::new(), root_print_panics: Vec::new(), open_body: None, next_body_id: 0, root_local: Vec::new(), open_closures: Vec::new(), closure_events: std::collections::HashMap::new() });
+}
+
+/// Whether an opt-in inspection pass is currently active on this thread.
+#[inline]
+pub(crate) fn is_active() -> bool {
+    PASS_ACTIVE.with(|a| a.get())
 }
 
 /// The most recent root conversion instance's occurrence id, when any conversion completed: the
 /// id a probe print of that instance's moved initializer values names. The pass's `bodies` are
 /// drained only at the pass's end, after every probe has run.
 pub(crate) fn last_body_id() -> Option<usize> {
+    if !is_active() {
+        return None;
+    }
     PASS.with(|p| {
         let p = p.borrow();
         if !p.active {
@@ -323,6 +334,9 @@ pub(crate) fn last_body_id() -> Option<usize> {
 /// caller proves that id (the `BodyInstance` `note_body_entry` returned) and pins it here for the
 /// probe's duration.
 pub(crate) fn with_root_in_flight<R>(id: Option<usize>, f: impl FnOnce() -> R) -> R {
+    if !is_active() {
+        return f();
+    }
     let prev = PASS.with(|p| {
         let mut p = p.borrow_mut();
         if !p.active {
@@ -343,6 +357,9 @@ pub(crate) fn with_root_in_flight<R>(id: Option<usize>, f: impl FnOnce() -> R) -
 /// The occurrence ID of the root conversion in flight, if any. Closure prints opened under it
 /// name their root instance by this id.
 pub(crate) fn root_in_flight() -> Option<usize> {
+    if !is_active() {
+        return None;
+    }
     PASS.with(|p| {
         let p = p.borrow();
         if p.active {
@@ -387,17 +404,20 @@ struct PassState {
 /// default path never starts one.
 pub(crate) struct Pass {
     prev: Option<PassState>,
+    prev_active: bool,
 }
 
 impl Pass {
     pub(crate) fn start() -> Pass {
         let prev = PASS.with(|p| Some(std::mem::replace(&mut *p.borrow_mut(), PassState::active())));
-        Pass { prev }
+        let prev_active = PASS_ACTIVE.with(|a| a.replace(true));
+        Pass { prev, prev_active }
     }
 }
 
 impl Drop for Pass {
     fn drop(&mut self) {
+        PASS_ACTIVE.with(|a| a.set(self.prev_active));
         if let Some(prev) = self.prev.take() {
             PASS.with(|p| *p.borrow_mut() = prev);
         }
@@ -419,6 +439,9 @@ impl PassState {
 /// stays open (as `open_body`) until the matching `note_body_result`, so closure prints opened
 /// under this root name their root instance by id.
 pub(crate) fn note_body_entry(owner: Owner, method: usize) {
+    if !is_active() {
+        return;
+    }
     PASS.with(|p| {
         let mut p = p.borrow_mut();
         if !p.active {
@@ -438,6 +461,9 @@ pub(crate) fn note_body_entry(owner: Owner, method: usize) {
 /// `convert_body` never re-enters itself, so the last entry is always the conversion in flight.
 /// No-op outside an opt-in pass.
 pub(crate) fn note_body_result(result: &Result<Converted, String>) {
+    if !is_active() {
+        return;
+    }
     PASS.with(|p| {
         let mut p = p.borrow_mut();
         if !p.active {
@@ -457,6 +483,9 @@ pub(crate) fn note_body_result(result: &Result<Converted, String>) {
 /// occurrence's body is printing attaches to that occurrence's record; otherwise it is
 /// root-local and attaches to the root instance in flight. The complete log always carries it.
 pub(crate) fn note_event(event: PassEvent) {
+    if !is_active() {
+        return;
+    }
     PASS.with(|p| {
         let mut p = p.borrow_mut();
         if !p.active {
@@ -477,6 +506,9 @@ pub(crate) fn note_event(event: PassEvent) {
 /// the occurrence whose print panicked: the closure occurrence in flight records it beside its
 /// own events, and the pack log keeps it too.
 pub(crate) fn note_print_panic(method: usize) {
+    if !is_active() {
+        return;
+    }
     PASS.with(|p| {
         let mut p = p.borrow_mut();
         if !p.active {
@@ -502,12 +534,15 @@ pub(crate) fn note_print_panic(method: usize) {
 /// Marks the closure occurrence `id` (converting `method`) as the innermost print in flight, so
 /// events and print panics fired within its body print attribute to it.
 pub(crate) fn open_closure_occurrence(id: usize, method: usize) {
+    if !is_active() {
+        return;
+    }
     PASS.with(|p| {
         let mut p = p.borrow_mut();
         if !p.active {
             return;
         }
-        p.closure_events.entry(id).or_insert(ClosureEvents { id, method, events: Vec::new(), print_panics: Vec::new() });
+        p.closure_events.entry(id).or_insert(ClosureEvents { events: Vec::new(), print_panics: Vec::new() });
         p.open_closures.push((id, method));
     });
 }
@@ -515,6 +550,9 @@ pub(crate) fn open_closure_occurrence(id: usize, method: usize) {
 /// Ends the closure occurrence `id`'s print; the occurrence stack returns to its parent, and a
 /// last-close returns the root-local event bound to the log's end.
 pub(crate) fn close_closure_occurrence(id: usize) {
+    if !is_active() {
+        return;
+    }
     PASS.with(|p| {
         let mut p = p.borrow_mut();
         if !p.active {
@@ -530,8 +568,6 @@ pub(crate) fn close_closure_occurrence(id: usize) {
 /// this occurrence's body printed, keyed by the occurrence's `ClosureRecord::id`.
 #[derive(Debug, Clone)]
 struct ClosureEvents {
-    id: usize,
-    method: usize,
     events: Vec<PassEvent>,
     print_panics: Vec<usize>,
 }
@@ -564,7 +600,7 @@ mod tests {
         note_print_panic(1);
         open_closure_occurrence(0, 1);
         close_closure_occurrence(0);
-        let (bodies, events, panics, root_panics, closure_evidence) = take();
+        let (bodies, events, panics, _root_panics, closure_evidence) = take();
         assert!(bodies.is_empty() && events.is_empty() && panics.is_empty() && closure_evidence.is_empty());
     }
 
@@ -577,7 +613,7 @@ mod tests {
         note_body_result(&Err("boom".into()));
         note_event(PassEvent::DecoderRecovery { method: 7 });
         note_print_panic(9);
-        let (bodies, events, panics, root_panics, closure_evidence) = take();
+        let (bodies, events, panics, _root_panics, closure_evidence) = take();
         assert_eq!(bodies.len(), 1);
         assert_eq!(bodies[0].method, 7);
         assert!(bodies[0].result.as_ref().unwrap().is_err(), "the failure is the instance's own result");
@@ -611,7 +647,7 @@ mod tests {
         note_event(PassEvent::CfgFallbackEmpty { method: 5 });
         close_closure_occurrence(0);
         note_body_result(&Ok(dummy_converted()));
-        let (bodies, events, panics, root_panics, closure_evidence) = take();
+        let (bodies, events, panics, _root_panics, closure_evidence) = take();
         assert_eq!(events.len(), 2, "the complete log keeps both");
         assert_eq!(panics, vec![6], "the pack log keeps the print panic");
         assert_eq!(bodies.len(), 1);
@@ -658,7 +694,7 @@ mod tests {
         note_body_entry(Owner::Script { script: 0 }, 1);
         note_event(PassEvent::CfgFallbackEmpty { method: 1 });
         note_body_result(&Ok(dummy_converted()));
-        let (bodies, events, panics, root_panics, closure_evidence) = take();
+        let (bodies, events, panics, _root_panics, closure_evidence) = take();
         assert_eq!(bodies.len(), 1);
         assert_eq!(bodies[0].events, vec![PassEvent::CfgFallbackEmpty { method: 1 }], "the root-local event is the instance's own");
         assert_eq!(bodies[0].state(), BodyState::CfgFallbackEmpty);
@@ -694,14 +730,14 @@ mod tests {
             note_print_panic(2);
             // No note_body_result, no close: simulate the unwind here by dropping the guard.
         }
-        let (bodies, events, panics, root_panics, closure_evidence) = take();
+        let (bodies, events, panics, _root_panics, closure_evidence) = take();
         assert!(bodies.is_empty() && events.is_empty() && panics.is_empty() && closure_evidence.is_empty(), "the dropped guard discarded the failed pass's evidence");
         assert!(!PASS.with(|p| p.borrow().active), "inactive after the drop");
         // The next pass on this thread starts clean.
         let _pass = Pass::start();
         note_body_entry(Owner::Script { script: 9 }, 8);
         note_body_result(&Ok(dummy_converted()));
-        let (bodies, events, panics, root_panics, closure_evidence) = take();
+        let (bodies, events, panics, _root_panics, closure_evidence) = take();
         assert_eq!(bodies.len(), 1, "the fresh pass only sees its own conversion");
         assert_eq!(bodies[0].method, 8);
         assert_eq!(bodies[0].state(), BodyState::Ok);

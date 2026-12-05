@@ -10,7 +10,6 @@
 use std::sync::atomic::Ordering;
 
 use super::report::{Coverage, Diagnostic, DiagnosticKind, Location, Stage};
-use crate::abc::decomp::ctx::{Config, Ctx};
 use crate::abc::decomp::script::{self, Pack};
 use crate::abc::{tag_name_range, tag_abc, Abc, ParseNotes, Trait, TraitData};
 use crate::io::Reader;
@@ -136,9 +135,6 @@ pub struct InputIdentity<'a> {
 #[derive(Debug)]
 pub(crate) struct AbcRecord {
     pub id: AbcId,
-    pub tag_code: u16,
-    /// Byte offset of the tag header within its parent timeline.
-    pub tag_offset: usize,
     /// The DoABC2 name, when the tag carries one.
     pub name: Option<String>,
     /// The exact original bytes of the DoABC2 name as `(start, len)` into the tag body, when
@@ -553,8 +549,6 @@ impl<'a> InputView<'a> {
             let record = match header {
                 None => AbcRecord {
                     id,
-                    tag_code: t.code,
-                    tag_offset: t.offset,
                     name: None,
                     name_raw_range: None,
                     parsed_slot: None,
@@ -584,7 +578,7 @@ impl<'a> InputView<'a> {
                         Some(slot) => build_packs(&self.parsed[slot].1, &id, self.pass, &mut self.diagnostics),
                         None => (Vec::new(), false, false),
                     };
-                    let record = AbcRecord { id, tag_code: t.code, tag_offset: t.offset, name, name_raw_range, parsed_slot, notes, parse_error, ref_damaged, enumeration_blocked, packs };
+                    let record = AbcRecord { id, name, name_raw_range, parsed_slot, notes, parse_error, ref_damaged, enumeration_blocked, packs };
                     record
                 }
             };
@@ -687,7 +681,6 @@ fn build_packs(abc: &Abc, id: &AbcId, pass: PassToken, diags: &mut Vec<Diagnosti
     if class_preflight(abc, id, diags) {
         return (out, true, true);
     }
-    let ctx = Ctx::new(abc, Config::default());
     let mut damaged = false;
     for si in 0..abc.scripts.len() {
         let Some(s) = abc.scripts.get(si) else { continue };
@@ -699,7 +692,7 @@ fn build_packs(abc: &Abc, id: &AbcId, pass: PassToken, diags: &mut Vec<Diagnosti
         // every pack (a non-simple script's slot/const entries) are validated against the ABC
         // location instead. Every trait is validated exactly once, membership or not.
         let mut owner: Vec<Option<usize>> = vec![None; s.traits.len()];
-        for (pi, p) in script::packs(&ctx, si).into_iter().enumerate() {
+        for (pi, p) in script::packs_for_abc(abc, si).into_iter().enumerate() {
             for &t in &p.traits {
                 if let Some(o) = owner.get_mut(t) {
                     *o = Some(pi);
@@ -773,16 +766,16 @@ fn class_preflight(abc: &Abc, id: &AbcId, diags: &mut Vec<Diagnostic>) -> bool {
 /// otherwise. Returns whether any reference was out of range.
 fn validate_trait(abc: &Abc, tr: &Trait, id: &AbcId, script: usize, pack: Option<usize>, t: usize, diags: &mut Vec<Diagnostic>) -> bool {
     match pack {
-        Some(pi) => validate_trait_ref(abc, t, tr, Location::trait_at(id.input, id.tag_path.clone(), id.ordinal, script, pi, t, None), || format!("script {script} trait {t}"), diags),
-        None => validate_trait_ref(abc, t, tr, Location::abc(id.input, id.tag_path.clone(), id.ordinal), || format!("script {script} trait {t}"), diags),
+        Some(pi) => validate_trait_ref(abc, tr, Location::trait_at(id.input, id.tag_path.clone(), id.ordinal, script, pi, t, None), || format!("script {script} trait {t}"), diags),
+        None => validate_trait_ref(abc, tr, Location::abc(id.input, id.tag_path.clone(), id.ordinal), || format!("script {script} trait {t}"), diags),
     }
 }
 
 /// The raw reference checks one trait gets, wherever it lives: its method reference against
 /// the method pool and, for a class trait, the class reference against the class pool.
 /// Returns whether either was out of range; `describe` renders the trait's owner prefix for
-/// the message. `t` is the trait's index within its owning trait list.
-fn validate_trait_ref(abc: &Abc, t: usize, tr: &Trait, loc: Location, describe: impl Fn() -> String, diags: &mut Vec<Diagnostic>) -> bool {
+/// the message.
+fn validate_trait_ref(abc: &Abc, tr: &Trait, loc: Location, describe: impl Fn() -> String, diags: &mut Vec<Diagnostic>) -> bool {
     let mut damaged = false;
     if let Some(m) = tr.method() {
         if m >= abc.methods.len() {

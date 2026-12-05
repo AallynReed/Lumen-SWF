@@ -407,7 +407,7 @@ impl Abc {
     }
     /// Parses an ABC, recording nothing. Behavior and allocation are unchanged.
     pub fn parse(data: &[u8]) -> Result<Abc> {
-        Self::parse_inner(data, None)
+        Self::parse_inner::<false>(data, None)
     }
 
     /// `parse` for raw-inventory callers: the same result plus a [`ParseNotes`] filled in as
@@ -415,26 +415,32 @@ impl Abc {
     /// method/body references that the silent path discards.
     pub fn parse_with_notes(data: &[u8]) -> (Result<Abc>, ParseNotes) {
         let mut notes = ParseNotes::default();
-        let res = Self::parse_inner(data, Some(&mut notes));
+        let res = Self::parse_inner::<true>(data, Some(&mut notes));
         (res, notes)
     }
 
-    fn parse_inner(data: &[u8], mut notes: Option<&mut ParseNotes>) -> Result<Abc> {
+    fn parse_inner<const RECORD_NOTES: bool>(data: &[u8], mut notes: Option<&mut ParseNotes>) -> Result<Abc> {
         // Last section attempted and the reader offset where it began, kept in plain locals so
-        // the non-instrumented path pays two stores per section and nothing else.
+        // the non-instrumented path eliminates note tracking at compile time.
         let mut section = "header";
         let mut section_offset = 0usize;
         let res = (|| -> Result<Abc> {
         let mut r = Reader::new(data);
-        section_offset = r.pos();
+        if RECORD_NOTES {
+            section_offset = r.pos();
+        }
         let minor = r.u16()?;
         let major = r.u16()?;
-        if let Some(n) = notes.as_deref_mut() {
-            n.version = (minor, major);
+        if RECORD_NOTES {
+            if let Some(n) = notes.as_deref_mut() {
+                n.version = (minor, major);
+            }
         }
         let ver = (major, minor);
-        section = "constants";
-        section_offset = r.pos();
+        if RECORD_NOTES {
+            section = "constants";
+            section_offset = r.pos();
+        }
         let mut string_index = 0usize;
         let mut c = Constants {
             ints: pool(&mut r, 0, read_s32v)?,
@@ -443,46 +449,64 @@ impl Abc {
             ..Default::default()
         };
         if minor >= 17 {
-            section = "decimals";
-            section_offset = r.pos();
+            if RECORD_NOTES {
+                section = "decimals";
+                section_offset = r.pos();
+            }
             c.decimals = pool(&mut r, [0; 16], |r| Ok(r.bytes(16)?.try_into().unwrap()))?;
         }
         if ver >= (47, 16) {
-            section = "floats";
-            section_offset = r.pos();
+            if RECORD_NOTES {
+                section = "floats";
+                section_offset = r.pos();
+            }
             c.floats = pool(&mut r, f32::NAN, |r| r.f32())?;
         }
-        section = "strings";
-        section_offset = r.pos();
+        if RECORD_NOTES {
+            section = "strings";
+            section_offset = r.pos();
+        }
         c.strings = pool(&mut r, String::new(), |r| {
             let n = read_u30(r)?;
             let bytes = r.bytes(n)?;
-            let start = r.pos() - n;
-            let lossy = notes.is_some() && std::str::from_utf8(bytes).is_err();
-            let s = String::from_utf8_lossy(bytes).into_owned();
-            if lossy {
-                if let Some(nn) = notes.as_deref_mut() {
-                    nn.lossy_strings.push((string_index + 1, start, n));
+            let s = match std::str::from_utf8(bytes) {
+                Ok(valid) => valid.to_owned(),
+                Err(_) => {
+                    if RECORD_NOTES {
+                        let start = r.pos() - n;
+                        if let Some(nn) = notes.as_deref_mut() {
+                            nn.lossy_strings.push((string_index + 1, start, n));
+                        }
+                    }
+                    String::from_utf8_lossy(bytes).into_owned()
                 }
+            };
+            if RECORD_NOTES {
+                string_index += 1;
             }
-            string_index += 1;
             Ok(s)
         })?;
-        section = "namespaces";
-        section_offset = r.pos();
+        if RECORD_NOTES {
+            section = "namespaces";
+            section_offset = r.pos();
+        }
         c.namespaces = pool(&mut r, Namespace { kind: 0, name: 0 }, |r| {
             let kind = r.u8()?;
             let name = if ns_kind::ALL.contains(&kind) { read_u30(r)? } else { 0 };
             Ok(Namespace { kind, name })
         })?;
-        section = "ns-sets";
-        section_offset = r.pos();
+        if RECORD_NOTES {
+            section = "ns-sets";
+            section_offset = r.pos();
+        }
         c.ns_sets = pool(&mut r, Vec::new(), |r| {
             let n = read_u30(r)?;
             (0..n).map(|_| read_u30(r)).collect()
         })?;
-        section = "multinames";
-        section_offset = r.pos();
+        if RECORD_NOTES {
+            section = "multinames";
+            section_offset = r.pos();
+        }
         c.multinames = pool(&mut r, Multiname::QName { attr: false, ns: 0, name: 0 }, |r| {
             use mn_kind::*;
             let kind = r.u8()?;
@@ -507,11 +531,15 @@ impl Abc {
             })
         })?;
 
-        section = "methods";
-        section_offset = r.pos();
+        if RECORD_NOTES {
+            section = "methods";
+            section_offset = r.pos();
+        }
         let n = read_u30(&mut r)?;
-        if let Some(nn) = notes.as_deref_mut() {
-            nn.method_count = n;
+        if RECORD_NOTES {
+            if let Some(nn) = notes.as_deref_mut() {
+                nn.method_count = n;
+            }
         }
         let mut methods = Vec::with_capacity(n.min(1 << 16));
         for _ in 0..n {
@@ -537,8 +565,10 @@ impl Abc {
             methods.push(MethodInfo { param_types, return_type, name, flags, optional, param_names });
         }
 
-        section = "metadata";
-        section_offset = r.pos();
+        if RECORD_NOTES {
+            section = "metadata";
+            section_offset = r.pos();
+        }
         let n = read_u30(&mut r)?;
         let mut metadata = Vec::with_capacity(n.min(1 << 16));
         for _ in 0..n {
@@ -549,8 +579,10 @@ impl Abc {
             metadata.push(Metadata { name, keys, values });
         }
 
-        section = "instances";
-        section_offset = r.pos();
+        if RECORD_NOTES {
+            section = "instances";
+            section_offset = r.pos();
+        }
         let n = read_u30(&mut r)?;
         let mut instances = Vec::with_capacity(n.min(1 << 16));
         for _ in 0..n {
@@ -563,15 +595,19 @@ impl Abc {
             let iinit = read_u30(&mut r)?;
             instances.push(Instance { name, super_name, flags, protected_ns, interfaces, iinit, traits: traits(&mut r)? });
         }
-        section = "classes";
-        section_offset = r.pos();
+        if RECORD_NOTES {
+            section = "classes";
+            section_offset = r.pos();
+        }
         let mut classes = Vec::with_capacity(n.min(1 << 16));
         for _ in 0..n {
             let cinit = read_u30(&mut r)?;
             classes.push(Class { cinit, traits: traits(&mut r)? });
         }
-        section = "scripts";
-        section_offset = r.pos();
+        if RECORD_NOTES {
+            section = "scripts";
+            section_offset = r.pos();
+        }
         let n = read_u30(&mut r)?;
         let mut scripts = Vec::with_capacity(n.min(1 << 16));
         for _ in 0..n {
@@ -579,18 +615,25 @@ impl Abc {
             scripts.push(Script { init, traits: traits(&mut r)? });
         }
 
-        section = "bodies";
-        section_offset = r.pos();
+        if RECORD_NOTES {
+            section = "bodies";
+            section_offset = r.pos();
+        }
         let has_exception_names = ver > (46, 15);
         let n = read_u30(&mut r)?;
-        if let Some(nn) = notes.as_deref_mut() {
-            nn.body_count_declared = n;
+        if RECORD_NOTES {
+            if let Some(nn) = notes.as_deref_mut() {
+                nn.body_count_declared = n;
+            }
         }
         let mut bodies = Vec::with_capacity(n.min(1 << 16));
-        // Allocated only when notes are recorded; tracks which methods already have a body.
-        let mut seen_methods: Option<std::collections::HashSet<usize>> = notes.is_some().then(std::collections::HashSet::new);
+        let mut body_of = vec![None; methods.len()];
+        // Lazy duplicate tracker only for out-of-range method indices, allocated only on malformed inputs.
+        let mut seen_oob: Option<rustc_hash::FxHashSet<usize>> = None;
         for body_i in 0..n {
-            section_offset = r.pos();
+            if RECORD_NOTES {
+                section_offset = r.pos();
+            }
             let body = (|| -> Result<MethodBody> {
                 let method = read_u30(&mut r)?;
                 let max_stack = read_u30(&mut r)?;
@@ -614,45 +657,54 @@ impl Abc {
             })();
             match body {
                 Ok(b) => {
-                    if let (Some(nn), Some(seen)) = (notes.as_deref_mut(), seen_methods.as_mut()) {
-                        nn.body_count_parsed += 1;
-                        if b.method >= methods.len() {
-                            nn.method_out_of_range.push((body_i, b.method));
+                    if let Some(slot) = body_of.get_mut(b.method) {
+                        if RECORD_NOTES && slot.is_some() {
+                            if let Some(nn) = notes.as_deref_mut() {
+                                nn.duplicate_method_bodies.push((body_i, b.method));
+                            }
                         }
-                        if !seen.insert(b.method) {
-                            nn.duplicate_method_bodies.push((body_i, b.method));
+                        *slot = Some(body_i);
+                    } else if RECORD_NOTES {
+                        if let Some(nn) = notes.as_deref_mut() {
+                            nn.method_out_of_range.push((body_i, b.method));
+                            if !seen_oob.get_or_insert_with(rustc_hash::FxHashSet::default).insert(b.method) {
+                                nn.duplicate_method_bodies.push((body_i, b.method));
+                            }
+                        }
+                    }
+                    if RECORD_NOTES {
+                        if let Some(nn) = notes.as_deref_mut() {
+                            nn.body_count_parsed += 1;
                         }
                     }
                     bodies.push(b);
                 }
                 Err(Error::Eof) => {
-                    if let Some(nn) = notes.as_deref_mut() {
-                        nn.body_truncated_at = Some(body_i);
-                        // Measured from the start of the failing body: partially consumed
-                        // varint bytes are lost data too.
-                        nn.trailing_bytes = data.len().saturating_sub(section_offset);
+                    if RECORD_NOTES {
+                        if let Some(nn) = notes.as_deref_mut() {
+                            nn.body_truncated_at = Some(body_i);
+                            // Measured from the start of the failing body: partially consumed
+                            // varint bytes are lost data too.
+                            nn.trailing_bytes = data.len().saturating_sub(section_offset);
+                        }
                     }
                     break;
                 }
                 Err(e) => return Err(e),
             }
         }
-        section = "trailer";
-        section_offset = r.pos();
-        if let Some(nn) = notes.as_deref_mut() {
-            if nn.body_truncated_at.is_none() {
-                nn.trailing_bytes = data.len().saturating_sub(r.pos());
-            }
-        }
-        let mut body_of = vec![None; methods.len()];
-        for (i, b) in bodies.iter().enumerate() {
-            if let Some(slot) = body_of.get_mut(b.method) {
-                *slot = Some(i);
+        if RECORD_NOTES {
+            section = "trailer";
+            section_offset = r.pos();
+            if let Some(nn) = notes.as_deref_mut() {
+                if nn.body_truncated_at.is_none() {
+                    nn.trailing_bytes = data.len().saturating_sub(r.pos());
+                }
             }
         }
         Ok(Abc { minor, major, constants: c, methods, metadata, instances, classes, scripts, bodies, body_of })
         })();
-        if res.is_err() {
+        if RECORD_NOTES && res.is_err() {
             if let Some(n) = notes.as_deref_mut() {
                 n.failed = Some((section, section_offset));
             }

@@ -8,6 +8,9 @@ use super::code::Code;
 use super::item::{children, prec, Bin, It, List, K};
 
 pub(super) fn simplify(items: &List, code: &Code) {
+    if items.borrow().is_empty() {
+        return;
+    }
     // The tree can share subexpressions and jump targets. Visit each node once, bottom-up.
     let mut seen = FxHashSet::default();
     let mut work: Vec<_> = items
@@ -40,6 +43,19 @@ pub(super) fn simplify(items: &List, code: &Code) {
             | K::ForEachIn { cmds, .. }
             | K::Block { cmds } => blocks.push(cmds.clone()),
             K::Switch { case_cmds, .. } => blocks.extend(case_cmds.iter().cloned()),
+            K::Try {
+                try_cmds,
+                catch_cmds,
+                finally,
+                ..
+            } => {
+                blocks.push(try_cmds.clone());
+                blocks.extend(catch_cmds.iter().cloned());
+                if let Some(fin) = finally {
+                    blocks.push(fin.clone());
+                }
+            }
+            K::With { items, .. } | K::Package { items, .. } => blocks.push(items.clone()),
             _ => {}
         }
         work.push((item.clone(), true));
@@ -199,6 +215,9 @@ fn can_discard(block: &List) -> bool {
             | K::SetSlot { .. }
             | K::InitProperty { .. }
             | K::StoreNewActivation { .. }
+            | K::SetTemporary { .. }
+            | K::DuplicateSource { .. }
+            | K::TraitSlotConst { .. }
             | K::Label { .. }
             | K::Goto { .. }
             | K::Push { .. }
@@ -346,5 +365,97 @@ mod tests {
             assert!(Rc::ptr_eq(&items[1], &keeps_binding));
             assert!(Rc::ptr_eq(&items[2], &keeps_call));
         }
+    }
+
+    #[test]
+    fn prunes_constant_branches_inside_try_and_with() {
+        let keep_try = bare(K::ReturnVoid, prec::NOPRECEDENCE);
+        let keep_catch = bare(K::ReturnVoid, prec::NOPRECEDENCE);
+        let keep_finally = bare(K::ReturnVoid, prec::NOPRECEDENCE);
+        let keep_with = bare(K::ReturnVoid, prec::NOPRECEDENCE);
+        let const_if = |live: It| {
+            if_item(
+                None,
+                None,
+                bare(K::True, prec::PRIMARY),
+                new_list(vec![live]),
+                empty_list(),
+            )
+        };
+        let try_cmds = new_list(vec![const_if(keep_try.clone())]);
+        let catch_cmds = vec![new_list(vec![const_if(keep_catch.clone())])];
+        let finally_cmds = new_list(vec![const_if(keep_finally.clone())]);
+        let try_item = bare(
+            K::Try {
+                try_cmds: try_cmds.clone(),
+                catch_ex: Vec::new(),
+                catch_cmds: catch_cmds.clone(),
+                finally: Some(finally_cmds.clone()),
+                fin_catch_name: String::new(),
+            },
+            prec::NOPRECEDENCE,
+        );
+        let with_cmds = new_list(vec![const_if(keep_with.clone())]);
+        let with_item = bare(
+            K::With {
+                scope: bare(K::Null, prec::PRIMARY),
+                items: with_cmds.clone(),
+            },
+            prec::NOPRECEDENCE,
+        );
+        let items = new_list(vec![try_item, with_item]);
+        simplify(&items, &code());
+        assert!(Rc::ptr_eq(&try_cmds.borrow()[0], &keep_try));
+        assert!(Rc::ptr_eq(&catch_cmds[0].borrow()[0], &keep_catch));
+        assert!(Rc::ptr_eq(&finally_cmds.borrow()[0], &keep_finally));
+        assert!(Rc::ptr_eq(&with_cmds.borrow()[0], &keep_with));
+    }
+
+    #[test]
+    fn retains_temp_and_trait_declarations_in_dead_branches() {
+        let set_temp = super::super::item::mk(
+            K::SetTemporary {
+                temp: 1,
+                declaration: true,
+                ref_count: 1,
+                suffix: String::new(),
+            },
+            None,
+            None,
+            prec::PRIMARY,
+            Some(integer_a(None, None, 1)),
+        );
+        let dup_src = super::super::item::mk(
+            K::DuplicateSource {
+                temp: 2,
+                declaration: true,
+            },
+            None,
+            None,
+            prec::PRIMARY,
+            Some(integer_a(None, None, 2)),
+        );
+        let trait_slot = bare(
+            K::TraitSlotConst {
+                script: 0,
+                class: -1,
+                trait_index: 0,
+                is_static: false,
+                initializer: 0,
+                method: 0,
+                value: None,
+            },
+            prec::NOPRECEDENCE,
+        );
+        let keep_set_temp = if_item(None, None, bare(K::False, prec::PRIMARY), new_list(vec![set_temp]), empty_list());
+        let keep_dup_src = if_item(None, None, bare(K::False, prec::PRIMARY), new_list(vec![dup_src]), empty_list());
+        let keep_trait_slot = if_item(None, None, bare(K::False, prec::PRIMARY), new_list(vec![trait_slot]), empty_list());
+        let items = new_list(vec![keep_set_temp.clone(), keep_dup_src.clone(), keep_trait_slot.clone()]);
+        simplify(&items, &code());
+        let borrowed = items.borrow();
+        assert_eq!(borrowed.len(), 3);
+        assert!(Rc::ptr_eq(&borrowed[0], &keep_set_temp));
+        assert!(Rc::ptr_eq(&borrowed[1], &keep_dup_src));
+        assert!(Rc::ptr_eq(&borrowed[2], &keep_trait_slot));
     }
 }

@@ -198,15 +198,12 @@ impl<R> Default for SerialOutcome<R> {
     }
 }
 
-/// Whether the selection reaches a pack view: its own id, or any `Only` id that could name it
-/// (same input and ABC ordinal — the token-free coordinates a foreign-pass id would carry).
-fn selection_reaches(selection: &Selection, v: &PackView<'_>, ordinal: u32) -> bool {
-    match selection {
-        Selection::All => true,
-        Selection::None => false,
-        Selection::Only(ids) => ids.iter().any(|id| *id == v.id() || (id.input() == v.id().input() && id.abc_ordinal() == ordinal)),
-    }
-}
+/// Precomputed per-ABC context parts shared from planning into batch sharding and serial
+/// execution so neither recomputes custom namespaces or colliding multinames.
+pub(crate) type AbcCtxSeed = (
+    HashMap<String, crate::abc::decomp::names::Dotted>,
+    Option<HashSet<usize>>,
+);
 
 /// Plans one input: the inventory's single decode has happened; this resolves paths, runs the
 /// safety proof, attaches the paths to the records and returns the plan the selector sees.
@@ -226,8 +223,11 @@ fn selection_reaches(selection: &Selection, v: &PackView<'_>, ordinal: u32) -> b
 /// - The authoritative paths are computed in [`execute_serial`]'s serial replay, which
 ///   refines `None` paths in place up to the last selected pack per ABC; report assembly
 ///   reads the refined plan.
-pub(crate) fn plan_serial(inv: &mut InputView<'_>, deobfuscate: bool) -> (SerialPlan, Arc<crate::abc::decomp::index::AbcIndex>, Vec<String>) {
-    let cfg = Config { file_writer: true, deobfuscate, ..Default::default() };
+pub(crate) fn plan_serial(
+    inv: &mut InputView<'_>,
+    deobfuscate: bool,
+) -> (SerialPlan, Arc<crate::abc::decomp::index::AbcIndex>, Vec<Option<AbcCtxSeed>>, Vec<String>) {
+    let _ = deobfuscate;
     // Enumerate and name every pack from the inventory's own parse; the paths are attached to
     // the records afterwards, once the immutable borrows have ended. The type index is
     // returned separately: the plan itself does not retain it, so a batch's artifacts never
@@ -235,78 +235,92 @@ pub(crate) fn plan_serial(inv: &mut InputView<'_>, deobfuscate: bool) -> (Serial
     // execution ends. The second element carries preparation-failure messages (an index build
     // panic on a malformed ABC): the caller turns them into the input's typed diagnostics.
     let first_blocked_abc = inv.abcs().find(|v| v.enumeration_blocked()).map(|v| v.id().ordinal);
-    let (packs, skippable, index, ids_paths, prep_diags) = {
-        // Indexing runs the same name-collision traversal as pack enumeration.
-        // Keep blocked ABCs in the manifest and parsed-slot numbering only.
-        let abcs: Vec<&Abc> = inv.abcs().filter(|v| !v.enumeration_blocked()).filter_map(|v| v.abc()).collect();
-        // The index build can panic on a malformed ABC (dangling method references reach the
-        // trait indexing). The raw manifest is not touched by it; the caller reports the
-        // input partial and no pack gets a path.
-        let index = match catch_unwind(|| crate::abc::decomp::index_for(&abcs)) {
-            Ok(index) => index,
-            Err(payload) => {
-                return (
-                    SerialPlan { packs: Vec::new(), skippable: Vec::new(), first_blocked_abc },
-                    std::sync::Arc::new(crate::abc::decomp::index::AbcIndex::default()),
-                    vec![plan_panic_message(payload.as_ref())],
-                );
-            }
-        };
-        // The parsed index of each ABC ordinal: zero-pack ABCs have packs nowhere in the plan
-        // but still occupy a parsed slot, so the two numberings are kept apart.
-        let parsed_of_ordinal: HashMap<u32, usize> = inv.abcs().filter(|v| v.abc().is_some()).enumerate().map(|(i, v)| (v.id().ordinal, i)).collect();
+    let parsed_count = inv.abcs().filter(|v| v.abc().is_some()).count();
+    let (packs, skippable, index, mut ctx_seeds, ids_paths, prep_diags) = {
         let views: Vec<PackView> = inv.packs().collect();
-        let mut used: HashSet<String> = HashSet::new();
-        // Whether an earlier ABC's printed names are unknown (an unproven predecessor): its
-        // names could dedupe against — or collide case-insensitively with — any later path,
-        // so one unproven ABC poisons every later path. Nothing here converts any pack: the
-        // authoritative execution replays inside `execute_serial`, up to the last selected
-        // pack per ABC, and refines the `None` paths there.
-        let mut poisoned = false;
-        let mut packs: Vec<SerialPack> = Vec::with_capacity(views.len());
-        let mut skippable: Vec<bool> = Vec::new();
-        let mut ids_paths: Vec<(PackId, String)> = Vec::new();
-        let mut i = 0;
-        while i < views.len() {
-            let ordinal = views[i].abc_id().ordinal;
-            // Pack views only exist for parsed ABCs, so `abc()` hands the model directly.
-            let abc = views[i].abc();
-            let end = i + views[i..].partition_point(|v| v.abc_id().ordinal == ordinal);
-            let safe = abc_shard_safe(abc, &index.custom_namespaces(abc));
-            skippable.push(safe);
-            let group = skippable.len() - 1;
-            let abc_index = parsed_of_ordinal[&ordinal];
-            if poisoned || !safe || first_blocked_abc.is_some_and(|blocked| blocked < ordinal) {
-                // Unproven names (this ABC's own proof failed, or an earlier ABC's would):
-                // the fresh-context path can be wrong after any predecessor's conversions,
-                // and no conversion runs here to prove it. The pack keeps its raw
-                // coordinates and stays selectable; only its path is unproven.
-                for v in &views[i..end] {
-                    packs.push(SerialPack {
-                        id: v.id(),
-                        order: packs.len(),
-                        abc: abc_index,
-                        group,
-                        abc_ordinal: ordinal,
-                        tag_path: v.abc_id().tag_path.clone(),
-                        script: v.pack().script,
-                        pack: v.id().pack(),
-                        traits: v.pack().traits.clone(),
-                        is_simple: v.pack().is_simple,
-                        path: None,
-                        weight: pack_weight(abc, v.pack().script, &v.pack().traits),
-                    });
+        if views.is_empty() {
+            (
+                Vec::new(),
+                Vec::new(),
+                std::sync::Arc::new(crate::abc::decomp::index::AbcIndex::default()),
+                vec![None; parsed_count],
+                Vec::new(),
+                Vec::<String>::new(),
+            )
+        } else {
+            // Indexing runs the same name-collision traversal as pack enumeration.
+            // Keep blocked ABCs in the manifest and parsed-slot numbering only.
+            let abcs: Vec<&Abc> = inv.abcs().filter(|v| !v.enumeration_blocked()).filter_map(|v| v.abc()).collect();
+            // The index build can panic on a malformed ABC (dangling method references reach the
+            // trait indexing). The raw manifest is not touched by it; the caller reports the
+            // input partial and no pack gets a path.
+            let index = match catch_unwind(|| crate::abc::decomp::index_for(&abcs)) {
+                Ok(index) => index,
+                Err(payload) => {
+                    return (
+                        SerialPlan { packs: Vec::new(), skippable: Vec::new(), first_blocked_abc },
+                        std::sync::Arc::new(crate::abc::decomp::index::AbcIndex::default()),
+                        Vec::new(),
+                        vec![plan_panic_message(payload.as_ref())],
+                    );
                 }
-                poisoned = true;
-            } else {
-                // Proven order-independent: the fresh-context path is exact. Deduped
-                // globally over every proven pack so far, in serial order.
-                crate::abc::decomp::with_big_stack(|| {
-                    let mut ctx = Ctx::new(abc, cfg.clone()).with_index(index.clone());
-                    ctx.fla = false;
-                    let names = ctx.names();
+            };
+            // The parsed index of each ABC ordinal: zero-pack ABCs have packs nowhere in the plan
+            // but still occupy a parsed slot, so the two numberings are kept apart.
+            let parsed_of_ordinal: HashMap<u32, usize> = inv.abcs().filter(|v| v.abc().is_some()).enumerate().map(|(i, v)| (v.id().ordinal, i)).collect();
+            let mut ctx_seeds: Vec<Option<AbcCtxSeed>> = vec![None; parsed_count];
+            let mut used: HashSet<String> = HashSet::new();
+            // Whether an earlier ABC's printed names are unknown (an unproven predecessor): its
+            // names could dedupe against — or collide case-insensitively with — any later path,
+            // so one unproven ABC poisons every later path. Nothing here converts any pack: the
+            // authoritative execution replays inside `execute_serial`, up to the last selected
+            // pack per ABC, and refines the `None` paths there.
+            let mut poisoned = false;
+            let mut packs: Vec<SerialPack> = Vec::with_capacity(views.len());
+            let mut skippable: Vec<bool> = Vec::new();
+            let mut ids_paths: Vec<(PackId, String)> = Vec::new();
+            let mut i = 0;
+            while i < views.len() {
+                let ordinal = views[i].abc_id().ordinal;
+                // Pack views only exist for parsed ABCs, so `abc()` hands the model directly.
+                let abc = views[i].abc();
+                let end = i + views[i..].partition_point(|v| v.abc_id().ordinal == ordinal);
+                let custom_ns = index.custom_namespaces(abc);
+                let safe = abc_shard_safe(abc, &custom_ns);
+                skippable.push(safe);
+                let group = skippable.len() - 1;
+                let abc_index = parsed_of_ordinal[&ordinal];
+                if poisoned || !safe || first_blocked_abc.is_some_and(|blocked| blocked < ordinal) {
+                    // Unproven names (this ABC's own proof failed, or an earlier ABC's would):
+                    // the fresh-context path can be wrong after any predecessor's conversions,
+                    // and no conversion runs here to prove it. The pack keeps its raw
+                    // coordinates and stays selectable; only its path is unproven.
+                    ctx_seeds[abc_index] = Some((custom_ns, None));
                     for v in &views[i..end] {
-                        let (rel, _) = super::pack_rel_path(abc, v.pack().script, &v.pack().traits, &names, &ctx.ids, ".as", false);
+                        packs.push(SerialPack {
+                            id: v.id(),
+                            order: packs.len(),
+                            abc: abc_index,
+                            group,
+                            abc_ordinal: ordinal,
+                            tag_path: v.abc_id().tag_path.clone(),
+                            script: v.pack().script,
+                            pack: v.id().pack(),
+                            traits: v.pack().traits.clone(),
+                            is_simple: v.pack().is_simple,
+                            path: None,
+                            weight: pack_weight(abc, v.pack().script, &v.pack().traits),
+                        });
+                    }
+                    poisoned = true;
+                } else {
+                    // Proven order-independent: the fresh-context path is exact. Deduped
+                    // globally over every proven pack so far, in serial order.
+                    let display_ns = crate::abc::usages::colliding_multinames(abc);
+                    let ids = crate::abc::decomp::names::Idents::default();
+                    let names = crate::abc::decomp::names::Names { abc, ids: &ids, custom_ns: &custom_ns, display_ns: &display_ns };
+                    for v in &views[i..end] {
+                        let (rel, _) = super::pack_rel_path(abc, v.pack().script, &v.pack().traits, &names, &ids, ".as", false);
                         let path = super::unique_pack_path(rel, ".as", &mut used);
                         packs.push(SerialPack {
                             id: v.id(),
@@ -324,16 +338,18 @@ pub(crate) fn plan_serial(inv: &mut InputView<'_>, deobfuscate: bool) -> (Serial
                         });
                         ids_paths.push((v.id(), path));
                     }
-                });
+                    ctx_seeds[abc_index] = Some((custom_ns, Some(display_ns)));
+                }
+                i = end;
             }
-            i = end;
+            (packs, skippable, index, ctx_seeds, ids_paths, Vec::<String>::new())
         }
-        (packs, skippable, index, ids_paths, Vec::<String>::new())
     };
     for (id, path) in ids_paths {
         inv.set_pack_path(&id, path);
     }
-    (SerialPlan { packs, skippable, first_blocked_abc }, index, prep_diags)
+    let _ = &mut ctx_seeds;
+    (SerialPlan { packs, skippable, first_blocked_abc }, index, ctx_seeds, prep_diags)
 }
 
 /// Resolves a selection against a planned input: the matched (parsed-abc index, script, pack)
@@ -345,6 +361,14 @@ pub(crate) fn plan_serial(inv: &mut InputView<'_>, deobfuscate: bool) -> (Serial
 /// A pack whose path the plan left unknown is still selectable by id: it keeps its raw
 /// coordinates in the plan, so selecting one executes it; only its report path stays `None`.
 pub(crate) fn match_plan(plan: &SerialPlan, input_id: InputId, selection: &Selection) -> (BTreeSet<(usize, usize, usize)>, Vec<DiagnosticT>) {
+    match selection {
+        Selection::None => return (BTreeSet::new(), Vec::new()),
+        Selection::All => {
+            let matched = plan.packs.iter().map(|p| (p.abc, p.script, p.pack)).collect();
+            return (matched, Vec::new());
+        }
+        Selection::Only(_) => {}
+    }
     // The current input's ABC ordinals, by parsed index, and the plan's pack coordinates with
     // their own (current-pass) ids. Every pack of the input is in the plan (path-unproven
     // packs included), so a selector id naming one still matches and executes.
@@ -518,6 +542,7 @@ pub(crate) fn execute_serial<R: Send>(
     matched: &BTreeSet<(usize, usize, usize)>,
     deobfuscate: bool,
     abc_trust: &[bool],
+    ctx_seeds: &mut [Option<AbcCtxSeed>],
     inspect: &(impl for<'a> Fn(PackView<'a>, PackAst<'a>) -> R + Sync),
     input_id: InputId,
 ) -> SerialOutcome<R> {
@@ -549,7 +574,7 @@ pub(crate) fn execute_serial<R: Send>(
     // after that stay `None` — never overwritten by a guess.
     let mut used: HashSet<String> = HashSet::new();
     let mut prefix_known = true;
-    for (tag_path, abc) in abcs.iter() {
+    for (ai, (tag_path, abc)) in abcs.iter().enumerate() {
         let Some(gi) = groups_by_tag.get(tag_path) else { continue };
         let (ordinal, skippable, group) = &mut groups[*gi];
         if plan.first_blocked_abc.is_some_and(|blocked| blocked < *ordinal) {
@@ -558,9 +583,26 @@ pub(crate) fn execute_serial<R: Send>(
         if group.is_empty() {
             continue;
         }
+        if *skippable && !group.iter().any(|p| selected(p)) && (!prefix_known || group.iter().all(|p| p.path.is_some())) {
+            if prefix_known {
+                for p in group.iter() {
+                    if let Some(path) = &p.path {
+                        used.insert(super::fold_case(path));
+                    }
+                }
+            }
+            continue;
+        }
+        let seed = ctx_seeds.get_mut(ai).and_then(Option::take);
         let mut pool_lost = false;
         with_big_stack(|| {
-            let mut ctx = Ctx::new(abc, cfg.clone()).with_index(index.clone());
+            let mut ctx = match seed {
+                Some((custom_ns, display_ns)) => {
+                    let display_ns = display_ns.unwrap_or_else(|| crate::abc::usages::colliding_multinames(abc));
+                    Ctx::with_parts(abc, cfg.clone(), custom_ns, display_ns, Some(index.clone()))
+                }
+                None => Ctx::new(abc, cfg.clone()).with_index(index.clone()),
+            };
             ctx.swf_version = swf_ctx.version;
             ctx.doc = swf_ctx.doc.clone();
             ctx.embeds = embeds.clone();
@@ -815,7 +857,7 @@ pub(crate) fn finalize_report<R>(
         .map(|(order, rp)| {
             let path = path_iter.next().flatten();
             let (status, ast_coverage, value) = match failed_kind[order] {
-                Some(kind) => (PackStatus::Failed, failed_cov[order], None),
+                Some(_) => (PackStatus::Failed, failed_cov[order], None),
                 None if undecided || unknown_slot(order) => (PackStatus::Pending, Coverage::Unknown, None),
                 None if value_seen[order] => (PackStatus::Done, visit_cov[order], value_slots[order].take()),
                 None if run_ok => (PackStatus::Skipped, Coverage::NotRequested, None),
@@ -913,11 +955,11 @@ impl Exporter<'_> {
         // exactly once, afterwards. A panic in the planning is contained and leaves a partial
         // report with the raw manifest intact.
         let planned = catch_unwind(AssertUnwindSafe(|| {
-            let (serial, index, prep_msgs) = plan_serial(&mut inv, deobf);
+            let (serial, index, ctx_seeds, prep_msgs) = plan_serial(&mut inv, deobf);
             let shell = report::raw::input_report(&inv);
-            (serial, index, shell, prep_msgs)
+            (serial, index, ctx_seeds, shell, prep_msgs)
         }));
-        let (mut serial, index, shell, prep_msgs) = match planned {
+        let (mut serial, index, mut ctx_seeds, shell, prep_msgs) = match planned {
             Ok(ok) => ok,
             Err(payload) => {
                 // The raw manifest is still intact: keep it and mark the input partial.
@@ -958,7 +1000,7 @@ impl Exporter<'_> {
         let mut outcome = if matched.is_empty() {
             SerialOutcome::default()
         } else {
-            execute_serial(self.swf(), abcs, &mut serial, &index, &matched, deobf, &abc_trust, &inspect, input_id)
+            execute_serial(self.swf(), abcs, &mut serial, &index, &matched, deobf, &abc_trust, &mut ctx_seeds, &inspect, input_id)
         };
         // The executions' own diagnostics (conversion/visitor panics, state losses) join the
         // selection's.

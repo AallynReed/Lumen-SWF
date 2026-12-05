@@ -202,6 +202,23 @@ impl ClosureRecord {
 pub fn local_reg_names(ctx: &Ctx, method: usize, code: &Code, max_regs: usize) -> HashMap<i32, String> {
     let abc = ctx.abc;
     let mi = &abc.methods[method];
+    let act_names = if !(mi.flags & method_flags::HAS_PARAM_NAMES != 0 && ctx.cfg.param_names) {
+        Some(activation_param_names(ctx, method, code))
+    } else {
+        None
+    };
+    let debug_names = if ctx.cfg.local_names_from_debug {
+        let fmt = |r: i32| ctx.cfg.reg_name(r);
+        code.local_reg_names_from_debug(abc, max_regs, &fmt)
+    } else {
+        HashMap::new()
+    };
+    build_local_reg_names(ctx, method, act_names, debug_names)
+}
+
+fn build_local_reg_names(ctx: &Ctx, method: usize, act_names: Option<HashMap<i32, String>>, debug_names: HashMap<i32, String>) -> HashMap<i32, String> {
+    let abc = ctx.abc;
+    let mi = &abc.methods[method];
     let mut ret = HashMap::with_capacity(mi.param_types.len() + 4);
     for i in 1..=mi.param_types.len() {
         let mut name = format!("param{i}");
@@ -218,15 +235,10 @@ pub fn local_reg_names(ctx: &Ctx, method: usize, code: &Code, max_regs: usize) -
     if mi.flags & method_flags::NEED_REST != 0 {
         ret.insert(pos, "rest".into());
     }
-    if !(mi.flags & method_flags::HAS_PARAM_NAMES != 0 && ctx.cfg.param_names) {
-        ret.extend(activation_param_names(ctx, method, code));
+    if let Some(act) = act_names {
+        ret.extend(act);
     }
-    if ctx.cfg.local_names_from_debug {
-        let fmt = |r: i32| ctx.cfg.reg_name(r);
-        for (k, v) in code.local_reg_names_from_debug(abc, max_regs, &fmt) {
-            ret.insert(k, v);
-        }
-    }
+    ret.extend(debug_names);
     ret
 }
 
@@ -260,14 +272,14 @@ pub fn activation_param_names(ctx: &Ctx, method: usize, code: &Code) -> HashMap<
 fn has_invalid_literal_reference(abc: &crate::abc::Abc, code: &Code) -> bool {
     let constants = &abc.constants;
     code.ins.iter().any(|ins| {
-        let len = match ins.name {
-            "pushint" => constants.ints.len(),
-            "pushuint" => constants.uints.len(),
-            "pushdouble" => constants.doubles.len(),
-            "pushfloat" => constants.floats.len(),
-            "pushdecimal" => constants.decimals.len(),
-            "pushstring" => constants.strings.len(),
-            "pushnamespace" => constants.namespaces.len(),
+        let len = match ins.code {
+            op::PUSHINT => constants.ints.len(),
+            op::PUSHUINT => constants.uints.len(),
+            op::PUSHDOUBLE => constants.doubles.len(),
+            op::PUSHSTRING => constants.strings.len(),
+            op::PUSHNAMESPACE => constants.namespaces.len(),
+            0x22 if ins.name == "pushfloat" => constants.floats.len(),
+            0x33 if ins.name == "pushdecimal" => constants.decimals.len(),
             _ => return false,
         };
         ins.ops.first().is_some_and(|&index| index != 0 && usize::try_from(index).map_or(true, |index| index >= len))
@@ -279,9 +291,14 @@ fn has_invalid_literal_reference(abc: &crate::abc::Abc, code: &Code) -> bool {
 /// `fix_jumps` dropped), an opt-in pass records it; the legacy path prints the same text as
 /// before.
 pub fn prepare_code(ctx: &Ctx, body: &crate::abc::MethodBody, deobfuscate: bool, method: usize, is_static: bool, script_index: i32, class_index: i32) -> Code {
-    let (mut code, decode_damaged) = super::code::disassemble_code(ctx.abc, body);
+    let (code, decode_damaged) = super::code::disassemble_code(ctx.abc, body);
+    prepare_code_from(ctx, body, code, decode_damaged, deobfuscate, method, is_static, script_index, class_index)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_code_from(ctx: &Ctx, body: &crate::abc::MethodBody, mut code: Code, decode_damaged: bool, deobfuscate: bool, method: usize, is_static: bool, script_index: i32, class_index: i32) -> Code {
     let jumps_repaired = code.fix_jumps();
-    if decode_damaged || jumps_repaired || has_invalid_literal_reference(ctx.abc, &code) {
+    if super::inspection::is_active() && (decode_damaged || jumps_repaired || has_invalid_literal_reference(ctx.abc, &code)) {
         super::inspection::note_event(super::inspection::PassEvent::DamagedBytecode { method });
     }
     if deobfuscate {
@@ -293,7 +310,7 @@ pub fn prepare_code(ctx: &Ctx, body: &crate::abc::MethodBody, deobfuscate: bool,
                 super::inspection::note_event(super::inspection::PassEvent::DecoderRecovery { method });
                 let (mut c, decode_damaged) = super::code::disassemble_code(ctx.abc, body);
                 let jumps_repaired = c.fix_jumps();
-                if decode_damaged || jumps_repaired {
+                if super::inspection::is_active() && (decode_damaged || jumps_repaired) {
                     super::inspection::note_event(super::inspection::PassEvent::DamagedBytecode { method });
                 }
                 c
@@ -352,8 +369,29 @@ fn convert_inner(ctx: &Ctx, req: &MethodReq, cd: &mut ConvertData, seen: &HashSe
     let bi = abc.body_of.get(req.method).copied().flatten().ok_or("method has no body")?;
     let body = &abc.bodies[bi];
     let deobfuscate = cd.deobfuscate.unwrap_or(ctx.cfg.deobfuscate);
-    let code = prepare_code(ctx, body, deobfuscate, req.method, req.is_static, req.script_index, req.class_index);
-    let names = local_reg_names(ctx, req.method, &Code::new(abc, body), body.max_regs);
+    let (raw_code, decode_damaged) = super::code::disassemble_code(abc, body);
+    let mi = &abc.methods[req.method];
+    let need_activation = !(mi.flags & method_flags::HAS_PARAM_NAMES != 0 && ctx.cfg.param_names) && (mi.flags & method_flags::NEED_ACTIVATION != 0);
+    let debug_names = if ctx.cfg.local_names_from_debug {
+        let fmt = |r: i32| ctx.cfg.reg_name(r);
+        raw_code.local_reg_names_from_debug(abc, body.max_regs, &fmt)
+    } else {
+        HashMap::new()
+    };
+    let pre_act_names = if !deobfuscate && need_activation {
+        Some(activation_param_names(ctx, req.method, &raw_code))
+    } else {
+        None
+    };
+    let code = prepare_code_from(ctx, body, raw_code, decode_damaged, deobfuscate, req.method, req.is_static, req.script_index, req.class_index);
+    let act_names = if let Some(act) = pre_act_names {
+        Some(act)
+    } else if need_activation {
+        Some(activation_param_names(ctx, req.method, &Code::new(abc, body)))
+    } else {
+        None
+    };
+    let names = build_local_reg_names(ctx, req.method, act_names, debug_names);
     let items = to_graph_target_items(ctx, req, cd, &code, &names);
     if deobfuscate {
         super::ast_deobf::simplify(&items, &code);

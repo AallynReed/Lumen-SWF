@@ -1033,7 +1033,7 @@ fn visit_paths_and_sources_stay_on_the_serial_order_despite_initializer_probes()
     let serial = Exporter::new(&swf).as3_pack_sources(false, false).0;
     assert_eq!(serial.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), vec!["script_0.as", "Embed.as"], "the serial order allocates the shared Embed stem for the class first");
 
-    let (visits, errors) = Exporter::new(&swf).visit_script_asts(|path, ast| match ast {
+    let (visits, errors) = Exporter::new(&swf).visit_script_asts(|_path, ast| match ast {
         ScriptAst::As3 { ctx, pack, ast } => {
             let (closures, moved) = (ast.closures().len(), ast.declaration_initializers().count());
             let (_, source) = lumen::abc::decomp::script::pack_source_with_ast(ctx, pack, |_| std::ops::ControlFlow::Continue(()));
