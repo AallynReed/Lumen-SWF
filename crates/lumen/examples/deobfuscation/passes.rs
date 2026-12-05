@@ -1,5 +1,6 @@
 //! An owned, deliberately small AST for testing the consumer-side rewrites.
 //! Binding IDs, int semantics and public member access are explicit input evidence.
+//! Some variants are constructed only by regression tests for the rewrite guards.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,6 +15,7 @@ pub(super) enum Expr {
     Local(Binding),
     Bin(Op, Box<Expr>, Box<Expr>),
     Select(Box<Expr>, Box<Expr>, Box<Expr>),
+    #[cfg_attr(not(test), allow(dead_code))]
     Assign(Binding, Box<Expr>),
     Array(Vec<Expr>),
     PublicIndex(Box<Expr>, Box<Expr>),
@@ -33,6 +35,7 @@ pub(super) enum Op {
     Eq,
     Lt,
     Gt,
+    #[cfg_attr(not(test), allow(dead_code))]
     And,
     Or,
     Concat,
@@ -42,6 +45,7 @@ pub(super) enum Op {
 pub(super) enum Stmt {
     Let(Binding, Expr),
     Eval(Expr),
+    #[cfg_attr(not(test), allow(dead_code))]
     WriteIndex(Expr, Expr, Expr),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     Return(Expr),
@@ -65,6 +69,7 @@ pub(super) enum Exit {
     Next(i32),
     Branch(Expr, i32, i32),
     Return(Expr),
+    #[cfg_attr(not(test), allow(dead_code))]
     Dynamic(Expr),
 }
 
