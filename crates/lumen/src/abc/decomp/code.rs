@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::abc::opcodes::{disassemble, Dialect, Instruction, Operand};
+use crate::abc::opcodes::{Dialect, Instruction, Operand};
 use crate::abc::{Abc, Exception, MethodBody};
 
 #[allow(dead_code)]
@@ -226,12 +226,20 @@ pub struct Code {
     pub start_ip: i32,
 }
 
+/// The disassembly outcome plus whether the body's bytecode is damaged: disassembly hit
+/// bytes it could not decode (an unknown opcode, or one whose operands were truncated).
+/// The vectors live only for this decision; nothing stores them.
+pub(crate) fn disassemble_code(abc: &Abc, body: &MethodBody) -> (Code, bool) {
+    let handlers: Vec<usize> = body.exceptions.iter().map(|e| e.target).collect();
+    let dialect = Dialect::of(abc.major, abc.minor);
+    let (ins, decode_failures) = crate::abc::opcodes::disassemble_full(&body.code, &handlers, dialect);
+    let ins = ins.into_iter().map(Ins::from).collect();
+    (Code { ins, exceptions: body.exceptions.clone(), start_ip: 0 }, !decode_failures.is_empty())
+}
+
 impl Code {
     pub fn new(abc: &Abc, body: &MethodBody) -> Code {
-        let handlers: Vec<usize> = body.exceptions.iter().map(|e| e.target).collect();
-        let dialect = Dialect::of(abc.major, abc.minor);
-        let ins = disassemble(&body.code, &handlers, dialect).into_iter().map(Ins::from).collect();
-        Code { ins, exceptions: body.exceptions.clone(), start_ip: 0 }
+        disassemble_code(abc, body).0
     }
 
     pub fn len(&self) -> usize {
@@ -672,10 +680,12 @@ impl Code {
         self.ins.iter().position(|i| i.id == id)
     }
 
-    /// `fixJumps`: instructions jumping outside the code are dropped.
-    pub fn fix_jumps(&mut self) {
+    /// `fixJumps`: instructions jumping outside the code are dropped. Returns whether any
+    /// branch was dropped — the drops are the legacy normalization; the flag tells callers
+    /// that the body's control flow was damaged.
+    pub fn fix_jumps(&mut self) -> bool {
         if self.ins.is_empty() {
-            return;
+            return false;
         }
         let end = self.end_offset();
         let mut bad: Vec<usize> = Vec::new();
@@ -689,9 +699,11 @@ impl Code {
                 }
             }
         }
+        let dropped = !bad.is_empty();
         for &i in bad.iter().rev() {
             self.remove_instruction(i);
         }
+        dropped
     }
 
     /// `removeInstruction`: drops an instruction and shifts every offset past it.

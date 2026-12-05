@@ -1182,6 +1182,9 @@ impl<'x, 'c, 'a> X<'x, 'c, 'a> {
             "deobfuscatepop" => self.deobfuscate_pop(),
             "pushbyte" => self.push(integer_a(Some(self.ip), self.ls(), self.op(0) as i8 as i32)),
             "pushshort" => self.push(integer_a(Some(self.ip), self.ls(), self.op(0) as i16 as i32)),
+            // Pool index 0 is a real entry of every pool (the parser's zero slot), so an
+            // out-of-range reference is index >= len; that is a malformed operand and pushes
+            // the pool's zero value rather than panicking.
             "pushint" => {
                 let v = self.ctx().abc.constants.ints.get(self.op(0) as usize).copied().unwrap_or(0);
                 self.push(integer_a(Some(self.ip), self.ls(), v));
@@ -1203,6 +1206,9 @@ impl<'x, 'c, 'a> X<'x, 'c, 'a> {
                 self.push(self.mk(K::DecimalValue(v), prec::PRIMARY, None));
             }
             "pushfloat4" => self.push(self.mk(K::Float4Value([0.0; 4]), prec::PRIMARY, None)),
+            // String index 0 is the valid empty-string sentinel; abc.str maps both it and an
+            // out-of-range index to "", so a malformed operand degrades to the empty string
+            // instead of panicking.
             "pushstring" => {
                 let s = self.ctx().abc.str(self.op(0) as usize).to_string();
                 self.push(string_item(Some(self.ip), self.ls(), s));

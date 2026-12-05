@@ -9,6 +9,7 @@ pub mod ecma;
 pub mod eq;
 pub mod graph;
 pub mod index;
+pub mod inspection;
 pub mod ld;
 pub mod item;
 pub mod loops;
