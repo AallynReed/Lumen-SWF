@@ -236,7 +236,7 @@ impl<'a> Exporter<'a> {
     /// so the export phase decodes nothing twice. The type index is still built lazily here,
     /// so `abcs` must not change after this call.
     pub(crate) fn with_parsed(swf: &'a Swf, abcs: Vec<(Vec<usize>, crate::abc::Abc)>, deobfuscate: bool) -> Exporter<'a> {
-        let mut e = Self::with_deobfuscate(swf, deobfuscate);
+        let e = Self::with_deobfuscate(swf, deobfuscate);
         e.as3.set(As3 { abcs, index: OnceLock::new(), swf: crate::abc::decomp::SwfContext::of(swf) }).ok();
         e
     }
@@ -391,7 +391,7 @@ impl<'a> Exporter<'a> {
                     if !chars.is_empty() {
                         let mut ranges: Vec<String> = Vec::new();
                         let (mut first, mut last) = (chars[0], chars[0]);
-                        let mut push = |a: u16, b: u16, r: &mut Vec<String>| r.push(if a == b { format!("U+{a:04X}") } else { format!("U+{a:04X}-{b:04X}") });
+                        let push = |a: u16, b: u16, r: &mut Vec<String>| r.push(if a == b { format!("U+{a:04X}") } else { format!("U+{a:04X}-{b:04X}") });
                         for &c in &chars[1..] {
                             if last.wrapping_add(1) != c {
                                 push(first, last, &mut ranges);

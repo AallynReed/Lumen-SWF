@@ -86,6 +86,7 @@ mod win {
     }
 }
 
+#[cfg(windows)]
 const BSIZE: usize = 512;
 
 /// `getFontPath`: the Fonts directories next to the system and Windows directories, `;`-separated when they differ.
@@ -199,6 +200,7 @@ unsafe extern "system" fn enum_family_names_w(lpelfe: *const win::EnumLogFontExW
 }
 
 /// `RegistryToBaseTTNameW`: strips a " (TrueType)" or " (OpenType)" suffix, false when there is none.
+#[cfg(windows)]
 fn registry_to_base_tt_name(name: &mut String) -> bool {
     let units: Vec<u16> = name.encode_utf16().collect();
     let len = units.len();
@@ -214,6 +216,7 @@ fn registry_to_base_tt_name(name: &mut String) -> bool {
     false
 }
 
+#[cfg(windows)]
 fn register_font_w(font_to_file_map: &mut JHashMap<String, String>, name: &str, data: &str) {
     let file_str = data.to_string();
     let last = data.chars().last();

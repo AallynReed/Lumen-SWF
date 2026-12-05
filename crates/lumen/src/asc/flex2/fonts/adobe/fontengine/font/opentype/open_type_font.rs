@@ -94,6 +94,7 @@ pub struct OpenTypeFont {
     pub fond: Option<Rc<Fond>>,
     /// `invertedcmap` once computed (`None` inside when there is no (3,1) cmap).
     invertedcmap: RefCell<Option<Option<Vec<i32>>>>,
+    #[allow(dead_code)]
     base14_css_name: Option<String>,
     base14_ps_name: Option<String>,
 }

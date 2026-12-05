@@ -108,7 +108,7 @@ fn fonts_import_like_reference() {
                         }
                     }
                 }
-                for (i, (a, b)) in got.glyphs.iter().zip(&want.glyphs).enumerate() {
+                for (a, b) in got.glyphs.iter().zip(&want.glyphs) {
                     total += 1;
                     match glyph_distance(a, b) {
                         Some(0) => exact += 1,

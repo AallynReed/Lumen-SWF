@@ -21,6 +21,7 @@ struct FXGKey {
 /// `FXGValue`.
 #[derive(Clone)]
 struct FXGValue {
+    #[allow(dead_code)]
     fxg_description: FXGFontDescription,
     font: Rc<dyn Font>,
 }

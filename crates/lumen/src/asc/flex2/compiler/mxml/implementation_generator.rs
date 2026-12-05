@@ -63,7 +63,6 @@ const IS_TWO_WAY_PRIMARY: &str = "isTwoWayPrimary";
 const ISTYLE_MANAGER2: &str = "IStyleManager2";
 const IWATCHER_SETUP_UTIL2: &str = "IWatcherSetupUtil2";
 const LENGTH: &str = "length";
-const LOWERCASE_BINDING: &str = "binding";
 const MODULE_FACTORY: &str = "moduleFactory";
 const OBJECT: &str = "Object";
 const PROXY: &str = "Proxy";
@@ -934,7 +933,6 @@ impl ImplementationGenerator {
     }
 
     fn generate_initializer_support_defs(&self, statement_list: Option<NodeRef>) -> Option<NodeRef> {
-        let nf = self.nf();
         let cns = &self.base.config_namespaces;
         let docs = self.base.generate_doc_comments;
         let mut result = statement_list;
