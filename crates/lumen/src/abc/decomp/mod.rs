@@ -1,5 +1,6 @@
 //! AS3 decompiler on the AVM2 control-flow graph.
 
+mod ast_deobf;
 pub mod avm2graph;
 pub mod avm2post;
 pub mod code;
@@ -9,6 +10,7 @@ pub mod ecma;
 pub mod eq;
 pub mod graph;
 pub mod index;
+pub mod inspection;
 pub mod ld;
 pub mod item;
 pub mod loops;

@@ -1,7 +1,7 @@
 //! Automatic AS3 deobfuscation: trap removal passes over a method's instruction list.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use super::code::{op, Code, Ins, Lit};
@@ -215,18 +215,25 @@ impl<'c, 'a> Deob<'c, 'a> {
             return Ok(());
         }
         let mut ld = self.new_ld();
+        let out = empty_list();
+        let st = new_stack(false);
         let mut i = 0;
         while i < self.code().len() {
+            let ins = &self.code().ins[i];
+            if ins.code != op::NEWFUNCTION && self.pops(ins) > 0 {
+                i += 1;
+                continue;
+            }
             self.reset(&mut ld);
-            self.get_set_from(&mut ld, i)?;
+            out.borrow_mut().clear();
+            st.borrow_mut().reset_simulation();
+            self.get_set_from(&mut ld, &out, &st, i)?;
             i += 1;
         }
         Ok(())
     }
 
-    fn get_set_from(&mut self, ld: &mut Ld, mut idx: usize) -> R<()> {
-        let out = empty_list();
-        let st = new_stack(false);
+    fn get_set_from(&mut self, ld: &mut Ld, out: &List, st: &St, mut idx: usize) -> R<()> {
         let mut processed = 0;
         loop {
             if idx >= self.code().len() || processed > EXECUTION_LIMIT {
@@ -262,7 +269,7 @@ impl<'c, 'a> Deob<'c, 'a> {
                 if st.borrow().len() < self.pops(&ins) {
                     return Ok(());
                 }
-                self.translate(ld, &out, &st, idx, None)?;
+                self.translate(ld, out, st, idx, None)?;
             }
             if !(ins.set_local_reg().is_some() || ins.code == op::KILL || ins.get_local_reg().is_some()) {
                 break;
@@ -310,10 +317,10 @@ impl<'c, 'a> Deob<'c, 'a> {
                 static_regs.insert(reg, undefined(None, None));
             }
         }
-        let mut jump_targets = Vec::new();
+        let mut jump_targets = rustc_hash::FxHashSet::default();
         for ins in &self.code().ins {
             if ins.code == op::JUMP {
-                jump_targets.push(self.code().adr2pos(ins.target_address()).map_or(-1, |p| p as i64));
+                jump_targets.insert(self.code().adr2pos(ins.target_address()).map_or(-1, |p| p as i64));
             }
         }
         let mut ld = self.new_ld();
@@ -321,7 +328,7 @@ impl<'c, 'a> Deob<'c, 'a> {
         let mut important = Some(self.code().important_offsets(self.tr.is_static));
         let mut i = 0;
         while i < self.code().len() {
-            if self.pops(&self.code().ins[i].clone()) > 0 {
+            if self.pops(&self.code().ins[i]) > 0 {
                 i += 1;
                 continue;
             }
@@ -338,7 +345,7 @@ impl<'c, 'a> Deob<'c, 'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn execute(&mut self, ld: &mut Ld, pending: &mut BTreeMap<usize, Ins>, important: &mut Option<HashSet<i64>>, static_regs: &mut HashMap<i32, It>, mut idx: usize, inline: &[u32], jump_targets: &[i64], min_ref: &mut i64) -> R<bool> {
+    fn execute(&mut self, ld: &mut Ld, pending: &mut BTreeMap<usize, Ins>, important: &mut Option<HashSet<i64>>, static_regs: &mut HashMap<i32, It>, mut idx: usize, inline: &[u32], jump_targets: &rustc_hash::FxHashSet<i64>, min_ref: &mut i64) -> R<bool> {
         let out = empty_list();
         let st = new_stack(false);
         let mut processed = 0;
@@ -530,18 +537,18 @@ impl<'c, 'a> Deob<'c, 'a> {
         let mut listed_bodies: Vec<Code> = Vec::new();
         let mut ignored_gets: HashSet<i32> = HashSet::new();
         loop {
-            let before = self.code().clone();
             let Some((reg, assign)) = self.first_register_setter(&ignored, &ignored_gets)? else { break };
             if let Some(li) = listed_regs.iter().position(|&r| r == reg) {
-                self.tr.code = listed_bodies[li].clone();
+                self.tr.code = listed_bodies.swap_remove(li);
+                listed_bodies.truncate(li);
                 ignored.insert(reg);
                 for i in (li..listed_regs.len()).rev() {
                     let r = listed_regs.remove(i);
-                    listed_bodies.remove(i);
                     ignored_gets.remove(&r);
                 }
                 continue;
             }
+            let before = self.code().clone();
             let (is_set, is_get) = (assign.set_local_reg().is_some(), assign.get_local_reg().is_some());
             if is_set || is_get {
                 self.remove_obfuscation_ifs(&[assign.id])?;
@@ -572,9 +579,8 @@ impl<'c, 'a> Deob<'c, 'a> {
         let mut ld = self.new_ld();
         self.init_regs(&ld);
         ld.local_regs.borrow_mut().insert(0, null(None, None));
-        let mut to_visit: Vec<(usize, St)> = vec![(0, new_stack(true))];
-        'outer: while !to_visit.is_empty() {
-            let (mut idx, st) = to_visit.remove(0);
+        let mut to_visit = VecDeque::from([(0, new_stack(true))]);
+        'outer: while let Some((mut idx, st)) = to_visit.pop_front() {
             loop {
                 if idx >= self.code().len() || visited[idx] {
                     break;
@@ -584,7 +590,7 @@ impl<'c, 'a> Deob<'c, 'a> {
                     for &(e, t) in v {
                         let s2 = Rc::new(RefCell::new(st.borrow().duplicate()));
                         s2.borrow_mut().push(mk(K::ExceptionItem(self.code().exceptions[e].clone()), None, None, prec::PRIMARY, None));
-                        to_visit.push((t, s2));
+                        to_visit.push_back((t, s2));
                     }
                 }
                 let ins = self.code().ins[idx].clone();
@@ -622,7 +628,7 @@ impl<'c, 'a> Deob<'c, 'a> {
                         if visited.get(x).copied().unwrap_or(true) {
                             continue;
                         }
-                        to_visit.push((x, Rc::new(RefCell::new(st.borrow().duplicate()))));
+                        to_visit.push_back((x, Rc::new(RefCell::new(st.borrow().duplicate()))));
                     }
                 }
             }

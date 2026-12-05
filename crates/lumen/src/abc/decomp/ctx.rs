@@ -75,6 +75,17 @@ impl<'a> Ctx<'a> {
         self
     }
 
+    /// Constructs a context from precomputed custom namespaces and colliding multinames.
+    pub fn with_parts(
+        abc: &'a Abc,
+        cfg: Config,
+        custom_ns: HashMap<String, Dotted>,
+        display_ns: HashSet<usize>,
+        index: Option<std::sync::Arc<super::index::AbcIndex>>,
+    ) -> Ctx<'a> {
+        Ctx { abc, ids: Idents::default(), custom_ns, display_ns, cfg, swf_version: 10, index, doc: None, embeds: HashMap::new(), fla: false }
+    }
+
     pub fn names(&self) -> Names<'_> {
         Names { abc: self.abc, ids: &self.ids, custom_ns: &self.custom_ns, display_ns: &self.display_ns }
     }

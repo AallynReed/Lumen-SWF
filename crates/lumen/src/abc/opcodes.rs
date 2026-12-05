@@ -378,10 +378,37 @@ fn is_branch(op: u8) -> bool {
 /// Disassembles: follows reachable code from the entry and exception handlers,
 /// then decodes unreachable regions without following their jumps, rejects overlapping
 /// or oversized lookupswitches, and leaves every byte nothing covers as a one-byte `nop`.
+///
+/// The instruction list is the legacy surface and never fails: bytes nothing decoded stay
+/// `nop`s whether they are ordinary unreachable code or bytes that could not be decoded at
+/// all (an unknown opcode, or one whose operands run past the end of the code). The internal
+/// decoder reports those failures separately. This function returns the instruction list
+/// alone.
 pub fn disassemble(code: &[u8], handlers: &[usize], dialect: Dialect) -> Vec<Instruction> {
+    disassemble_impl::<false>(code, handlers, dialect).0
+}
+
+/// [`disassemble`] plus whether any bytecode could not be decoded, without allocating a failure list.
+pub(crate) fn disassemble_checked(code: &[u8], handlers: &[usize], dialect: Dialect) -> (Vec<Instruction>, bool) {
+    let (out, _, has_failures) = disassemble_impl::<false>(code, handlers, dialect);
+    (out, has_failures)
+}
+
+/// [`disassemble`] plus the decode-failure report: byte offsets where decoding gave up
+/// (`None` for an unknown opcode byte, `Some(op)` where an opcode's operands were truncated).
+/// Crate-internal: the public entry is [`disassemble`].
+#[cfg(test)]
+pub(crate) fn disassemble_full(code: &[u8], handlers: &[usize], dialect: Dialect) -> (Vec<Instruction>, Vec<(usize, Option<u8>)>) {
+    let (out, failures, _) = disassemble_impl::<true>(code, handlers, dialect);
+    (out, failures)
+}
+
+fn disassemble_impl<const COLLECT_FAILURES: bool>(code: &[u8], handlers: &[usize], dialect: Dialect) -> (Vec<Instruction>, Vec<(usize, Option<u8>)>, bool) {
     let n = code.len();
     let mut owner: Vec<Option<usize>> = vec![None; n];
     let mut found: Vec<Instruction> = Vec::new();
+    let mut decode_failures: Vec<(usize, Option<u8>)> = Vec::new();
+    let mut has_failures = false;
     let mut addresses: std::collections::VecDeque<usize> = std::collections::VecDeque::from(vec![0]);
     addresses.extend(handlers.iter().copied());
     let mut switches: std::collections::VecDeque<usize> = Default::default();
@@ -403,7 +430,13 @@ pub fn disassemble(code: &[u8], handlers: &[usize], dialect: Dialect) -> Vec<Ins
             }
             let start = pos;
             let op = code[pos];
-            let Some(d) = def_in(op, dialect) else { break };
+            let Some(d) = def_in(op, dialect) else {
+                has_failures = true;
+                if COLLECT_FAILURES {
+                    decode_failures.push((start, None));
+                }
+                break;
+            };
             if op == LOOKUPSWITCH {
                 if !is_switch {
                     switches.push_back(start);
@@ -438,6 +471,12 @@ pub fn disassemble(code: &[u8], handlers: &[usize], dialect: Dialect) -> Vec<Ins
                 Ok(())
             })();
             if ok.is_err() {
+                // An operand ran past the end of the code (or a lookupswitch overlapped):
+                // the byte region is unencodable, distinct from ordinary unreachable code.
+                has_failures = true;
+                if COLLECT_FAILURES {
+                    decode_failures.push((start, Some(op)));
+                }
                 break;
             }
             let end = r.pos();
@@ -506,7 +545,7 @@ pub fn disassemble(code: &[u8], handlers: &[usize], dialect: Dialect) -> Vec<Ins
             }
         }
     }
-    out
+    (out, decode_failures, has_failures)
 }
 
 #[cfg(test)]
@@ -538,5 +577,23 @@ mod tests {
         assert_eq!(ins[0].operands, vec![-1]);
         assert_eq!(ins[1].targets(), vec![6]);
         assert_eq!(ins[2].targets(), vec![6, 6, 6]);
+    }
+
+    #[test]
+    fn decode_failures_are_reported_apart_from_unreachable_nops() {
+        // returnvoid, then an undefined opcode byte: the junk byte stays a nop, and its
+        // offset is reported as an unknown-opcode decode failure.
+        let ins = disassemble(&[0x47, 0x7c], &[], Dialect::default());
+        assert_eq!(ins.iter().map(|i| i.code).collect::<Vec<_>>(), vec![0x47, NOP]);
+        let (ins, failures) = disassemble_full(&[0x47, 0x7c], &[], Dialect::default());
+        assert_eq!(failures, vec![(1, None)]);
+        assert_eq!(ins.iter().map(|i| i.code).collect::<Vec<_>>(), vec![0x47, NOP], "the byte fill is unchanged");
+        // A truncated instruction: returnvoid, then pushint whose u30 operand runs past the
+        // end of the code. Ordinary unreachable code (returnvoid; pushtrue) reports nothing.
+        let (ins, failures) = disassemble_full(&[0x47, 0x2d, 0x80], &[], Dialect::default());
+        assert_eq!(failures, vec![(1, Some(0x2d))]);
+        assert_eq!(ins.len(), 3, "the truncated tail is still byte-filled");
+        let (_, failures) = disassemble_full(&[0x47, 0x26], &[], Dialect::default());
+        assert!(failures.is_empty(), "unreachable-but-decodable code is not a decode failure");
     }
 }

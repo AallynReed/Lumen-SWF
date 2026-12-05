@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::abc::opcodes::{disassemble, Dialect, Instruction, Operand};
+use crate::abc::opcodes::{Dialect, Instruction, Operand};
 use crate::abc::{Abc, Exception, MethodBody};
 
 #[allow(dead_code)]
@@ -226,12 +226,20 @@ pub struct Code {
     pub start_ip: i32,
 }
 
+/// The disassembly outcome plus whether the body's bytecode is damaged: disassembly hit
+/// bytes it could not decode (an unknown opcode, or one whose operands were truncated).
+/// The vectors live only for this decision; nothing stores them.
+pub(crate) fn disassemble_code(abc: &Abc, body: &MethodBody) -> (Code, bool) {
+    let handlers: Vec<usize> = body.exceptions.iter().map(|e| e.target).collect();
+    let dialect = Dialect::of(abc.major, abc.minor);
+    let (ins, decode_damaged) = crate::abc::opcodes::disassemble_checked(&body.code, &handlers, dialect);
+    let ins = ins.into_iter().map(Ins::from).collect();
+    (Code { ins, exceptions: body.exceptions.clone(), start_ip: 0 }, decode_damaged)
+}
+
 impl Code {
     pub fn new(abc: &Abc, body: &MethodBody) -> Code {
-        let handlers: Vec<usize> = body.exceptions.iter().map(|e| e.target).collect();
-        let dialect = Dialect::of(abc.major, abc.minor);
-        let ins = disassemble(&body.code, &handlers, dialect).into_iter().map(Ins::from).collect();
-        Code { ins, exceptions: body.exceptions.clone(), start_ip: 0 }
+        disassemble_code(abc, body).0
     }
 
     pub fn len(&self) -> usize {
@@ -301,24 +309,30 @@ impl Code {
     /// `AVM2Code.visitCode(body)`: for every position, the positions it is reached from.
     pub fn visit_refs(&self) -> Vec<Vec<i32>> {
         let mut refs: Vec<Vec<i32>> = vec![Vec::new(); self.ins.len()];
-        self.visit_from(0, 0, &mut refs);
-        for e in &self.exceptions {
-            if let Some(t) = self.adr2pos(e.target as i64) {
-                self.visit_from(t, -1, &mut refs);
-            }
-        }
+        self.walk_reachable(|ip, previous| {
+            refs[ip].push(previous);
+            refs[ip].len() == 1
+        });
         refs
     }
 
-    fn visit_from(&self, ip: usize, last: i32, refs: &mut [Vec<i32>]) {
+    fn walk_reachable(&self, mut first_visit: impl FnMut(usize, i32) -> bool) {
+        self.visit_from(0, 0, &mut first_visit);
+        for e in &self.exceptions {
+            if let Some(t) = self.adr2pos(e.target as i64) {
+                self.visit_from(t, -1, &mut first_visit);
+            }
+        }
+    }
+
+    fn visit_from(&self, ip: usize, last: i32, first_visit: &mut impl FnMut(usize, i32) -> bool) {
         let mut q: VecDeque<(usize, i32)> = VecDeque::from([(ip, last)]);
         while let Some((mut ip, mut last)) = q.pop_front() {
             while ip < self.ins.len() {
-                refs[ip].push(last);
-                last = ip as i32;
-                if refs[ip].len() > 1 {
+                if !first_visit(ip, last) {
                     break;
                 }
+                last = ip as i32;
                 let ins = &self.ins[ip];
                 if ins.is_exit() {
                     break;
@@ -474,6 +488,9 @@ impl Code {
 
     /// `AVM2DeobfuscatorPushFalseIfFalse`: `pushfalse; iffalse` becomes `nop; jump`.
     pub fn push_false_if_false(&mut self) {
+        if !self.ins.windows(2).any(|w| w[0].code == op::PUSHFALSE && w[1].code == op::IFFALSE) {
+            return;
+        }
         let refs = self.visit_refs();
         for ip in 1..self.ins.len() {
             if self.ins[ip].code != op::IFFALSE || self.ins[ip - 1].code != op::PUSHFALSE {
@@ -636,10 +653,11 @@ impl Code {
     /// `removeDeadCode`: unreachable code, zero jumps, labels and debug lines; the lowest
     /// position changed, or -1.
     pub fn remove_dead_code(&mut self) -> i32 {
-        let refs = self.visit_refs();
+        let mut reachable = vec![false; self.ins.len()];
+        self.walk_reachable(|ip, _| !std::mem::replace(&mut reachable[ip], true));
         let mut min = -1;
         for i in (0..self.ins.len()).rev() {
-            if refs[i].is_empty() {
+            if !reachable[i] {
                 min = i as i32;
                 self.ins[i].ignored = true;
             }
@@ -672,10 +690,12 @@ impl Code {
         self.ins.iter().position(|i| i.id == id)
     }
 
-    /// `fixJumps`: instructions jumping outside the code are dropped.
-    pub fn fix_jumps(&mut self) {
+    /// `fixJumps`: instructions jumping outside the code are dropped. Returns whether any
+    /// branch was dropped — the drops are the legacy normalization; the flag tells callers
+    /// that the body's control flow was damaged.
+    pub fn fix_jumps(&mut self) -> bool {
         if self.ins.is_empty() {
-            return;
+            return false;
         }
         let end = self.end_offset();
         let mut bad: Vec<usize> = Vec::new();
@@ -689,9 +709,11 @@ impl Code {
                 }
             }
         }
+        let dropped = !bad.is_empty();
         for &i in bad.iter().rev() {
             self.remove_instruction(i);
         }
+        dropped
     }
 
     /// `removeInstruction`: drops an instruction and shifts every offset past it.
@@ -732,11 +754,12 @@ impl Code {
 
     /// `getLocalRegNamesFromDebug`.
     pub fn local_reg_names_from_debug(&self, abc: &Abc, max_regs: usize, reg_format: &dyn Fn(i32) -> String) -> HashMap<i32, String> {
-        let reserved: Vec<String> = (0..max_regs as i32).map(reg_format).collect();
+        let mut reserved: Option<Vec<String>> = None;
         let mut by_index: HashMap<i32, String> = HashMap::new();
         let mut by_name: HashMap<String, i32> = HashMap::new();
         for ins in &self.ins {
             if ins.code == op::DEBUG && ins.op(0) == 1 {
+                let reserved = reserved.get_or_insert_with(|| (0..max_regs as i32).map(reg_format).collect());
                 let v = abc.str(ins.op(1) as usize).to_string();
                 if reserved.contains(&v) {
                     continue;

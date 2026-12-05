@@ -205,6 +205,10 @@ impl AbcIndex {
 
     fn trait_ret(names: &Names, abc: &Abc, t: &Trait) -> TySpec {
         let m = |i: usize| mn_spec(names, i).unwrap_or(TySpec::Unbounded);
+        // A dangling method reference in an otherwise parseable ABC must not panic the index
+        // build; the type is then simply unknown (`Unbounded`), and the inventory records the
+        // raw invalid reference.
+        let info = |i: usize| abc.methods.get(i);
         match &t.data {
             TraitData::Slot { type_name, .. } | TraitData::Const { type_name, .. } => {
                 if *type_name == 0 {
@@ -213,11 +217,8 @@ impl AbcIndex {
                     m(*type_name)
                 }
             }
-            TraitData::Getter { method, .. } => m(abc.methods[*method].return_type),
-            TraitData::Setter { method, .. } => match abc.methods[*method].param_types.first() {
-                Some(&p) => m(p),
-                None => TySpec::Unbounded,
-            },
+            TraitData::Getter { method, .. } => info(*method).map(|mi| m(mi.return_type)).unwrap_or(TySpec::Unbounded),
+            TraitData::Setter { method, .. } => info(*method).and_then(|mi| mi.param_types.first().copied()).map_or(TySpec::Unbounded, m),
             TraitData::Method { .. } | TraitData::Function { .. } => TySpec::named(Dotted::new(&["Function"])),
             TraitData::Class { .. } => TySpec::Unbounded,
         }
@@ -226,7 +227,7 @@ impl AbcIndex {
     fn trait_call_ret(names: &Names, abc: &Abc, t: &Trait) -> TySpec {
         let m = |i: usize| mn_spec(names, i).unwrap_or(TySpec::Unbounded);
         match &t.data {
-            TraitData::Method { method, .. } | TraitData::Function { method, .. } => m(abc.methods[*method].return_type),
+            TraitData::Method { method, .. } | TraitData::Function { method, .. } => abc.methods.get(*method).map(|mi| m(mi.return_type)).unwrap_or(TySpec::Unbounded),
             _ => TySpec::Unbounded,
         }
     }

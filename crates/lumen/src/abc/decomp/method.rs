@@ -121,13 +121,102 @@ impl<'x> MethodReq<'x> {
 }
 
 /// A converted body ready to print.
+#[derive(Clone)]
 pub struct Converted {
     pub items: List,
     pub local_reg_names: HashMap<i32, String>,
 }
 
+/// A function closure converted while printing a root method's converted tree
+/// (`NewFunctionAVM2Item.appendTo`). Collected by `ClosureCollector` while an opt-in pass prints
+/// that tree into the root's dry writer, after the closure's own nested closures, so records
+/// arrive in completion (postorder) order.
+///
+/// A reference to a method already on the call stack keeps its `\u{a7}\u{a7}method(N)` text and
+/// converts nothing (recursion is not a separate converted body), and a `NewFunction` without a
+/// body prints its empty block, so neither gets a record. Records are also not an exact mapping of
+/// every `K::NewFunction` node: occurrences whose conversion finished are listed (including
+/// failed conversions, recorded as `Err`), and a slot value moved out of its root list is listed
+/// through the initializer's extracted value rather than through a node of that root list, even
+/// when the declaration rendering omits the value.
+///
+/// A panic while a closure body is printing unwinds through the open occurrence scopes, so those
+/// scopes produce no record and their already-completed descendants are rolled back with them,
+/// keeping every `parent` resolvable within the pass; the root conversion catches the panic and
+/// reports `Err`, which marks that root's body incomplete. A panic while printing a moved
+/// declaration value is outside that catch and fails the whole inspection.
+pub struct ClosureRecord {
+    /// Occurrence ID, allocated before the closure's body printed; unique within a pass.
+    pub id: usize,
+    /// Occurrence ID of the closure whose body contains this one, if any.
+    pub parent: Option<usize>,
+    /// Method whose converted tree this closure was printed under. Legacy linkage by method
+    /// identity; `root_occurrence` is the exact root conversion instance when it is known.
+    pub root: usize,
+    /// Occurrence ID of the [`BodyInstance`](super::inspection::BodyInstance) this closure's
+    /// print ran under, when the print happened within a root conversion's dry print. `None`
+    /// for prints outside any root conversion in flight (the fallback/declaration prints), where
+    /// only the method-level `root` is known — never a guessed linkage.
+    pub root_occurrence: Option<usize>,
+    /// Method converted for the closure.
+    pub method: usize,
+    /// The `K::NewFunction` item whose printing triggered this conversion. Occurrences are
+    /// identified by `id`, never by node identity: shared or re-printed nodes can back several
+    /// occurrences of the same method, so compare records by `id` and treat the node as
+    /// positional evidence only.
+    pub node: Option<It>,
+    pub result: Result<Converted, String>,
+    /// Recovery/fallback events fired while this occurrence's body printed (its conversion and
+    /// its nested closures included). Empty for a clean print; the pack log (`PackAst::events`)
+    /// always carries the same events too.
+    pub events: Vec<super::inspection::PassEvent>,
+    /// Methods whose rendering panicked while this occurrence's body printed, replaced by an
+    /// error comment in the printed text. The pack log (`PackAst::print_panics`) keeps them as
+    /// well.
+    pub print_panics: Vec<usize>,
+}
+
+impl ClosureRecord {
+    /// The typed final state of this occurrence: what a driver should conclude about the AST.
+    /// A converted occurrence classifies from its own events (degraded AST) and print panics
+    /// (`PrintPanic` — the AST exists, but the printed text for this occurrence carries an error
+    /// comment); a failed conversion is `Failed`.
+    pub fn state(&self) -> super::inspection::ClosureState {
+        if let Err(message) = &self.result {
+            return super::inspection::ClosureState::Failed { timeout: is_timeout_error(message) };
+        }
+        if !self.print_panics.is_empty() {
+            return super::inspection::ClosureState::PrintPanic;
+        }
+        if self.events.iter().any(|e| matches!(e, super::inspection::PassEvent::CfgFallbackEmpty { .. })) {
+            return super::inspection::ClosureState::CfgFallbackEmpty;
+        }
+        if self.events.iter().any(|e| matches!(e, super::inspection::PassEvent::DecoderRecovery { .. } | super::inspection::PassEvent::DamagedBytecode { .. })) {
+            return super::inspection::ClosureState::DecoderRecovered;
+        }
+        super::inspection::ClosureState::Ok
+    }
+}
+
 /// `MethodBody.getLocalRegNames`.
 pub fn local_reg_names(ctx: &Ctx, method: usize, code: &Code, max_regs: usize) -> HashMap<i32, String> {
+    let abc = ctx.abc;
+    let mi = &abc.methods[method];
+    let act_names = if !(mi.flags & method_flags::HAS_PARAM_NAMES != 0 && ctx.cfg.param_names) {
+        Some(activation_param_names(ctx, method, code))
+    } else {
+        None
+    };
+    let debug_names = if ctx.cfg.local_names_from_debug {
+        let fmt = |r: i32| ctx.cfg.reg_name(r);
+        code.local_reg_names_from_debug(abc, max_regs, &fmt)
+    } else {
+        HashMap::new()
+    };
+    build_local_reg_names(ctx, method, act_names, debug_names)
+}
+
+fn build_local_reg_names(ctx: &Ctx, method: usize, act_names: Option<HashMap<i32, String>>, debug_names: HashMap<i32, String>) -> HashMap<i32, String> {
     let abc = ctx.abc;
     let mi = &abc.methods[method];
     let mut ret = HashMap::with_capacity(mi.param_types.len() + 4);
@@ -146,15 +235,10 @@ pub fn local_reg_names(ctx: &Ctx, method: usize, code: &Code, max_regs: usize) -
     if mi.flags & method_flags::NEED_REST != 0 {
         ret.insert(pos, "rest".into());
     }
-    if !(mi.flags & method_flags::HAS_PARAM_NAMES != 0 && ctx.cfg.param_names) {
-        ret.extend(activation_param_names(ctx, method, code));
+    if let Some(act) = act_names {
+        ret.extend(act);
     }
-    if ctx.cfg.local_names_from_debug {
-        let fmt = |r: i32| ctx.cfg.reg_name(r);
-        for (k, v) in code.local_reg_names_from_debug(abc, max_regs, &fmt) {
-            ret.insert(k, v);
-        }
-    }
+    ret.extend(debug_names);
     ret
 }
 
@@ -185,16 +269,53 @@ pub fn activation_param_names(ctx: &Ctx, method: usize, code: &Code) -> HashMap<
     out
 }
 
+fn has_invalid_literal_reference(abc: &crate::abc::Abc, code: &Code) -> bool {
+    let constants = &abc.constants;
+    code.ins.iter().any(|ins| {
+        let len = match ins.code {
+            op::PUSHINT => constants.ints.len(),
+            op::PUSHUINT => constants.uints.len(),
+            op::PUSHDOUBLE => constants.doubles.len(),
+            op::PUSHSTRING => constants.strings.len(),
+            op::PUSHNAMESPACE => constants.namespaces.len(),
+            0x22 if ins.name == "pushfloat" => constants.floats.len(),
+            0x33 if ins.name == "pushdecimal" => constants.decimals.len(),
+            _ => return false,
+        };
+        ins.ops.first().is_some_and(|&index| index != 0 && usize::try_from(index).map_or(true, |index| index >= len))
+    })
+}
+
 /// `convertMethodBody`: the prepared instruction list, with traps removed when deobfuscating.
+/// When the list reflects damaged bytecode (bytes disassembly could not decode, or branches
+/// `fix_jumps` dropped), an opt-in pass records it; the legacy path prints the same text as
+/// before.
 pub fn prepare_code(ctx: &Ctx, body: &crate::abc::MethodBody, deobfuscate: bool, method: usize, is_static: bool, script_index: i32, class_index: i32) -> Code {
-    let mut code = Code::new(ctx.abc, body);
-    code.fix_jumps();
+    let (code, decode_damaged) = super::code::disassemble_code(ctx.abc, body);
+    prepare_code_from(ctx, body, code, decode_damaged, deobfuscate, method, is_static, script_index, class_index)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_code_from(ctx: &Ctx, body: &crate::abc::MethodBody, mut code: Code, decode_damaged: bool, deobfuscate: bool, method: usize, is_static: bool, script_index: i32, class_index: i32) -> Code {
+    let jumps_repaired = code.fix_jumps();
+    if super::inspection::is_active() && (decode_damaged || jumps_repaired || has_invalid_literal_reference(ctx.abc, &code)) {
+        super::inspection::note_event(super::inspection::PassEvent::DamagedBytecode { method });
+    }
     if deobfuscate {
-        code = super::deobf::deobfuscate(ctx, body, code, method, is_static, script_index, class_index).unwrap_or_else(|| {
-            let mut c = Code::new(ctx.abc, body);
-            c.fix_jumps();
-            c
-        });
+        code = match super::deobf::deobfuscate(ctx, body, code, method, is_static, script_index, class_index) {
+            Some(c) => c,
+            None => {
+                // Decoder recovery: the obfuscated body could not be decoded, so conversion
+                // proceeds on the raw code. Opt-in passes record this as evidence.
+                super::inspection::note_event(super::inspection::PassEvent::DecoderRecovery { method });
+                let (mut c, decode_damaged) = super::code::disassemble_code(ctx.abc, body);
+                let jumps_repaired = c.fix_jumps();
+                if super::inspection::is_active() && (decode_damaged || jumps_repaired) {
+                    super::inspection::note_event(super::inspection::PassEvent::DamagedBytecode { method });
+                }
+                c
+            }
+        };
     } else {
         code.push_false_if_false();
     }
@@ -204,6 +325,12 @@ pub fn prepare_code(ctx: &Ctx, body: &crate::abc::MethodBody, deobfuscate: bool,
 
 pub(super) fn is_timeout(e: &(dyn std::any::Any + Send)) -> bool {
     e.is::<Timeout>()
+}
+
+/// Whether a conversion error string reports a per-method timeout trip, with the instruction
+/// count of the timed-out body after the marker.
+pub fn is_timeout_error(e: &str) -> bool {
+    e.starts_with(TIMEOUT_ERROR)
 }
 
 /// Decompiles to items, then prints once to a null writer.
@@ -241,9 +368,34 @@ fn convert_inner(ctx: &Ctx, req: &MethodReq, cd: &mut ConvertData, seen: &HashSe
     let abc = ctx.abc;
     let bi = abc.body_of.get(req.method).copied().flatten().ok_or("method has no body")?;
     let body = &abc.bodies[bi];
-    let code = prepare_code(ctx, body, cd.deobfuscate.unwrap_or(ctx.cfg.deobfuscate), req.method, req.is_static, req.script_index, req.class_index);
-    let names = local_reg_names(ctx, req.method, &Code::new(abc, body), body.max_regs);
+    let deobfuscate = cd.deobfuscate.unwrap_or(ctx.cfg.deobfuscate);
+    let (raw_code, decode_damaged) = super::code::disassemble_code(abc, body);
+    let mi = &abc.methods[req.method];
+    let need_activation = !(mi.flags & method_flags::HAS_PARAM_NAMES != 0 && ctx.cfg.param_names) && (mi.flags & method_flags::NEED_ACTIVATION != 0);
+    let debug_names = if ctx.cfg.local_names_from_debug {
+        let fmt = |r: i32| ctx.cfg.reg_name(r);
+        raw_code.local_reg_names_from_debug(abc, body.max_regs, &fmt)
+    } else {
+        HashMap::new()
+    };
+    let pre_act_names = if !deobfuscate && need_activation {
+        Some(activation_param_names(ctx, req.method, &raw_code))
+    } else {
+        None
+    };
+    let code = prepare_code_from(ctx, body, raw_code, decode_damaged, deobfuscate, req.method, req.is_static, req.script_index, req.class_index);
+    let act_names = if let Some(act) = pre_act_names {
+        Some(act)
+    } else if need_activation {
+        Some(activation_param_names(ctx, req.method, &Code::new(abc, body)))
+    } else {
+        None
+    };
+    let names = build_local_reg_names(ctx, req.method, act_names, debug_names);
     let items = to_graph_target_items(ctx, req, cd, &code, &names);
+    if deobfuscate {
+        super::ast_deobf::simplify(&items, &code);
+    }
     let mut seen = seen.clone();
     seen.insert(req.method);
     let mut ld = LocalData::new(ctx);
@@ -414,7 +566,10 @@ pub fn to_graph_target_items(ctx: &Ctx, req: &MethodReq, cd: &mut ConvertData, c
         Ok(l) => l,
         Err(spd) => match translate_via_graph(ctx, req, code, names, &regs, &types, &assign, Some(spd), cd) {
             Ok(l) => l,
-            Err(_) => empty_list(),
+            Err(_) => {
+                super::inspection::note_event(super::inspection::PassEvent::CfgFallbackEmpty { method: req.method });
+                empty_list()
+            }
         },
     };
     let done = match req.init_traits {
@@ -827,6 +982,18 @@ fn collect_uninitialized_inherited<'a>(ctx: &Ctx<'a>, class_index: i32, cd: &Con
     }
 }
 
+/// The script-initializer removal: a package or package-internal script slot's assigned value
+/// leaves the converted list for its package/declaration, so no print of the root tree reaches
+/// it. This is the exact condition `initializer_slots` uses; callers that need the opt-in
+/// closure capture add their own initializer-kind and command checks.
+pub(super) fn script_slot_moves_to_declaration(names: &super::names::Names<'_>, class_index: i32, t: &Trait) -> bool {
+    if class_index != -1 {
+        return false;
+    }
+    let k = names.simple_ns_kind(t.name);
+    k == crate::abc::ns_kind::PACKAGE || k == crate::abc::ns_kind::PACKAGE_INTERNAL
+}
+
 /// Class and script initializers: assigned slot values become `TraitSlotConst` items.
 fn initializer_slots(ctx: &Ctx, req: &MethodReq, cd: &ConvertData, list: &List, init: &[Trait]) {
     let abc = ctx.abc;
@@ -848,8 +1015,7 @@ fn initializer_slots(ctx: &Ctx, req: &MethodReq, cd: &ConvertData, list: &List, 
         let ti = list.borrow()[i].clone();
         if let Some((_, a, tix)) = cmd_assigned.iter().find(|(c, _, _)| same(c, &ti)) {
             let t = &init[*tix];
-            let ns_kind = names.simple_ns_kind(t.name);
-            if req.class_index == -1 && (ns_kind == crate::abc::ns_kind::PACKAGE || ns_kind == crate::abc::ns_kind::PACKAGE_INTERNAL) {
+            if script_slot_moves_to_declaration(&names, req.class_index, t) {
                 list.borrow_mut().remove(i);
                 continue;
             }
@@ -1299,6 +1465,7 @@ pub fn print_new_function(it: &It, w: &mut Writer, ld: &LocalData) {
     };
     if ld.seen_methods.contains(&method) {
         w.append(&format!("\u{a7}\u{a7}method({method})"));
+        w.note_recursive_reference();
         return;
     }
     let ctx = ld.ctx;
@@ -1317,10 +1484,30 @@ pub fn print_new_function(it: &It, w: &mut Writer, ld: &LocalData) {
         call_stack.push(method);
         let req = MethodReq { method, is_static, script_index: script, class_index: class, init_traits: None, init_trait_classes: Vec::new(), initializer: 0, fqn: ld.fqn.clone(), call_stack, scope, path: format!("{path}/inner") };
         let mut cd = ConvertData::default();
-        match convert(ctx, &req, &mut cd, &ld.seen_methods) {
-            Ok(conv) => to_source(ctx, &req, &conv, &ld.seen_methods, ld.class_index, w),
-            Err(e) => error_comment(w, &e),
+        // The occurrence opens before the body prints, so nested closures name it as their parent.
+        // Only the opt-in inspection pass pays for the root lookup and scope bookkeeping; default
+        // printing leaves `scope` as `None`.
+        let scope = if w.is_inspect() {
+            // The first call-stack entry is the root method; it is always present.
+            let root = ld.call_stack.first().copied().unwrap_or(method);
+            w.closure_scope(root, method)
+        } else {
+            None
+        };
+        if scope.is_some() {
+            w.set_closure_node(it.clone());
         }
+        w.note_closure_conversion();
+        let r = convert(ctx, &req, &mut cd, &ld.seen_methods);
+        match &r {
+            Ok(conv) => to_source(ctx, &req, conv, &ld.seen_methods, ld.class_index, w),
+            Err(e) => error_comment(w, e),
+        }
+        if let Some(scope) = scope {
+            w.close_closure(scope, method, r);
+        }
+    } else {
+        w.note_no_body();
     }
     w.end_block();
 }
