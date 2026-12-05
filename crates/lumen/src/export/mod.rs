@@ -5,6 +5,7 @@ pub mod batch;
 pub mod flv;
 pub mod font;
 pub mod image;
+pub mod inspection;
 mod nellymoser;
 pub mod sound;
 pub mod swc;
@@ -13,11 +14,15 @@ pub mod ttf;
 pub mod video;
 
 use std::cell::Cell;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use serde::Serialize;
 
+use crate::abc::decomp::ctx::Ctx;
+use crate::abc::decomp::item::It;
+use crate::abc::decomp::script::{Pack, PackAst};
 use crate::error::{Error, Result};
 use crate::names::{make_file_name, Names};
 use crate::render::display::{BUTTON_DOWN, BUTTON_HIT, BUTTON_OVER, BUTTON_UP};
@@ -155,6 +160,23 @@ pub struct Preview {
 
 const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
+/// The AST of one exported script, as its decompiler finalized it.
+///
+/// A visitor gets this synchronously, while the converted bodies are still on the working
+/// stack; it must treat the borrowed views as read-only and cannot keep them past the call.
+pub enum ScriptAst<'a> {
+    /// AS3: a script pack's converted bodies, borrowed from the pack's printing state.
+    As3 { ctx: &'a Ctx<'a>, pack: &'a Pack, ast: PackAst<'a> },
+    /// AS1/2: the top-level statements after the printer's label dry run.
+    As2(&'a [It]),
+}
+
+/// One script's AST visitor result together with its `.as` path relative to the scripts folder.
+pub struct AstVisit<R> {
+    pub path: String,
+    pub value: R,
+}
+
 /// Shared lookups for exporting from one SWF.
 pub struct Exporter<'a> {
     swf: &'a Swf,
@@ -179,15 +201,24 @@ struct As3 {
 
 /// Walks every DoABC tag of the SWF as (tag path, parsed ABC); unparsable ABCs are skipped.
 pub(crate) fn parse_abc_tags(swf: &Swf) -> Vec<(Vec<usize>, crate::abc::Abc)> {
+    parse_abc_tags_counted(swf).0
+}
+
+/// [`parse_abc_tags`] with the decode's attempt count: every tag that reached `Abc::parse`
+/// (the lenient `tag_abc` gate, payload failure included) counts one. The single walk serves
+/// both the parsed tags and the count.
+pub(crate) fn parse_abc_tags_counted(swf: &Swf) -> (Vec<(Vec<usize>, crate::abc::Abc)>, usize) {
     let mut abcs = Vec::new();
+    let mut attempts = 0usize;
     swf.walk(|path, t| {
         if let Some((data, _)) = crate::abc::tag_abc(t) {
+            attempts += 1;
             if let Ok(abc) = crate::abc::Abc::parse(data) {
                 abcs.push((path.to_vec(), abc));
             }
         }
     });
-    abcs
+    (abcs, attempts)
 }
 
 const BUTTON_FRAMES: [(u8, &str); 4] = [(BUTTON_UP, "1_up"), (BUTTON_OVER, "2_over"), (BUTTON_DOWN, "3_down"), (BUTTON_HIT, "4_hittest")];
@@ -473,6 +504,19 @@ impl<'a> Exporter<'a> {
     where
         F: FnMut(String, String, Option<String>) + Send,
     {
+        self.for_each_as3_pack_planned(fla, pcode, |ctx, pack, path, class| {
+            let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::abc::decomp::script::pack_source(ctx, pack)));
+            on_pack(path, text.unwrap_or_else(|_| "/*\r\n * Decompilation error\r\n */\r\n".into()), class);
+        });
+    }
+
+    /// Walks every AS3 pack in export order, resolving its deduped path with the serial
+    /// collision rule before handing it to `on_pack`. No pack is converted here: the callback
+    /// decides whether to render it, and unselected packs only contribute their path.
+    fn for_each_as3_pack_planned<F>(&self, fla: bool, pcode: bool, mut on_pack: F)
+    where
+        F: FnMut(&Ctx<'_>, &Pack, String, Option<String>) + Send,
+    {
         let ext = if pcode { ".pcode" } else { ".as" };
         let as3 = self.as3();
         let index = self.as3_index().clone();
@@ -485,7 +529,7 @@ impl<'a> Exporter<'a> {
             let cfg = crate::abc::decomp::ctx::Config { pcode, file_writer: true, ..self.cfg() };
             let (used_ref, on_pack_ref) = (&mut used, &mut on_pack);
             crate::abc::decomp::with_big_stack(|| {
-                let mut ctx = crate::abc::decomp::ctx::Ctx::new(abc, cfg).with_index(index.clone());
+                let mut ctx = Ctx::new(abc, cfg).with_index(index.clone());
                 ctx.swf_version = version;
                 ctx.doc = doc.clone();
                 ctx.embeds = embeds.clone();
@@ -494,8 +538,8 @@ impl<'a> Exporter<'a> {
                 for script in 0..abc.scripts.len() {
                     for pack in crate::abc::decomp::script::packs(&ctx, script) {
                         let (rel, class) = pack_rel_path(abc, script, &pack.traits, &names, &ctx.ids, ext, fla);
-                        let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::abc::decomp::script::pack_source(&ctx, &pack))).unwrap_or_else(|_| "/*\r\n * Decompilation error\r\n */\r\n".into());
-                        on_pack_ref(unique_pack_path(rel, ext, used_ref), text, class);
+                        let path = unique_pack_path(rel, ext, used_ref);
+                        on_pack_ref(&ctx, &pack, path, class);
                     }
                 }
             });
@@ -519,6 +563,136 @@ impl<'a> Exporter<'a> {
         files += f;
         errors.extend(e);
         (files, errors)
+    }
+
+    /// AS3-only selective export. Resolves every pack's path with the serial collision rule
+    /// first, then applies `filter` to all of them and writes only the selected packs.
+    ///
+    /// `filter` sees each pack's final `.as` path relative to the scripts folder, once, in
+    /// serial order, on the caller's thread; a panic in it propagates before anything is
+    /// written. Unselected packs are neither converted nor given directories, and no AS1/2
+    /// script is written. Output uses the `dir/scripts/...` root.
+    ///
+    /// Fails before `filter` and before any write when the Stage 1 identifier check cannot
+    /// establish order-independent printed identifiers for some parsed ABC: returns zero files
+    /// and `AS3 selective export requires order-independent identifiers (ABC n)`, with the
+    /// zero-based parsed ordinal of the first such ABC. The check is conservative: unused pooled
+    /// strings can reject an ABC, and even a filter that would select nothing fails this way.
+    pub fn write_scripts_filtered(&self, dir: &Path, filter: impl Fn(&str) -> bool + Sync) -> (usize, Vec<String>) {
+        // A failure here may be a false positive from unused pooled strings, not proof that
+        // this ABC actually prints order-dependently; the selective call stays conservative.
+        let as3 = self.as3();
+        let index = self.as3_index();
+        let unverified = as3.abcs.iter().enumerate().find_map(|(abc_index, (_, abc))| (!batch::abc_shard_safe(abc, &index.custom_namespaces(abc))).then_some(abc_index));
+        if let Some(abc_index) = unverified {
+            return (0, vec![format!("AS3 selective export requires order-independent identifiers (ABC {abc_index})")]);
+        }
+        const PACK_WRITE_BATCH: usize = 12;
+        // Scan-only: no pack is converted, so the full sequence fixes the collision suffixes
+        // even for packs the filter rejects.
+        let mut planned: Vec<String> = Vec::new();
+        self.for_each_as3_pack_planned(false, false, |_ctx, _pack, path, _| planned.push(path));
+        let selected: Vec<bool> = planned.iter().map(|p| filter(p)).collect();
+        if !selected.iter().any(|&s| s) {
+            return (0, Vec::new());
+        }
+        // Directory preparation runs after the full path plan and only for a non-empty
+        // selection; the writes still use the exact logical path the filter saw.
+        let selected_paths: Vec<&str> = planned.iter().enumerate().filter_map(|(i, path)| selected[i].then_some(path.as_str())).collect();
+        prepare_selected_dirs(&dir.join(Kind::Scripts.dir()), &planned, &selected_paths);
+        let (mut files, mut errors) = (0usize, Vec::new());
+        let mut staged: Vec<(String, String)> = Vec::with_capacity(PACK_WRITE_BATCH);
+        let mut sequence = 0usize;
+        self.for_each_as3_pack_planned(false, false, |ctx, pack, _path, _| {
+            let at = sequence;
+            sequence += 1;
+            if !selected.get(at).copied().unwrap_or(false) {
+                return;
+            }
+            let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::abc::decomp::script::pack_source(ctx, pack)));
+            let text = match text {
+                Ok(text) => text,
+                // The placeholder file still goes out, but a panicking pack is reported like the
+                // batch path reports one, so a caller cannot mistake it for a clean export.
+                Err(_) => {
+                    errors.push(format!("{}: decompilation error", planned[at]));
+                    "/*\r\n * Decompilation error\r\n */\r\n".into()
+                }
+            };
+            staged.push((planned[at].clone(), text));
+            if staged.len() >= PACK_WRITE_BATCH {
+                write_staged(&mut staged, dir, &mut files, &mut errors);
+            }
+        });
+        write_staged(&mut staged, dir, &mut files, &mut errors);
+        (files, errors)
+    }
+
+    /// Visits every exported script's AST without building source text: AS3 packs in export
+    /// order, then AS1/2 scripts in the textual export's path order. `path` is the script's
+    /// `.as` path relative to the scripts folder.
+    ///
+    /// The visitor runs synchronously on the decompiling stack (the large-stack worker when
+    /// one is used), so it can read the borrowed AST but must not keep it. A panic in a pack
+    /// or action visitor is reported as an error for that path; the remaining scripts are
+    /// still visited, and nothing is written to disk.
+    pub fn visit_script_asts<R: Send>(&self, visitor: impl Fn(&str, ScriptAst<'_>) -> R + Sync) -> (Vec<AstVisit<R>>, Vec<String>) {
+        let (mut visits, mut errors) = (Vec::new(), Vec::new());
+        self.for_each_as3_pack_planned(false, false, |ctx, pack, path, _| {
+            let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::abc::decomp::script::inspect_pack(ctx, pack, |ast| visitor(&path, ScriptAst::As3 { ctx, pack, ast }))
+            }));
+            match seen {
+                Ok(value) => visits.push(AstVisit { path, value }),
+                Err(_) => errors.push(format!("{path}: decompilation error")),
+            }
+        });
+        let (v, e) = self.visit_as2_scripts(&visitor);
+        visits.extend(v);
+        errors.extend(e);
+        (visits, errors)
+    }
+
+    /// Visits the AS1/2 scripts the textual export writes, in the same order and with the same
+    /// paths, using the textual mode's action reading and initializer detection.
+    pub(crate) fn visit_as2_scripts<R: Send>(&self, visitor: &(impl Fn(&str, ScriptAst<'_>) -> R + Sync)) -> (Vec<AstVisit<R>>, Vec<String>) {
+        let (mut visits, mut errors) = (Vec::new(), Vec::new());
+        let tree = crate::action::scripts::tree(self.swf);
+        for (name, s) in crate::action::scripts::export_paths(&tree) {
+            let path = format!("{name}.as");
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.visit_as2_ast(&path, &s, visitor)));
+            match r {
+                Ok(Ok(value)) => visits.push(AstVisit { path, value }),
+                Ok(Err(e)) => errors.push(e),
+                Err(_) => errors.push(format!("{path}: decompilation error")),
+            }
+        }
+        (visits, errors)
+    }
+
+    /// Runs the AS1/2 AST hook on one script with the textual export's source options. `Err`
+    /// when decompilation failed before the hook ran, which the textual path would have
+    /// turned into an error comment instead.
+    fn visit_as2_ast<R: Send>(&self, path: &str, s: &crate::action::scripts::Source, visitor: &(impl Fn(&str, ScriptAst<'_>) -> R + Sync)) -> std::result::Result<R, String> {
+        let names = Names::new(self.swf);
+        let empty = crate::action::decomp::uninit::Uninitialized::default();
+        let deobfuscate = self.deobfuscate.get();
+        let uninit = if crate::action::decomp::is_class_source(self.swf, &names, s) {
+            self.as2_fields[usize::from(deobfuscate)].get_or_init(|| crate::action::decomp::swf_uninitialized_with(self.swf, deobfuscate))
+        } else {
+            &empty
+        };
+        let res = crate::action::decomp::actions_to_source_with_ast_cfg(
+            &s.actions_with(self.swf, deobfuscate),
+            s.kind == crate::action::scripts::Kind::DoInitAction,
+            s.header.as_deref(),
+            "",
+            uninit,
+            deobfuscate,
+            &|_| {},
+            |items| ControlFlow::Break(visitor(path, ScriptAst::As2(items))),
+        );
+        res.ast.ok_or_else(|| format!("{path}: decompilation error"))
     }
 
     /// Streams the AS1/2 scripts of `export_as2_scripts(false)` to `dir/scripts/`, in the same
@@ -973,6 +1147,86 @@ pub fn fold_case(s: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Prepares the parent directories of selected logical pack paths. The full plan supplies the
+/// earlier spellings; only a folded prefix with differing component spellings gets its actual
+/// resolved-parent identity compared. Write paths stay logical: a case-insensitive parent
+/// resolves the requested spelling to the earlier directory, a case-sensitive one gets the
+/// requested spelling. An unresolvable parent identity is not treated as an alias: the requested
+/// directory is attempted normally, leaving any real I/O failure to the ordinary write error.
+pub(crate) fn prepare_selected_dirs(scripts_dir: &Path, full_plan: &[String], selected: &[&str]) {
+    if selected.is_empty() {
+        return;
+    }
+    // folded directory prefix -> (raw parent prefix, component) in full-plan order.
+    let mut plans: std::collections::HashMap<String, Vec<(String, String)>> = std::collections::HashMap::new();
+    for path in full_plan {
+        let mut parts = path.split('/');
+        parts.next_back();
+        let mut parent = String::new();
+        for comp in parts {
+            let full = if parent.is_empty() { comp.to_string() } else { format!("{parent}/{comp}") };
+            plans.entry(fold_case(&full)).or_default().push((parent.clone(), comp.to_string()));
+            parent = full;
+        }
+    }
+    // Only prefixes with more than one component spelling need an identity check.
+    plans.retain(|_, variants| {
+        let Some(first) = variants.first() else { return false };
+        variants.iter().any(|other| other.1.as_str() != first.1.as_str())
+    });
+    let _ = std::fs::create_dir_all(scripts_dir);
+    for &path in selected {
+        let mut parts = path.split('/');
+        parts.next_back();
+        let mut prefix = String::new();
+        for comp in parts {
+            let parent = prefix.clone();
+            let current = if prefix.is_empty() { comp.to_string() } else { format!("{prefix}/{comp}") };
+            let requested = scripts_dir.join(current.as_str());
+            if requested.exists() {
+                prefix = current;
+                continue;
+            }
+            let Some(variants) = plans.get(&fold_case(&current)) else {
+                let _ = std::fs::create_dir(&requested);
+                prefix = current;
+                continue;
+            };
+            let requested_parent = scripts_dir.join(parent.as_str());
+            let Ok(parent_id) = std::fs::canonicalize(&requested_parent) else {
+                let _ = std::fs::create_dir(&requested);
+                prefix = current;
+                continue;
+            };
+            let mut earlier = None;
+            for (raw_parent, candidate) in variants {
+                let raw = if raw_parent.is_empty() { scripts_dir.to_path_buf() } else { scripts_dir.join(raw_parent.as_str()) };
+                let Ok(id) = std::fs::canonicalize(raw) else {
+                    continue;
+                };
+                if id != parent_id {
+                    continue;
+                }
+                earlier = (candidate.as_str() != comp).then_some(candidate.as_str());
+                break;
+            }
+            if let Some(candidate) = earlier {
+                let candidate = requested_parent.join(candidate);
+                let created = std::fs::create_dir(&candidate).is_ok();
+                if !requested.exists() {
+                    if created {
+                        let _ = std::fs::remove_dir(&candidate);
+                    }
+                    let _ = std::fs::create_dir(&requested);
+                }
+            } else {
+                let _ = std::fs::create_dir(&requested);
+            }
+            prefix = current;
+        }
+    }
 }
 
 /// Writes one exported file under `dir/<kind>/`, the `write_all` convention, shared with the
