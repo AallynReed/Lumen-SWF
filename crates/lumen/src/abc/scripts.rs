@@ -37,13 +37,11 @@ pub fn parse_id(s: &str) -> Option<(usize, Option<usize>)> {
 pub fn entries(abc: &Abc) -> Vec<Entry> {
     let mut out = Vec::new();
     for (si, script) in abc.scripts.iter().enumerate() {
-        let mut any = false;
         for (ti, t) in script.traits.iter().enumerate() {
             let kind = abc.ns_kind_of(t.name);
             if kind != ns_kind::PACKAGE && kind != ns_kind::PACKAGE_INTERNAL {
                 continue;
             }
-            any = true;
             let k = match &t.data {
                 TraitData::Class { class, .. } => {
                     if abc.instances.get(*class).is_some_and(|i| i.flags & super::instance_flags::INTERFACE != 0) {
@@ -92,7 +90,7 @@ pub fn pack_traits(abc: &Abc, script: usize, t: usize) -> Vec<usize> {
     let traits = &abc.scripts[script].traits;
     let first_public = traits.iter().position(|p| is_public(abc, p));
     let mut out = vec![t];
-    let mut take = |k: usize, out: &mut Vec<usize>| {
+    let take = |k: usize, out: &mut Vec<usize>| {
         if private_home(abc, script, k).is_none_or(|h| h == t) {
             out.push(k);
         }

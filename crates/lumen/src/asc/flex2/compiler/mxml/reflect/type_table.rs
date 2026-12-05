@@ -397,21 +397,19 @@ impl Type {
     pub fn get_property_nss(&self, namespaces: &[&str], name: &str) -> Option<PropertyRef> {
         let tt = self.tt();
         let mut cls = Some(self.class_info.clone());
-        let mut super_class: Option<Rc<AbcClass>> = None;
         while let Some(c) = cls {
-            if let Some(var) = c.get_variable(namespaces, name, false) {
+            let super_class = if let Some(var) = c.get_variable(namespaces, name, false) {
                 if !var.is_static() {
                     return Some(Rc::new(Property::from_variable(&tt, var)));
-                } else {
-                    super_class = tt.get_class(c.get_super_type_name());
                 }
+                tt.get_class(c.get_super_type_name())
             } else {
                 let setter = c.get_setter(namespaces, name, false);
                 let getter = c.get_getter(namespaces, name, false);
                 if setter.is_some() && getter.is_some() {
                     return Some(Rc::new(Property::from_accessors(&tt, setter, getter)));
                 }
-                super_class = tt.get_class(c.get_super_type_name());
+                let super_class = tt.get_class(c.get_super_type_name());
                 if setter.is_some() && super_class.is_some() {
                     let getter = self.find_getter(&tt, super_class.clone(), name);
                     return Some(Rc::new(Property::from_accessors(&tt, setter, getter)));
@@ -419,8 +417,9 @@ impl Type {
                     let setter = self.find_setter(&tt, super_class.clone(), name);
                     return Some(Rc::new(Property::from_accessors(&tt, setter, getter)));
                 }
-            }
-            cls = super_class.clone();
+                super_class
+            };
+            cls = super_class;
         }
         None
     }

@@ -40,8 +40,8 @@ fn tt_name_ascii_from_other(s: &[u8]) -> String {
 }
 
 pub fn tt_face_get_name(face: &mut TtFace, nameid: u16) -> FtResult<Option<String>> {
-    let (mut found_apple, mut found_apple_roman, mut found_apple_english, mut found_win, mut found_unicode) =
-        (-1i32, -1i32, -1i32, -1i32, -1i32);
+    let (mut found_apple_roman, mut found_apple_english, mut found_win, mut found_unicode) =
+        (-1i32, -1i32, -1i32, -1i32);
     let mut is_english = false;
     for (n, rec) in face.names.iter().enumerate() {
         let n = n as i32;
@@ -70,10 +70,7 @@ pub fn tt_face_get_name(face: &mut TtFace, nameid: u16) -> FtResult<Option<Strin
             }
         }
     }
-    found_apple = found_apple_roman;
-    if found_apple_english >= 0 {
-        found_apple = found_apple_english;
-    }
+    let found_apple = if found_apple_english >= 0 { found_apple_english } else { found_apple_roman };
     let mut pick: Option<(usize, bool)> = None;
     if found_win >= 0 && !(found_apple >= 0 && !is_english) {
         let rec = &face.names[found_win as usize];

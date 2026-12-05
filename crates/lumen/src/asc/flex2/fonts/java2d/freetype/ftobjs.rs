@@ -163,6 +163,7 @@ pub struct FtFace {
     pub(crate) size: TtSize,
     pub(crate) internal: FtFaceInternal,
     pub(crate) tt: TtFace,
+    #[allow(dead_code)]
     pub(crate) autohint_globals: Option<Box<AfFaceGlobals>>,
 }
 

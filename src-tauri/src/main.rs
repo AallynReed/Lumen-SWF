@@ -713,7 +713,7 @@ fn movie_data(docs: State<'_, Docs>, id: u32) -> Result<tauri::ipc::Response, St
 /// cannot miss the new value.
 #[tauri::command]
 fn set_auto_deobfuscate(docs: State<'_, Docs>, on: bool) {
-    let mut open = docs.open.lock();
+    let open = docs.open.lock();
     docs.auto_deobfuscate.store(on, Ordering::Relaxed);
     for doc in open.iter() {
         doc.exporter().set_deobfuscate(on);

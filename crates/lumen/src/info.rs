@@ -83,38 +83,6 @@ pub fn sound_format(f: u32) -> &'static str {
 
 const SOUND_RATES: [u32; 4] = [5512, 11025, 22050, 44100];
 
-fn skip_matrix(r: &mut Reader) -> Result<()> {
-    r.align();
-    if r.bit()? {
-        let n = r.ub(5)?;
-        r.ub(n * 2)?;
-    }
-    if r.bit()? {
-        let n = r.ub(5)?;
-        r.ub(n * 2)?;
-    }
-    let n = r.ub(5)?;
-    r.ub(n * 2)?;
-    r.align();
-    Ok(())
-}
-
-fn skip_cxform(r: &mut Reader, alpha: bool) -> Result<()> {
-    r.align();
-    let has_add = r.bit()?;
-    let has_mult = r.bit()?;
-    let n = r.ub(4)?;
-    let k = if alpha { 4 } else { 3 };
-    if has_mult {
-        r.ub(n * k)?;
-    }
-    if has_add {
-        r.ub(n * k)?;
-    }
-    r.align();
-    Ok(())
-}
-
 fn id_name_list(r: &mut Reader, out: &mut Out, label: &str) -> Result<()> {
     let n = r.u16()?;
     out.f("Count", n);

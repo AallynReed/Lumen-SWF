@@ -128,7 +128,7 @@ fn dump_class(o: &mut String, st: &SymbolTable, tt: &TypeTable, n: &str) {
     }
     let _ = writeln!(o, "{b}");
     let mut props: Vec<String> = Vec::new();
-    let mut add = |props: &mut Vec<String>, n: String| {
+    let add = |props: &mut Vec<String>, n: String| {
         if !props.contains(&n) {
             props.push(n);
         }
