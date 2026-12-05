@@ -105,19 +105,16 @@ impl<'t, 'c, 'a> G<'t, 'c, 'a> {
         let mut is_loop = false;
         let mut current_loop: Option<usize> = None;
         let mut loop_item: Option<It> = None;
-        let mut s_pre_loop: Option<St> = None;
         let mut li: Option<It> = None;
         let mut loop_type_found = false;
         let mut do_while_candidate = false;
-        let mut precontinue: List = empty_list();
         'main: loop {
             if recursion > pc.all_parts.len() + 1 {
                 panic!("printGraph max recursion level reached.");
             }
             let Some(p0) = part else { return original_ret };
             let Some(mut p) = self.check_part_with_output(Some(&ret), &stack, ld, parent, p0) else { return original_ret };
-            part = Some(p);
-            precontinue = empty_list();
+            let mut precontinue: List = empty_list();
             let can_handle = self.can_handle_loop(ld, p, pc);
             let mut ignored_loop: Option<usize> = None;
             for &l in &pc.loops.clone() {
@@ -227,7 +224,7 @@ impl<'t, 'c, 'a> G<'t, 'c, 'a> {
                 }
             }
             let mut current_ret = ret.clone();
-            s_pre_loop = Some(stack.clone());
+            let mut s_pre_loop = Some(stack.clone());
             if is_loop {
                 let cl = current_loop.unwrap();
                 let ns = st_clone(&stack);
@@ -361,7 +358,6 @@ impl<'t, 'c, 'a> G<'t, 'c, 'a> {
                 loop_type_found = false;
                 do_while_candidate = false;
                 ret = current_ret;
-                s_pre_loop = None;
                 continue;
             }
             if is_loop {

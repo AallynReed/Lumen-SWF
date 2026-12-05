@@ -138,10 +138,6 @@ impl Deps {
         self.list.iter()
     }
 
-    fn len(&self) -> usize {
-        self.list.len()
-    }
-
     fn retain(&mut self, f: impl FnMut(&Dep) -> bool) {
         self.list.retain(f);
         self.set = self.list.iter().cloned().collect();

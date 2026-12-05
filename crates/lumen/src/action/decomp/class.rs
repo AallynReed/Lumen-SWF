@@ -148,9 +148,8 @@ fn check_class_content(uninit: &Uninitialized, parts: &List, mut parts_pos: usiz
     let mut instance_reg = -1;
     let mut class_reg = -1;
     let mut constructor: Option<It> = None;
-    let mut item: Option<It> = None;
     if n > parts_pos {
-        item = Some(parts_v[parts_pos].clone());
+        let mut item = Some(parts_v[parts_pos].clone());
         if item.as_ref().is_some_and(|i| matches!(i.borrow().k, K::ATempRegMark { .. })) && parts_pos + 1 < n {
             parts_pos += 1;
             item = Some(parts_v[parts_pos].clone());
