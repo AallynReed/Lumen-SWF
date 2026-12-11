@@ -69,10 +69,11 @@ fn zip_entries(data: &[u8], keep: impl Fn(&str) -> bool) -> Result<Vec<(String, 
     let mut out = Vec::new();
     for i in 0..z.len() {
         let mut f = z.by_index(i).map_err(zip_err)?;
-        if f.is_file() && keep(f.name()) {
+        let name = f.name().map_err(zip_err)?.into_owned();
+        if f.is_file() && keep(&name) {
             let mut v = Vec::new();
             f.read_to_end(&mut v)?;
-            out.push((f.name().to_string(), v));
+            out.push((name, v));
         }
     }
     Ok(out)
@@ -113,10 +114,10 @@ pub fn replace(archive: &[u8], key: &str, swf: &[u8]) -> Result<Vec<u8>> {
     let mut found = false;
     for i in 0..z.len() {
         let f = z.by_index_raw(i).map_err(zip_err)?;
-        if f.name() == key {
+        let name = f.name().map_err(zip_err)?.into_owned();
+        if name == key {
             found = true;
             let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-            let name = f.name().to_string();
             drop(f);
             w.start_file(name, opts).map_err(zip_err)?;
             w.write_all(swf)?;
