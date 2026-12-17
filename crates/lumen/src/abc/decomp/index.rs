@@ -129,9 +129,12 @@ struct ClassRef {
 struct ClassInfo {
     full_name: Dotted,
     full_name_no_suffix: Dotted,
+    super_name: Option<Dotted>,
     parent: Option<ClassRef>,
     instance_traits: Vec<(String, u8)>,
     static_traits: Vec<(String, u8)>,
+    instance_disp: Vec<(usize, String)>,
+    static_disp: Vec<(usize, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -307,12 +310,30 @@ impl AbcIndex {
                 let pkg = script_index.and_then(|s| Self::script_pkg(&names, abc, s));
                 let id = self.class_list.len();
                 let tn = |ts: &[Trait]| ts.iter().map(|t| (names.name(t.name, &[], true, true), names.simple_ns_kind(t.name))).collect::<Vec<_>>();
+                let td = |ts: &[Trait]| {
+                    ts.iter()
+                        .filter_map(|t| match t.data {
+                            TraitData::Method { disp_id: d, .. }
+                            | TraitData::Getter { disp_id: d, .. }
+                            | TraitData::Setter { disp_id: d, .. }
+                                if d != 0 =>
+                            {
+                                let n = names.name(t.name, &[], true, true);
+                                (!n.is_empty()).then_some((d, n))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
                 self.class_list.push(ClassInfo {
                     full_name: names.name_with_ns(ii.name, true),
                     full_name_no_suffix: names.name_with_ns(ii.name, false),
+                    super_name: (ii.super_name > 0).then(|| names.name_with_ns(ii.super_name, true)),
                     parent: None,
                     instance_traits: tn(&ii.traits),
                     static_traits: tn(&abc.classes[class].traits),
+                    instance_disp: td(&ii.traits),
+                    static_disp: td(&abc.classes[class].traits),
                 });
                 self.classes.insert(ClassKey { ty: cname.no_ns(), pkg }, id);
                 added.push((id, class));
@@ -423,6 +444,43 @@ impl AbcIndex {
             cur = self.class(r).parent;
         }
         out
+    }
+
+    /// Resolves a `callmethod` dispatch id across indexed ABCs. Static receivers inspect only the
+    /// target class's static traits; instance receivers walk the superclass chain.
+    pub fn resolve_disp_id(
+        &self,
+        class_name: &Dotted,
+        pkg: Option<Dotted>,
+        disp_id: usize,
+        is_static: bool,
+    ) -> Option<String> {
+        if disp_id == 0 {
+            return None;
+        }
+        let r = self.find_class_spec(&TySpec::named(class_name.clone()), pkg)?;
+        if is_static {
+            return self
+                .class(r)
+                .static_disp
+                .iter()
+                .find(|(d, _)| *d == disp_id)
+                .map(|(_, n)| n.clone());
+        }
+        let mut cur = Some(r);
+        for _ in 0..64 {
+            let Some(cr) = cur else { break };
+            let ci = self.class(cr);
+            if let Some((_, name)) = ci.instance_disp.iter().find(|(d, _)| *d == disp_id) {
+                return Some(name.clone());
+            }
+            cur = ci.parent.or_else(|| {
+                ci.super_name
+                    .as_ref()
+                    .and_then(|sup| self.find_class_spec(&TySpec::named(sup.clone()), None))
+            });
+        }
+        None
     }
 
     /// Whether the class or one of its ancestors in this index alone defines `name` (`findProperty` on the local index).

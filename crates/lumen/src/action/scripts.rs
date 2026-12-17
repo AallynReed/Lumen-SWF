@@ -10,7 +10,7 @@ use crate::Swf;
 
 use super::ActionList;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
     DoAction,
     DoInitAction,
@@ -202,7 +202,7 @@ fn key_part(key: u32, file: bool) -> String {
 }
 
 /// BUTTONCONDACTION `getHeader`.
-fn button_header(flags: u16, key: u32, file: bool) -> String {
+pub(crate) fn button_header(flags: u16, key: u32, file: bool) -> String {
     let bit = |n: u32| flags & (1 << (15 - n)) != 0;
     // Bit order: IdleToOverDown, OutDownToIdle, OutDownToOverDown, OverDownToOutDown,
     // OverDownToOverUp, OverUpToOverDown, OverUpToIdle, IdleToOverUp, KeyPress(7), OverDownToIdle.
@@ -231,21 +231,42 @@ fn button_header(flags: u16, key: u32, file: bool) -> String {
     if key > 0 {
         ev.push(key_part(key, file));
     }
+    // The raw digest preserves event flags and the overlapping key byte independently. Keep
+    // established event names in the decompiled/displayed header instead of exposing them as
+    // unknown bits.
     format!("on({})", ev.join(", "))
 }
 
 /// CLIPEVENTFLAGS `getHeader`; `flags` holds the 32 flag bits from the high bit down.
-fn clip_header(flags: u32, key: u32, file: bool) -> String {
+pub(crate) fn clip_header(flags: u32, key: u32, file: bool) -> String {
     let bit = |n: u32| flags & (1 << (31 - n)) != 0;
-    let mut ret = "";
-    for (n, name) in [(0, "keyUp"), (1, "keyDown"), (2, "mouseUp"), (3, "mouseDown"), (4, "mouseMove"), (5, "unload"), (6, "enterFrame"), (7, "load"), (15, "data")] {
-        if bit(n) {
-            ret = name;
-        }
-    }
-    let mut ret = if ret.is_empty() { String::new() } else { format!("onClipEvent({ret})") };
+    // A record can carry several clip events/conditions at once; collect every set bit
+    // instead of keeping only the last or overwriting one family with the other.
+    let clip_events: Vec<&str> = [
+        (0, "keyUp"),
+        (1, "keyDown"),
+        (2, "mouseUp"),
+        (3, "mouseDown"),
+        (4, "mouseMove"),
+        (5, "unload"),
+        (6, "enterFrame"),
+        (7, "load"),
+        (15, "data"),
+    ]
+    .into_iter()
+    .filter_map(|(n, name)| bit(n).then_some(name))
+    .collect();
     let mut on: Vec<String> = Vec::new();
-    for (n, name) in [(8, "dragOver"), (9, "rollOut"), (10, "rollOver"), (11, "releaseOutside"), (12, "release"), (13, "press"), (14, "initialize"), (21, "construct")] {
+    for (n, name) in [
+        (8, "dragOver"),
+        (9, "rollOut"),
+        (10, "rollOver"),
+        (11, "releaseOutside"),
+        (12, "release"),
+        (13, "press"),
+        (14, "initialize"),
+        (21, "construct"),
+    ] {
         if bit(n) {
             on.push(name.into());
         }
@@ -256,10 +277,18 @@ fn clip_header(flags: u32, key: u32, file: bool) -> String {
     if bit(23) {
         on.push("dragOut".into());
     }
-    if !on.is_empty() {
-        ret = format!("on({})", on.join(","));
+    let mut parts: Vec<String> = Vec::new();
+    if !clip_events.is_empty() {
+        parts.push(format!("onClipEvent({})", clip_events.join(", ")));
     }
-    ret.trim().to_string()
+    if !on.is_empty() {
+        parts.push(format!("on({})", on.join(",")));
+    }
+    let residual = flags & !CLIP_FLAG_MASK;
+    if residual != 0 {
+        parts.push(format!("unknownFlags(0x{residual:08x})"));
+    }
+    parts.join(" ")
 }
 
 const CLIP_FLAG_MASK: u32 = 0xffff_0700;
@@ -302,9 +331,11 @@ fn clip_flags(r: &mut Reader, version: u8) -> crate::error::Result<u32> {
     Ok(f)
 }
 
+pub(crate) type ClipActionRec = (u32, u32, usize, usize);
+
 /// The clip action records of a PlaceObject2/3/4 body as (flags, key, start, end), with the
 /// placed character, depth and the offset of AllEventFlags.
-fn clip_actions(tag: &Tag, version: u8) -> Option<(i32, u16, Vec<(u32, u32, usize, usize)>, usize)> {
+pub(crate) fn clip_actions(tag: &Tag, version: u8) -> Option<(i32, u16, Vec<ClipActionRec>, usize)> {
     if let Some((character, depth, recs, all_at, _)) = place_layout(tag, version) {
         return Some((character, depth, recs, all_at));
     }
@@ -313,7 +344,10 @@ fn clip_actions(tag: &Tag, version: u8) -> Option<(i32, u16, Vec<(u32, u32, usiz
     let f1 = r.u8().ok()?;
     let f2 = if po3 { r.u8().ok()? } else { 0 };
     let depth = r.u16().ok()?;
-    let character = if !(po3 && f2 & 0x08 != 0) && f1 & 0x02 != 0 { r.u16().ok()? as i32 } else { -1 };
+    if po3 && (f2 & 0x08 != 0 || (f2 & 0x10 != 0 && f1 & 0x02 != 0)) {
+        r.string().ok()?;
+    }
+    let character = if f1 & 0x02 != 0 { r.u16().ok()? as i32 } else { -1 };
     (f1 & 0x80 == 0).then_some((character, depth, vec![], 0))
 }
 
@@ -327,16 +361,17 @@ pub fn place_object_amf(tag: &Tag, version: u8) -> Option<&[u8]> {
 }
 
 #[allow(clippy::type_complexity)]
-fn place_layout(tag: &Tag, version: u8) -> Option<(i32, u16, Vec<(u32, u32, usize, usize)>, usize, Option<usize>)> {
+fn place_layout(tag: &Tag, version: u8) -> Option<(i32, u16, Vec<ClipActionRec>, usize, Option<usize>)> {
     let mut r = Reader::new(&tag.body);
     let po3 = tag.code == PLACE_OBJECT3 || tag.code == PLACE_OBJECT4;
     let f1 = r.u8().ok()?;
     let f2 = if po3 { r.u8().ok()? } else { 0 };
     let depth = r.u16().ok()?;
     let mut character = -1;
-    if po3 && f2 & 0x08 != 0 {
+    if po3 && (f2 & 0x08 != 0 || (f2 & 0x10 != 0 && f1 & 0x02 != 0)) {
         r.string().ok()?;
-    } else if f1 & 0x02 != 0 {
+    }
+    if f1 & 0x02 != 0 {
         character = r.u16().ok()? as i32;
     }
     if f1 & 0x04 != 0 {
@@ -379,8 +414,7 @@ fn place_layout(tag: &Tag, version: u8) -> Option<(i32, u16, Vec<(u32, u32, usiz
     clip_flags(&mut r, version).ok()?;
     let mut out = Vec::new();
     let mut end = None;
-    loop {
-        let Ok(flags) = clip_flags(&mut r, version) else { break };
+    while let Ok(flags) = clip_flags(&mut r, version) {
         if flags & CLIP_FLAG_MASK == 0 {
             end = Some(r.pos());
             break;
@@ -417,17 +451,17 @@ fn skip_button_records(r: &mut Reader, v2: bool) -> crate::error::Result<()> {
         if v2 {
             skip_cxform_alpha(r)?;
         }
-        if flags & 0x10 != 0 {
+        if v2 && flags & 0x10 != 0 {
             crate::filters::read_filter_list(r)?;
         }
-        if flags & 0x20 != 0 {
+        if v2 && flags & 0x20 != 0 {
             r.u8()?;
         }
     }
 }
 
 /// DefineButton2 condition records as (flags, key, start, end).
-fn button_conds(tag: &Tag) -> Vec<(u16, u32, usize, usize)> {
+pub(crate) fn button_conds(tag: &Tag) -> Vec<(u16, u32, usize, usize)> {
     let mut r = Reader::new(&tag.body);
     let mut out = Vec::new();
     let ok = (|| -> crate::error::Result<bool> {
@@ -440,8 +474,7 @@ fn button_conds(tag: &Tag) -> Vec<(u16, u32, usize, usize)> {
     if !matches!(ok, Ok(true)) {
         return out;
     }
-    loop {
-        let (Ok(size), Ok(flags)) = (r.u16(), r.u16()) else { break };
+    while let (Ok(size), Ok(flags)) = (r.u16(), r.u16()) {
         let flags = flags.swap_bytes();
         let key = ((flags >> 1) & 0x7f) as u32;
         let start = r.pos();
@@ -457,7 +490,7 @@ fn button_conds(tag: &Tag) -> Vec<(u16, u32, usize, usize)> {
     out
 }
 
-fn button_actions_start(tag: &Tag) -> Option<usize> {
+pub(crate) fn button_actions_start(tag: &Tag) -> Option<usize> {
     let mut r = Reader::new(&tag.body);
     r.u16().ok()?;
     skip_button_records(&mut r, false).ok()?;
@@ -490,7 +523,7 @@ impl Ctx<'_> {
         s
     }
 
-    fn source(&self, path: &[usize], kind: Kind, index: usize, range: (usize, usize), label: String, export_name: String, header: Option<String>) -> Source {
+    fn source(path: &[usize], kind: Kind, index: usize, range: (usize, usize), label: String, export_name: String, header: Option<String>) -> Source {
         Source { tag: path.to_vec(), kind, index, start: range.0, end: range.1, label, export_name, header }
     }
 
@@ -502,23 +535,23 @@ impl Ctx<'_> {
                 let start = button_actions_start(t).unwrap_or(t.body.len());
                 let name = self.character_file(t);
                 let label = crate::tree::tag_label(t, &self.labels);
-                vec![Node::leaf(self.source(path, Kind::Button, 0, (start, t.body.len()), label, name, None))]
+                vec![Node::leaf(Self::source(path, Kind::Button, 0, (start, t.body.len()), label, name, None))]
             }
             DEFINE_BUTTON2 => button_conds(t)
                 .into_iter()
                 .enumerate()
                 .map(|(i, (flags, key, s, e))| {
                     let h = button_header(flags, key, false);
-                    Node::leaf(self.source(path, Kind::ButtonCond, i, (s, e), format!("BUTTONCONDACTION {h}"), format!("BUTTONCONDACTION {}", button_header(flags, key, true)), Some(h)))
+                    Node::leaf(Self::source(path, Kind::ButtonCond, i, (s, e), format!("BUTTONCONDACTION {h}"), format!("BUTTONCONDACTION {}", button_header(flags, key, true)), Some(h)))
                 })
                 .collect(),
-            PLACE_OBJECT2 | PLACE_OBJECT3 => {
+            PLACE_OBJECT2 | PLACE_OBJECT3 | PLACE_OBJECT4 => {
                 let Some((_, _, recs, _)) = clip_actions(t, version) else { return vec![] };
                 recs.into_iter()
                     .enumerate()
                     .map(|(i, (flags, key, s, e))| {
                         let h = clip_header(flags, key, false);
-                        Node::leaf(self.source(path, Kind::ClipAction, i, (s, e), format!("CLIPACTIONRECORD {h}"), format!("CLIPACTIONRECORD {}", clip_header(flags, key, true)), Some(h)))
+                        Node::leaf(Self::source(path, Kind::ClipAction, i, (s, e), format!("CLIPACTIONRECORD {h}"), format!("CLIPACTIONRECORD {}", clip_header(flags, key, true)), Some(h)))
                     })
                     .collect()
             }
@@ -569,14 +602,14 @@ impl Ctx<'_> {
                     let name = Reader::new(&t.body).string().unwrap_or_default();
                     labels.push(format!("\"{}\"", crate::abc::names::escape_pcode(&name)));
                 }
-                PLACE_OBJECT2 | PLACE_OBJECT3 => {
+                PLACE_OBJECT2 | PLACE_OBJECT3 | PLACE_OBJECT4 => {
                     let items = self.container_items(t, &p);
                     if !items.is_empty() {
                         containers.push(Node::folder(crate::tree::tag_label(t, &self.labels), make_file_name(&self.place_file(t)), items));
                     }
                 }
                 DO_ACTION => {
-                    let s = self.source(&p, Kind::DoAction, 0, (0, t.body.len()), "DoAction".into(), "DoAction".into(), None);
+                    let s = Self::source(&p, Kind::DoAction, 0, (0, t.body.len()), "DoAction".into(), "DoAction".into(), None);
                     actions.push(Node::leaf(s));
                 }
                 SHOW_FRAME => {
@@ -594,7 +627,7 @@ impl Ctx<'_> {
     }
 
     fn init_action(&self, t: &Tag, path: &[usize], label: String, export_name: String) -> Source {
-        self.source(path, Kind::DoInitAction, 0, (2.min(t.body.len()), t.body.len()), label, export_name, None)
+        Self::source(path, Kind::DoInitAction, 0, (2.min(t.body.len()), t.body.len()), label, export_name, None)
     }
 }
 
@@ -660,7 +693,7 @@ pub fn tree(swf: &Swf) -> Vec<Node> {
     let mut with_frames = Vec::new();
     for (i, t) in tl.tags.iter().enumerate() {
         let path = [i];
-        if matches!(t.code, DO_INIT_ACTION | DO_ACTION | SHOW_FRAME | PLACE_OBJECT | PLACE_OBJECT2 | PLACE_OBJECT3 | REMOVE_OBJECT | REMOVE_OBJECT2 | FRAME_LABEL | START_SOUND | START_SOUND2) {
+        if matches!(t.code, DO_INIT_ACTION | DO_ACTION | SHOW_FRAME | PLACE_OBJECT | PLACE_OBJECT2 | PLACE_OBJECT3 | PLACE_OBJECT4 | REMOVE_OBJECT | REMOVE_OBJECT2 | FRAME_LABEL | START_SOUND | START_SOUND2) {
             continue;
         }
         let mut subs = Vec::new();
@@ -732,4 +765,82 @@ pub fn find(swf: &Swf, path: &[usize], index: usize) -> Option<Source> {
         None
     }
     go(&tree(swf), path, index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::compile::{compile, Target};
+    use crate::tags::code::{END, PLACE_OBJECT2, SHOW_FRAME};
+    use crate::types::Rect;
+
+    fn clip_swf(flags: u32, key: u32) -> Swf {
+        let actions = compile("trace(1);", 10, Target::Actions, &[], None).unwrap().actions.to_bytes();
+        let keyed = flags & (1 << (31 - 22)) != 0;
+        let mut body = vec![0x80]; // PlaceObject2 with clip actions and no other fields
+        body.extend(1u16.to_le_bytes());
+        body.extend(0u16.to_le_bytes());
+        body.extend(flags.to_be_bytes());
+        body.extend(flags.to_be_bytes());
+        body.extend(((actions.len() + keyed as usize) as u32).to_le_bytes());
+        if keyed {
+            body.push(key as u8);
+        }
+        body.extend(actions);
+        body.extend([0u8; 4]);
+        let swf = Swf::new(
+            10,
+            Rect { x_min: 0, x_max: 800, y_min: 0, y_max: 600 },
+            24.0,
+            1,
+            vec![Tag::new(PLACE_OBJECT2, body), Tag::new(SHOW_FRAME, vec![]), Tag::new(END, vec![])],
+        );
+        Swf::parse(&swf.uncompressed_bytes().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn clip_header_round_trip_preserves_flags_and_header() {
+        let bit = |n: u32| 1u32 << (31 - n);
+        let cases = [
+            (bit(0), 0, "onClipEvent(keyUp)"),
+            (bit(7), 0, "onClipEvent(load)"),
+            (bit(0) | bit(7), 0, "onClipEvent(keyUp, load)"),
+            (bit(0) | bit(1) | bit(2) | bit(3) | bit(4) | bit(5) | bit(6) | bit(7) | bit(15), 0, "onClipEvent(keyUp, keyDown, mouseUp, mouseDown, mouseMove, unload, enterFrame, load, data)"),
+            (bit(13), 0, "on(press)"),
+            (bit(12) | bit(13), 0, "on(release,press)"),
+            (bit(22), 1, "on(keyPress \"<Left>\")"),
+            (bit(0) | bit(13), 0, "onClipEvent(keyUp) on(press)"),
+            (bit(0) | bit(13) | bit(22) | 0x0000_8000, b'a' as u32, "onClipEvent(keyUp) on(press,keyPress \"a\") unknownFlags(0x00008000)"),
+            (bit(15) | bit(21) | bit(23) | 0x0000_0001, 0, "onClipEvent(data) on(construct,dragOut) unknownFlags(0x00000001)"),
+        ];
+        for &(flags, key, expected) in &cases {
+            assert_eq!(clip_header(flags, key, false), expected);
+            let text = format!("{expected} {{\n\ttrace(1);\n}}");
+            let c = compile(&text, 10, Target::ClipAction, &[], None).unwrap_or_else(|e| panic!("{expected}: {e}"));
+            let events = c.events.unwrap();
+            assert_eq!(events.flags, flags, "{expected}");
+            assert_eq!(events.key, if flags & bit(22) != 0 { key } else { 0 }, "{expected}");
+
+            let swf = clip_swf(flags, key);
+            let sources = export_paths(&tree(&swf));
+            assert_eq!(sources.len(), 1, "{expected}");
+            let src = sources[0].1.clone();
+            assert_eq!(src.header.as_deref(), Some(expected));
+            let decompiled = crate::export::Exporter::new(&swf).as2_source(&src);
+            let c = compile(&decompiled, 10, Target::ClipAction, &[], Some(&swf)).unwrap_or_else(|e| panic!("{expected}: {e}"));
+            assert_eq!(c.events.as_ref().unwrap().flags, flags, "{expected}");
+            let mut edited = swf.clone();
+            src.set_compiled(&mut edited, &c).unwrap();
+            let saved = Swf::parse(&edited.uncompressed_bytes().unwrap()).unwrap();
+            let after = export_paths(&tree(&saved));
+            assert_eq!(after.len(), 1, "{expected}");
+            assert_eq!(after[0].1.header.as_deref(), Some(expected));
+        }
+
+        for &(flags, expected) in &[(0x0000_8000u32, "unknownFlags(0x00008000)"), (0x0000_0001u32, "unknownFlags(0x00000001)")] {
+            assert_eq!(clip_header(flags, 0, false), expected);
+            let c = compile(&format!("{expected} {{\n\ttrace(1);\n}}"), 10, Target::ClipAction, &[], None).unwrap();
+            assert_eq!(c.events.unwrap().flags, flags);
+        }
+    }
 }

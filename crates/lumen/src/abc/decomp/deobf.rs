@@ -11,7 +11,8 @@ use super::item::*;
 use super::ld::Ld;
 use super::stack::Stack;
 use super::translate::Tr;
-use crate::abc::{method_flags, Abc, MethodBody, TraitData};
+use crate::abc::opcodes::Operand;
+use crate::abc::{method_flags, Abc, Exception, MethodBody, TraitData};
 
 const EXECUTION_LIMIT: usize = 30000;
 
@@ -184,26 +185,28 @@ impl<'c, 'a> Deob<'c, 'a> {
 
     fn remove_null_pushes(&mut self) {
         let mut offsets = self.code().important_offsets(true);
-        let mut i: i64 = 1;
-        while (i as usize) < self.code().len() {
-            let u = i as usize;
-            let (ins1, ins2) = (self.code().ins[u - 1].clone(), self.code().ins[u].clone());
+        let mut i: usize = 1;
+        while i < self.code().len() {
+            let (ins1, ins2) = (self.code().ins[i - 1].clone(), self.code().ins[i].clone());
             if is_pop(&ins2) && !offsets.contains(&ins2.addr) && simple_push(&ins1) {
-                self.code_mut().remove_instruction(u - 1);
-                self.code_mut().remove_instruction(u - 1);
-                i -= 2;
+                self.code_mut().remove_instruction(i - 1);
+                self.code_mut().remove_instruction(i - 1);
+                i = (i - 1).max(1);
                 offsets = self.code().important_offsets(true);
-            } else if u >= 2 {
-                let ins0 = self.code().ins[u - 2].clone();
+            } else if i >= 2 {
+                let ins0 = self.code().ins[i - 2].clone();
                 if is_pop(&ins2) && ins1.code == 0x96 && !offsets.contains(&ins2.addr) && !offsets.contains(&ins1.addr) && simple_push(&ins0) {
                     for _ in 0..3 {
-                        self.code_mut().remove_instruction(u - 2);
+                        self.code_mut().remove_instruction(i - 2);
                     }
-                    i -= 3;
+                    i = (i - 2).max(1);
                     offsets = self.code().important_offsets(true);
+                } else {
+                    i += 1;
                 }
+            } else {
+                i += 1;
             }
-            i += 1;
         }
     }
 
@@ -820,14 +823,116 @@ fn store(abc: &mut Abc, bi: usize, code: &Code, extras: Extras) {
     c.ints.extend(extras.ints);
     c.doubles.extend(extras.doubles);
     c.strings.extend(extras.strings);
-    let mut bytes = Vec::new();
-    for x in &code.ins {
-        let (c, name) = if x.name == "deobfuscatepop" { (op::POP, "pop") } else { (x.code, x.name) };
-        bytes.extend(crate::abc::asm::encode(&crate::abc::opcodes::Instruction { offset: x.addr as usize, len: x.len as usize, code: c, name, kinds: x.kinds, operands: x.ops.clone() }));
-    }
+    let (bytes, exceptions) = encode_body(code);
     let body = &mut abc.bodies[bi];
     body.code = bytes;
-    body.exceptions = code.exceptions.clone();
+    body.exceptions = exceptions;
+}
+
+/// Re-encodes `code` from offset 0, relocating every branch target, switch case and exception
+/// boundary to the instruction it pointed at. An instruction whose encoded length differs from its
+/// decoded length shifts everything after it: a non-minimal `pushshort -1` (6 bytes) re-encodes to
+/// 4 bytes, so the offsets after it must move with their instructions instead of being copied.
+fn encode_body(code: &Code) -> (Vec<u8>, Vec<Exception>) {
+    let enc = |x: &Ins, ops: Vec<i64>| -> Vec<u8> {
+        let (c, name) = if x.name == "deobfuscatepop" { (op::POP, "pop") } else { (x.code, x.name) };
+        crate::abc::asm::encode(&crate::abc::opcodes::Instruction { offset: x.addr as usize, len: x.len as usize, code: c, name, kinds: x.kinds, operands: ops })
+    };
+    // `new_addrs[i]` is where instruction `i` starts once the ones before it are re-encoded.
+    let mut new_addrs: Vec<i64> = Vec::with_capacity(code.ins.len() + 1);
+    new_addrs.push(0);
+    let mut bytes = Vec::new();
+    let mut changed = false;
+    for (i, x) in code.ins.iter().enumerate() {
+        let b = enc(x, x.ops.clone());
+        let len = b.len() as i64;
+        bytes.extend_from_slice(&b);
+        new_addrs.push(new_addrs[i] + len);
+        if len != x.len || new_addrs[i] != x.addr {
+            changed = true;
+        }
+    }
+    let mut exceptions = code.exceptions.clone();
+    if !changed {
+        return (bytes, exceptions);
+    }
+    let end_old = code.end_offset();
+    let end_new = new_addrs[code.ins.len()];
+    // An address in the decoded code's space, moved to its place in the re-encoded code.
+    // Check out-of-range targets before `adr2pos_nearest` so negative targets never clamp to 0.
+    let remap = |old: i64| -> i64 {
+        if old < 0 {
+            old
+        } else if old > end_old {
+            end_new + (old - end_old)
+        } else if let Some(p) = code.adr2pos(old) {
+            new_addrs[p]
+        } else if let Some(p) = code.adr2pos_nearest(old) {
+            new_addrs[p]
+        } else {
+            end_new + (old - end_old)
+        }
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(end_new as usize);
+    for (i, x) in code.ins.iter().enumerate() {
+        let at = x.addr;
+        let start = new_addrs[i];
+        let mut ops = x.ops.clone();
+        for (k, kind) in x.kinds.iter().enumerate() {
+            match kind {
+                // Relative to the end of the instruction.
+                Operand::Offset => {
+                    if let Some(o) = ops.get(k).copied() {
+                        ops[k] = remap(at + x.len + o) - new_addrs[i + 1];
+                    }
+                }
+                // Relative to the start of the instruction.
+                Operand::CaseBaseoffset => {
+                    if let Some(o) = ops.get(k).copied() {
+                        ops[k] = remap(at + o) - start;
+                    }
+                }
+                Operand::OptCaseOffsets => {
+                    for j in k + 1..ops.len() {
+                        let moved_to = remap(at + ops[j]);
+                        ops[j] = moved_to - start;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.extend_from_slice(&enc(x, ops));
+    }
+    for e in &mut exceptions {
+        e.start = remap(e.start as i64).max(0) as usize;
+        e.end = remap(e.end as i64).max(0) as usize;
+        e.target = remap(e.target as i64).max(0) as usize;
+    }
+    (out, exceptions)
+}
+
+/// Whether any branch or switch target in `code` is outside the body or does not land on an
+/// instruction boundary, or whether an exception table start/handler does not land on an
+/// instruction or its end is outside the body (`end == code.len()` is legal). Unreachable bad
+/// targets are already validated against raw offsets by disassembly (`overlap_error`); this
+/// check covers damage introduced or left visible on `Code`.
+fn has_damaged_targets(code: &Code) -> bool {
+    let end = code.end_offset();
+    let on_instruction = |t: i64| t >= 0 && t < end && code.adr2pos(t).is_some();
+    let on_end = |t: i64| t >= 0 && t <= end && code.adr2pos(t).is_some();
+    let branch_damaged = code.ins.iter().any(|ins| {
+        ins.is_branch()
+            && ins
+                .offsets()
+                .into_iter()
+                .any(|t| t < 0 || t > end || code.adr2pos(t).is_none())
+    });
+    branch_damaged
+        || code.exceptions.iter().any(|e| {
+            !on_instruction(e.start as i64)
+                || !on_end(e.end as i64)
+                || !on_instruction(e.target as i64)
+        })
 }
 
 /// `MethodBody.removeTraps`, the permanent form: rewrites the body in place. False when a pass
@@ -837,17 +942,111 @@ pub fn remove_traps(abc: &mut Abc, method: usize, is_static: bool, script_index:
     let r = {
         let ctx = Ctx::new(abc, super::ctx::Config::default());
         let body = &abc.bodies[bi];
-        run(&ctx, body, Code::new(abc, body), method, is_static, script_index, class_index)
+        let (code, decode_damaged) = super::code::disassemble_code(abc, body);
+        if decode_damaged || has_damaged_targets(&code) {
+            return false;
+        }
+        run(&ctx, body, code, method, is_static, script_index, class_index)
     };
     let Some((code, extras)) = r else { return false };
     store(abc, bi, &code, extras);
     true
 }
 
+/// Batch version of [`remove_traps`] that constructs [`Ctx`] once per wave instead of once per
+/// method, avoiding O(methods * classes) overhead on large ABCs. When `fix_jumps` is true, repairs
+/// jump offsets on each body before trap removal; methods whose pass fails are left untouched.
+pub(crate) fn remove_traps_batch(
+    abc: &mut Abc,
+    targets: &[(usize, bool, i32, i32)],
+    fix_jumps: bool,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let mut ready = Vec::new();
+    let mut with_extras = Vec::new();
+    {
+        let ctx = Ctx::new(abc, super::ctx::Config::default());
+        for &(method, is_static, script_index, class_index) in targets {
+            let Some(bi) = abc.body_of.get(method).copied().flatten() else {
+                continue;
+            };
+            let Some(body) = abc.bodies.get(bi) else {
+                continue;
+            };
+            let (mut code, decode_error, overlap_error) = super::code::disassemble_code_parts(abc, body);
+            if decode_error {
+                continue;
+            }
+            let damaged_targets = overlap_error || has_damaged_targets(&code);
+            if damaged_targets && !fix_jumps {
+                continue;
+            }
+            if fix_jumps {
+                code.fix_jumps();
+            }
+            if has_damaged_targets(&code) {
+                continue;
+            }
+            // A damaged body may only be rewritten when trap removal changed something; a
+            // `fix_jumps`-only rewrite would alter the original bytes with nothing to show for it.
+            let repair_only = damaged_targets.then(|| encode_body(&code).0);
+            if let Some((cleaned, extras)) = run(&ctx, body, code, method, is_static, script_index, class_index) {
+                if repair_only.is_some_and(|before| encode_body(&cleaned).0 == before) {
+                    continue;
+                }
+                if extras.ints.is_empty() && extras.doubles.is_empty() && extras.strings.is_empty() {
+                    ready.push((bi, cleaned));
+                } else {
+                    with_extras.push((method, is_static, script_index, class_index));
+                }
+            }
+        }
+    }
+    for (bi, cleaned) in ready {
+        store(abc, bi, &cleaned, Extras::default());
+    }
+    for (method, is_static, script_index, class_index) in with_extras {
+        let Some(bi) = abc.body_of.get(method).copied().flatten() else {
+            continue;
+        };
+        let r = {
+            let ctx = Ctx::new(abc, super::ctx::Config::default());
+            let body = &abc.bodies[bi];
+            let (mut code, decode_error, overlap_error) = super::code::disassemble_code_parts(abc, body);
+            if decode_error {
+                continue;
+            }
+            let damaged_targets = overlap_error || has_damaged_targets(&code);
+            if damaged_targets && !fix_jumps {
+                continue;
+            }
+            if fix_jumps {
+                code.fix_jumps();
+            }
+            if has_damaged_targets(&code) {
+                continue;
+            }
+            let repair_only = damaged_targets.then(|| encode_body(&code).0);
+            run(&ctx, body, code, method, is_static, script_index, class_index)
+                .filter(|(cleaned, _)| {
+                    !repair_only.is_some_and(|before| encode_body(cleaned).0 == before)
+                })
+        };
+        if let Some((cleaned, extras)) = r {
+            store(abc, bi, &cleaned, extras);
+        }
+    }
+}
+
 /// Optional group-parts pass on a stored body; false when it fails, leaving the body as it was.
 pub fn group_parts_in_place(abc: &mut Abc, method: usize) -> bool {
     let Some(bi) = abc.body_of.get(method).copied().flatten() else { return false };
-    let mut code = Code::new(abc, &abc.bodies[bi]);
+    let (mut code, decode_damaged) = super::code::disassemble_code(abc, &abc.bodies[bi]);
+    if decode_damaged || has_damaged_targets(&code) {
+        return false;
+    }
     let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| group_parts(&mut code).is_some())).unwrap_or(false);
     if ok {
         store(abc, bi, &code, Extras::default());
@@ -858,7 +1057,10 @@ pub fn group_parts_in_place(abc: &mut Abc, method: usize) -> bool {
 /// `AVM2DeobfuscatorJumps` alone on a stored body.
 pub fn jumps_in_place(abc: &mut Abc, method: usize) {
     let Some(bi) = abc.body_of.get(method).copied().flatten() else { return };
-    let mut code = Code::new(abc, &abc.bodies[bi]);
+    let (mut code, decode_damaged) = super::code::disassemble_code(abc, &abc.bodies[bi]);
+    if decode_damaged || has_damaged_targets(&code) {
+        return;
+    }
     jumps(&mut code);
     store(abc, bi, &code, Extras::default());
 }
@@ -866,7 +1068,10 @@ pub fn jumps_in_place(abc: &mut Abc, method: usize) {
 /// `MethodBody.removeDeadCode`.
 pub fn remove_dead_code(abc: &mut Abc, method: usize) {
     let Some(bi) = abc.body_of.get(method).copied().flatten() else { return };
-    let mut code = Code::new(abc, &abc.bodies[bi]);
+    let (mut code, decode_damaged) = super::code::disassemble_code(abc, &abc.bodies[bi]);
+    if decode_damaged || has_damaged_targets(&code) {
+        return;
+    }
     code.remove_dead_code();
     store(abc, bi, &code, Extras::default());
 }
@@ -874,7 +1079,10 @@ pub fn remove_dead_code(abc: &mut Abc, method: usize) {
 /// `removeLabelsAndDebugLine` on a stored body.
 pub fn remove_labels_and_debug_line(abc: &mut Abc, method: usize) {
     let Some(bi) = abc.body_of.get(method).copied().flatten() else { return };
-    let mut code = Code::new(abc, &abc.bodies[bi]);
+    let (mut code, decode_damaged) = super::code::disassemble_code(abc, &abc.bodies[bi]);
+    if decode_damaged || has_damaged_targets(&code) {
+        return;
+    }
     code.remove_labels_and_debug_line();
     store(abc, bi, &code, Extras::default());
 }
@@ -934,5 +1142,393 @@ pub fn remove_dead_code_all(abc: &mut Abc) {
     for bi in 0..abc.bodies.len() {
         let m = abc.bodies[bi].method;
         remove_dead_code(abc, m);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abc::{Abc, Constants, MethodBody, MethodInfo};
+
+    fn minimal_abc(code: Vec<u8>) -> Abc {
+        Abc {
+            minor: 16,
+            major: 46,
+            constants: Constants::default(),
+            methods: vec![MethodInfo {
+                param_types: Vec::new(),
+                return_type: 0,
+                name: 0,
+                flags: 0,
+                optional: Vec::new(),
+                param_names: Vec::new(),
+            }],
+            metadata: Vec::new(),
+            instances: Vec::new(),
+            classes: Vec::new(),
+            scripts: Vec::new(),
+            bodies: vec![MethodBody {
+                method: 0,
+                max_stack: 4,
+                max_regs: 1,
+                init_scope_depth: 0,
+                max_scope_depth: 1,
+                code,
+                exceptions: Vec::new(),
+                traits: Vec::new(),
+            }],
+            body_of: vec![Some(0)],
+        }
+    }
+
+    #[test]
+    fn remove_null_pushes_at_index_zero_does_not_underflow() {
+        // pushtrue (0x26), pop (0x29), returnvoid (0x47)
+        let mut abc = minimal_abc(vec![0x26, 0x29, 0x47]);
+        assert!(remove_traps(&mut abc, 0, true, 0, -1));
+        assert_eq!(abc.bodies[0].code, vec![0x47]);
+
+        // pushtrue (0x26), not (0x96), pop (0x29), returnvoid (0x47)
+        let mut abc_not = minimal_abc(vec![0x26, 0x96, 0x29, 0x47]);
+        assert!(remove_traps(&mut abc_not, 0, true, 0, -1));
+        assert_eq!(abc_not.bodies[0].code, vec![0x47]);
+
+        // nested: pushtrue, pushtrue, pop, pop, returnvoid
+        let mut abc_nested = minimal_abc(vec![0x26, 0x26, 0x29, 0x29, 0x47]);
+        assert!(remove_traps(&mut abc_nested, 0, true, 0, -1));
+        assert_eq!(abc_nested.bodies[0].code, vec![0x47]);
+    }
+
+    /// One method and one body per byte string, so a batch can visit several bodies.
+    fn abc_with_bodies(codes: Vec<Vec<u8>>) -> Abc {
+        let methods: Vec<MethodInfo> = (0..codes.len())
+            .map(|_| MethodInfo { param_types: Vec::new(), return_type: 0, name: 0, flags: 0, optional: Vec::new(), param_names: Vec::new() })
+            .collect();
+        let bodies: Vec<MethodBody> = codes
+            .iter()
+            .enumerate()
+            .map(|(method, code)| MethodBody { method, max_stack: 4, max_regs: 2, init_scope_depth: 0, max_scope_depth: 1, code: code.clone(), exceptions: Vec::new(), traits: Vec::new() })
+            .collect();
+        Abc {
+            minor: 16,
+            major: 46,
+            constants: Constants::default(),
+            methods,
+            metadata: Vec::new(),
+            instances: Vec::new(),
+            classes: Vec::new(),
+            scripts: Vec::new(),
+            bodies,
+            body_of: (0..codes.len()).map(Some).collect(),
+        }
+    }
+
+    #[test]
+    fn damaged_bodies_are_left_byte_identical() {
+        // `0x00` is not in the opcode table and `0x24` (pushbyte) is missing its operand, so all
+        // three bodies are damaged: no pass may rewrite them with the disassembler's nop fill.
+        // (`0xfe`/`0x01` would *not* work here: this table defines `verifyop` and `bkpt`, so that
+        // pair decodes cleanly.)
+        let mut abc = abc_with_bodies(vec![vec![0x00, 0x01], vec![0x00, 0x02], vec![0x24]]);
+        assert!(!remove_traps(&mut abc, 0, true, 0, -1));
+        assert_eq!(abc.bodies[0].code, vec![0x00, 0x01]);
+
+        remove_traps_batch(&mut abc, &[(0, true, 0, -1), (1, true, 0, -1), (2, true, 0, -1)], true);
+        assert_eq!(abc.bodies[0].code, vec![0x00, 0x01]);
+        assert_eq!(abc.bodies[1].code, vec![0x00, 0x02]);
+        assert_eq!(abc.bodies[2].code, vec![0x24]);
+        assert_ne!(abc.bodies[0].code, abc.bodies[1].code);
+
+        assert!(!group_parts_in_place(&mut abc, 1));
+        jumps_in_place(&mut abc, 0);
+        remove_dead_code(&mut abc, 1);
+        remove_labels_and_debug_line(&mut abc, 2);
+        assert_eq!(abc.bodies[0].code, vec![0x00, 0x01]);
+        assert_eq!(abc.bodies[1].code, vec![0x00, 0x02]);
+        assert_eq!(abc.bodies[2].code, vec![0x24]);
+    }
+
+    #[test]
+    fn pushshort_minus_one_encodes_minimally() {
+        let ins = crate::abc::opcodes::Instruction {
+            offset: 0,
+            len: 6,
+            code: 0x25,
+            name: "pushshort",
+            kinds: &[crate::abc::opcodes::Operand::OptS16],
+            operands: vec![-1],
+        };
+        let bytes = crate::abc::asm::encode(&ins);
+        assert_eq!(bytes, vec![0x25, 0xff, 0xff, 0x03]);
+
+        let mut ops = Vec::new();
+        let (def, len) = crate::abc::opcodes::decode_instruction_at(&bytes, 0, &mut ops).expect("pushshort decodes");
+        assert_eq!((def.code, len), (0x25, 4));
+        assert_eq!(ops, vec![-1]);
+
+        // The 6-byte form the old encoder wrote decodes to the same operand; re-encoding it
+        // shorter keeps the value.
+        let mut wide = Vec::new();
+        let (_, len) = crate::abc::opcodes::decode_instruction_at(&[0x25, 0xff, 0xff, 0xff, 0xff, 0x0f], 0, &mut wide).expect("pushshort decodes");
+        assert_eq!(len, 6);
+        assert_eq!(wide, vec![-1]);
+    }
+
+    /// A body with a non-minimal `pushshort -1` (6 bytes), a forward `iftrue`, a `lookupswitch`
+    /// whose cases include a backward target at offset 0 (so its relative offset changes when the
+    /// pushshort shrinks) and one exception entry.
+    fn relocation_abc() -> Abc {
+        let code = vec![
+            0x25, 0xff, 0xff, 0xff, 0xff, 0x0f, // 0: pushshort -1, non-minimal (6 bytes)
+            0x24, 0x07, // 6: pushbyte 7
+            0x11, 0x0d, 0x00, 0x00, // 8: iftrue +13 -> 25
+            0x24, 0x2a, // 12: pushbyte 42
+            0x1b, 0x0b, 0x00, 0x00, 0x01, 0x0d, 0x00, 0x00, 0xf2, 0xff, 0xff, // 14: lookupswitch, default -> 25, cases -> 27 and 0
+            0x24, 0x05, // 25: pushbyte 5
+            0x48, // 27: returnvalue
+        ];
+        let mut abc = abc_with_bodies(vec![code]);
+        abc.bodies[0].exceptions = vec![Exception { start: 8, end: 25, target: 12, type_name: 0, var_name: 0 }];
+        abc
+    }
+
+    #[test]
+    fn store_relocates_targets_when_an_instruction_shrinks() {
+        let mut abc = relocation_abc();
+        // Label/debug-line stripping re-encodes the body and drops no instruction, so every offset
+        // here is predictable.
+        remove_labels_and_debug_line(&mut abc, 0);
+        assert_eq!(
+            abc.bodies[0].code,
+            vec![
+                0x25, 0xff, 0xff, 0x03, // 0: pushshort -1 (4 bytes)
+                0x24, 0x07, // 4: pushbyte 7
+                0x11, 0x0d, 0x00, 0x00, // 6: iftrue +13 -> 23
+                0x24, 0x2a, // 10: pushbyte 42
+                0x1b, 0x0b, 0x00, 0x00, 0x01, 0x0d, 0x00, 0x00, 0xf4, 0xff, 0xff, // 12: lookupswitch, default -> 23, cases -> 25 and 0
+                0x24, 0x05, // 23: pushbyte 5
+                0x48, // 25: returnvalue
+            ]
+        );
+        let e = &abc.bodies[0].exceptions[0];
+        assert_eq!((e.start, e.end, e.target), (6, 23, 10));
+    }
+
+    #[test]
+    fn trap_removal_leaves_every_target_on_an_instruction_boundary() {
+        let mut abc = relocation_abc();
+        let before = abc.bodies[0].code.clone();
+        remove_traps_batch(&mut abc, &[(0, true, 0, -1)], true);
+        let stored = abc.bodies[0].code.clone();
+        let changed = stored != before;
+
+        let handlers: Vec<usize> = abc.bodies[0].exceptions.iter().map(|e| e.target).collect();
+        let d = crate::abc::opcodes::disassemble_checked_raw(&stored, &handlers, crate::abc::opcodes::Dialect::of(abc.major, abc.minor));
+        assert!(!d.has_failures, "the stored body must decode without failures");
+        let mut starts: Vec<usize> = d.items.iter().filter_map(|i| i.as_instruction().map(|x| x.offset)).collect();
+        starts.push(stored.len());
+        for item in &d.items {
+            let Some(x) = item.as_instruction() else { continue };
+            for t in x.targets() {
+                assert!(starts.contains(&t), "branch target {t:#x} is not an instruction boundary in {stored:02x?}");
+            }
+            // Anything `store` wrote is re-encoded, so a surviving pushshort is the 4-byte form.
+            if changed && x.code == 0x25 {
+                assert_eq!(x.len, 4, "stored pushshort must be minimal");
+            }
+        }
+        for e in &abc.bodies[0].exceptions {
+            for v in [e.start, e.end, e.target] {
+                assert!(starts.contains(&v), "exception boundary {v:#x} is not an instruction boundary in {stored:02x?}");
+            }
+        }
+        assert!(stored.len() <= before.len(), "re-encoding must not grow the body");
+    }
+
+    #[test]
+    fn negative_and_mid_instruction_jump_bodies_stay_byte_identical_and_preserve_negative_targets() {
+        // Body 0: non-minimal pushshort -1 (6 bytes) followed by jump to negative target -6
+        // (at addr 6, len 4 -> end 10, offset -16 -> target -6).
+        let neg_jump = vec![
+            0x25, 0xff, 0xff, 0xff, 0xff, 0x0f, // 0: pushshort -1 (6 bytes)
+            0x10, 0xf0, 0xff, 0xff, // 6: jump -16 -> target -6
+            0x47, // 10: returnvoid
+        ];
+        // Body 1: jump past end of code (+100).
+        let past_end = vec![
+            0x25, 0xff, 0xff, 0xff, 0xff, 0x0f, // 0: pushshort -1 (6 bytes)
+            0x10, 0x64, 0x00, 0x00, // 6: jump +100 -> target 110
+            0x47,
+        ];
+        // Body 2: iftrue +1 landing in the middle of pushbyte 1 (at offset 5 inside 4..6).
+        let mid_ins = vec![
+            0x11, 0x01, 0x00, 0x00, // 0: iftrue +1 -> target 5
+            0x24, 0x01, // 4: pushbyte 1
+            0x47, // 6: returnvoid
+        ];
+
+        // Direct `encode_body` check: shrinking pushshort must preserve target -6, never clamp to 0.
+        let abc_direct = abc_with_bodies(vec![neg_jump.clone()]);
+        let (code_direct, _) = super::super::code::disassemble_code(&abc_direct, &abc_direct.bodies[0]);
+        assert_eq!(code_direct.adr2pos_nearest(-6), None);
+        let (reencoded, _) = encode_body(&code_direct);
+        let mut ops = Vec::new();
+        let (def, len) = crate::abc::opcodes::decode_instruction_at(&reencoded, 4, &mut ops).unwrap();
+        assert_eq!(def.code, 0x10);
+        // Instruction is now at offset 4, len 4 (end 8); target must still be -6 => offset -14.
+        assert_eq!(4 + len as i64 + ops[0], -6);
+
+        // In-place deobf entrypoints leave all three damaged bodies byte-identical.
+        let mut abc = abc_with_bodies(vec![neg_jump.clone(), past_end.clone(), mid_ins.clone()]);
+        for m in 0..3 {
+            assert!(!remove_traps(&mut abc, m, true, 0, -1), "method {m}");
+            assert!(!group_parts_in_place(&mut abc, m), "method {m}");
+            jumps_in_place(&mut abc, m);
+            remove_dead_code(&mut abc, m);
+            remove_labels_and_debug_line(&mut abc, m);
+        }
+        remove_traps_batch(&mut abc, &[(0, true, 0, -1), (1, true, 0, -1), (2, true, 0, -1)], false);
+        assert_eq!(abc.bodies[0].code, neg_jump);
+        assert_eq!(abc.bodies[1].code, past_end);
+        assert_eq!(abc.bodies[2].code, mid_ins);
+    }
+
+    #[test]
+    fn unreachable_damaged_targets_keep_evidence_and_stay_byte_identical() {
+        // Body 0: unreachable iftrue +1 lands mid-instruction inside the following pushbyte.
+        let unreachable_mid = vec![
+            0x47, // 0: returnvoid (reachable)
+            0x11, 0x01, 0x00, 0x00, // 1: unreachable iftrue +1 -> 6 (mid pushbyte)
+            0x24, 0x01, // 5: pushbyte 1
+            0x47, // 7: returnvoid
+        ];
+        // Body 1: unreachable jump to a negative target (-16 from end 5 -> -11).
+        let unreachable_neg = vec![0x47, 0x10, 0xf0, 0xff, 0xff, 0x47];
+        // Body 2: unreachable iftrue past the end (+100 -> 105).
+        let unreachable_oob = vec![0x47, 0x11, 0x64, 0x00, 0x00, 0x47];
+        // Body 3: a legal nested unreachable branch graph must not be flagged as damaged.
+        // 0: returnvoid; 1: iftrue -> 5; 5: iftrue -> 9; 9: returnvoid.
+        let legal_nested = vec![
+            0x47,
+            0x11, 0x00, 0x00, 0x00,
+            0x11, 0x00, 0x00, 0x00,
+            0x47,
+        ];
+        // Body 4: legal unreachable branch targeting an unreachable instruction and the code end.
+        let legal_end = vec![0x47, 0x11, 0x00, 0x00, 0x00, 0x47];
+
+        let broken = [unreachable_mid.clone(), unreachable_neg.clone(), unreachable_oob.clone()];
+        for m in 0..broken.len() {
+            let one = abc_with_bodies(vec![broken[m].clone()]);
+            let (code, decode_damaged) = super::super::code::disassemble_code(&one, &one.bodies[0]);
+            assert!(decode_damaged, "body {m} must surface raw unreachable target damage");
+            assert!(has_damaged_targets(&code), "body {m} keeps the damaged target for checks");
+        }
+
+        let mut abc = abc_with_bodies(vec![
+            unreachable_mid.clone(),
+            unreachable_neg.clone(),
+            unreachable_oob.clone(),
+            legal_nested.clone(),
+            legal_end.clone(),
+        ]);
+        for m in 0..3 {
+            assert!(!remove_traps(&mut abc, m, true, 0, -1), "method {m}");
+            assert!(!group_parts_in_place(&mut abc, m), "method {m}");
+            jumps_in_place(&mut abc, m);
+            remove_dead_code(&mut abc, m);
+            remove_labels_and_debug_line(&mut abc, m);
+        }
+        remove_traps_batch(&mut abc, &[(0, true, 0, -1), (1, true, 0, -1), (2, true, 0, -1)], false);
+        assert_eq!(abc.bodies[0].code, unreachable_mid);
+        assert_eq!(abc.bodies[1].code, unreachable_neg);
+        assert_eq!(abc.bodies[2].code, unreachable_oob);
+
+        // Legal unreachable branches decode without damage and `remove_traps` may rewrite them.
+        for m in 3..5 {
+            let one = abc_with_bodies(vec![abc.bodies[m].code.clone()]);
+            let (_, decode_damaged) = super::super::code::disassemble_code(&one, &one.bodies[0]);
+            assert!(!decode_damaged, "legal unreachable body {m} must not be flagged");
+        }
+        assert!(remove_traps(&mut abc, 3, true, 0, -1), "legal nested body converts");
+        assert!(remove_traps(&mut abc, 4, true, 0, -1), "legal end-target body converts");
+    }
+
+    fn exception_snapshot(abc: &Abc, method: usize) -> Vec<(usize, usize, usize, usize, usize)> {
+        let bi = abc.body_of[method].unwrap();
+        abc.bodies[bi].exceptions.iter().map(|e| (e.start, e.end, e.target, e.type_name, e.var_name)).collect()
+    }
+
+    #[test]
+    fn damaged_exception_tables_stay_byte_identical_across_in_place_passes() {
+        // 0: pushbyte 1 (0..2), 2: label, 3: returnvoid, end = 4.
+        let code = vec![0x24, 0x01, 0x09, 0x47];
+        let exceptions = [
+            // The protected range starts inside the pushbyte operand.
+            vec![Exception { start: 1, end: 4, target: 0, type_name: 0, var_name: 0 }],
+            // end past the code end.
+            vec![Exception { start: 0, end: 5, target: 0, type_name: 0, var_name: 0 }],
+            // handler past the code end.
+            vec![Exception { start: 0, end: 4, target: 5, type_name: 0, var_name: 0 }],
+            // handler equal to the code end does not name an instruction.
+            vec![Exception { start: 0, end: 4, target: 4, type_name: 0, var_name: 0 }],
+        ];
+        let mut abc = abc_with_bodies(vec![code.clone(); exceptions.len()]);
+        let mut expected = Vec::new();
+        for (m, ex) in exceptions.into_iter().enumerate() {
+            abc.bodies[m].exceptions = ex;
+            let before = exception_snapshot(&abc, m);
+            let (decoded, _) = super::super::code::disassemble_code(&abc, &abc.bodies[m]);
+            assert!(has_damaged_targets(&decoded), "method {m} must be flagged from its exception table");
+            expected.push(before);
+        }
+        for m in 0..abc.bodies.len() {
+            assert!(!remove_traps(&mut abc, m, true, 0, -1), "method {m}");
+            assert!(!group_parts_in_place(&mut abc, m), "method {m}");
+            jumps_in_place(&mut abc, m);
+            remove_dead_code(&mut abc, m);
+            remove_labels_and_debug_line(&mut abc, m);
+            assert_eq!(abc.bodies[m].code, code, "method {m} code changed");
+            assert_eq!(exception_snapshot(&abc, m), expected[m], "method {m} exception table changed");
+        }
+        let targets: Vec<(usize, bool, i32, i32)> = (0..abc.bodies.len()).map(|m| (m, true, 0, -1)).collect();
+        remove_traps_batch(&mut abc, &targets, false);
+        remove_traps_batch(&mut abc, &targets, true);
+        for m in 0..abc.bodies.len() {
+            assert_eq!(abc.bodies[m].code, code, "batch method {m} code changed");
+            assert_eq!(exception_snapshot(&abc, m), expected[m], "batch method {m} exception table changed");
+        }
+    }
+
+    #[test]
+    fn legal_exception_end_at_code_len_is_preserved_and_passes_run() {
+        // 0: label, 1: returnvoid; protected range spans the whole body.
+        let mut abc = abc_with_bodies(vec![vec![0x09, 0x47]]);
+        abc.bodies[0].exceptions = vec![Exception { start: 0, end: 2, target: 1, type_name: 0, var_name: 0 }];
+        let (decoded, _) = super::super::code::disassemble_code(&abc, &abc.bodies[0]);
+        assert!(!has_damaged_targets(&decoded), "legal end == code.len() must be accepted");
+        remove_labels_and_debug_line(&mut abc, 0);
+        assert_eq!(abc.bodies[0].code, vec![0x47]);
+        let e = &abc.bodies[0].exceptions[0];
+        assert_eq!((e.start, e.end, e.target), (0, 1, 0), "end shifts from the old code end to the new code end");
+
+        // Trap removal also runs on a legal body whose protected range ends at code.len().
+        let trap_code = vec![0x26, 0x29, 0x47];
+        let trap_ex = vec![Exception { start: 0, end: 3, target: 2, type_name: 0, var_name: 0 }];
+        let mut abc_trap = abc_with_bodies(vec![trap_code.clone()]);
+        abc_trap.bodies[0].exceptions = trap_ex.clone();
+        let (decoded, _) = super::super::code::disassemble_code(&abc_trap, &abc_trap.bodies[0]);
+        assert!(!has_damaged_targets(&decoded), "legal trap body must not be flagged");
+        assert!(remove_traps(&mut abc_trap, 0, true, 0, -1));
+        assert_eq!(abc_trap.bodies[0].code, vec![0x47]);
+        let e = &abc_trap.bodies[0].exceptions[0];
+        assert_eq!((e.start, e.end, e.target), (0, 1, 0));
+
+        let mut abc_batch = abc_with_bodies(vec![trap_code]);
+        abc_batch.bodies[0].exceptions = trap_ex;
+        remove_traps_batch(&mut abc_batch, &[(0, true, 0, -1)], true);
+        assert_eq!(abc_batch.bodies[0].code, vec![0x47]);
+        let e = &abc_batch.bodies[0].exceptions[0];
+        assert_eq!((e.start, e.end, e.target), (0, 1, 0));
     }
 }

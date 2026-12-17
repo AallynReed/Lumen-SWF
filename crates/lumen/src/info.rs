@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::io::Reader;
 use crate::tags::{code::*, Tag};
 use crate::types::{Rect, Rgba};
@@ -84,21 +84,19 @@ pub fn sound_format(f: u32) -> &'static str {
 const SOUND_RATES: [u32; 4] = [5512, 11025, 22050, 44100];
 
 fn id_name_list(r: &mut Reader, out: &mut Out, label: &str) -> Result<()> {
-    let n = r.u16()?;
-    out.f("Count", n);
-    for _ in 0..n {
-        let id = r.u16()?;
-        let name = r.string()?;
-        out.f(label, format!("{id}: {name}"));
+    let entries = meta::id_name_list(r)?;
+    out.f("Count", entries.len());
+    for entry in entries {
+        out.f(label, format!("{}: {}", entry.id, entry.name));
     }
     Ok(())
 }
 
 fn fields(tag: &Tag, r: &mut Reader, out: &mut Out) -> Result<()> {
     match tag.code {
-        SET_BACKGROUND_COLOR => out.f("Color", Rgba::read_rgb(r)?.hex()),
+        SET_BACKGROUND_COLOR => out.f("Color", meta::background_color(r)?.hex()),
         FILE_ATTRIBUTES => {
-            let v = r.u32()?;
+            let v = meta::file_attributes(r)?;
             out.flags(
                 "Flags",
                 v,
@@ -122,36 +120,38 @@ fn fields(tag: &Tag, r: &mut Reader, out: &mut Out) -> Result<()> {
         EXPORT_ASSETS => id_name_list(r, out, "Export")?,
         SYMBOL_CLASS => id_name_list(r, out, "Symbol")?,
         IMPORT_ASSETS | IMPORT_ASSETS2 => {
-            out.f("URL", r.string()?);
-            if tag.code == IMPORT_ASSETS2 {
-                r.skip(2)?;
+            let (url, entries) = meta::import_assets(r, tag.code)?;
+            out.f("URL", url);
+            out.f("Count", entries.len());
+            for entry in entries {
+                out.f("Import", format!("{}: {}", entry.id, entry.name));
             }
-            id_name_list(r, out, "Import")?;
         }
-        METADATA => out.f("XML", r.string()?),
+        METADATA => out.f("XML", meta::metadata(r)?),
         SCRIPT_LIMITS => {
-            out.f("Max recursion depth", r.u16()?);
-            out.f("Script timeout (s)", r.u16()?);
+            let (max_recursion, timeout) = meta::script_limits(r)?;
+            out.f("Max recursion depth", max_recursion);
+            out.f("Script timeout (s)", timeout);
         }
         PRODUCT_INFO => {
-            out.f("Product ID", r.u32()?);
-            out.f("Edition", r.u32()?);
-            out.f("Version", format!("{}.{}", r.u8()?, r.u8()?));
-            let build = r.u32()? as u64 | ((r.u32()? as u64) << 32);
+            let (product, edition, major, minor, build, date) = meta::product_info(r)?;
+            out.f("Product ID", product);
+            out.f("Edition", edition);
+            out.f("Version", format!("{major}.{minor}"));
             out.f("Build", build);
-            let date = r.u32()? as u64 | ((r.u32()? as u64) << 32);
             out.f("Compile date (ms since epoch)", date);
         }
         PROTECT | ENABLE_DEBUGGER => {
-            if !r.is_empty() {
-                out.f("Password hash", r.string()?);
+            if let Some(hash) = meta::protect_hash(r)? {
+                out.f("Password hash", hash);
             }
         }
         ENABLE_DEBUGGER2 => {
-            r.skip(2)?;
-            out.f("Password hash", r.string()?);
+            if let Some(hash) = meta::debugger2_hash(r)? {
+                out.f("Password hash", hash);
+            }
         }
-        DEBUG_ID => out.f("UUID", r.rest().iter().map(|b| format!("{b:02x}")).collect::<String>()),
+        DEBUG_ID => out.f("UUID", meta::debug_id(r.rest())),
         DEFINE_BINARY_DATA => {
             out.f("Character ID", r.u16()?);
             r.skip(4)?;
@@ -351,20 +351,18 @@ fn fields(tag: &Tag, r: &mut Reader, out: &mut Out) -> Result<()> {
             out.f("Tab index", r.u16()?);
         }
         DEFINE_SCENE_AND_FRAME_LABEL_DATA => {
-            let scenes = r.encoded_u32()?;
-            for _ in 0..scenes {
-                let off = r.encoded_u32()?;
-                out.f("Scene", format!("frame {}: {}", off + 1, r.string()?));
+            let (scenes, labels) = meta::scene_and_frame_labels(r)?;
+            // Stored offsets/frames are zero-based `u32`; widen before adding one so the
+            // display value never overflows at `u32::MAX`.
+            for (off, name) in scenes {
+                out.f("Scene", format!("frame {}: {}", u64::from(off) + 1, name));
             }
-            let labels = r.encoded_u32()?;
-            for _ in 0..labels {
-                let frame = r.encoded_u32()?;
-                out.f("Frame label", format!("frame {}: {}", frame + 1, r.string()?));
+            for (frame, name) in labels {
+                out.f("Frame label", format!("frame {}: {}", u64::from(frame) + 1, name));
             }
         }
         ENABLE_TELEMETRY => {
-            r.skip(2)?;
-            out.f("Password protected", r.remaining() >= 32);
+            out.f("Password protected", meta::telemetry_digest(r)?.is_some());
         }
         GFX_EXPORTER_INFO => out.f("Exporter version", format!("0x{:x}", r.u16()?)),
         GFX_DEFINE_EXTERNAL_IMAGE | GFX_DEFINE_EXTERNAL_IMAGE2 | GFX_DEFINE_SUB_IMAGE | GFX_DEFINE_EXTERNAL_SOUND
@@ -396,13 +394,14 @@ fn edit_text(r: &mut Reader, out: &mut Out) -> Result<()> {
         ],
     );
     let has_font = f1 & 0x01 != 0;
+    let has_font_class = f2 & 0x80 != 0;
     if has_font {
         out.f("Font ID", r.u16()?);
     }
-    if f2 & 0x80 != 0 {
+    if has_font_class {
         out.f("Font class", r.string()?);
     }
-    if has_font {
+    if has_font || has_font_class {
         out.f("Font height", r.u16()? as f64 / 20.0);
     }
     if f1 & 0x04 != 0 {
@@ -479,4 +478,391 @@ pub fn character_names(swf: &crate::Swf) -> std::collections::HashMap<u16, Strin
         }
     }
     names
+}
+
+/// Byte-exact structured reads of the SWF-level control/metadata tags that both the info
+/// renderer and the SWF differ need. Only the field layout lives here: each caller keeps its
+/// own presentation (display names vs diff keys), so the tag grammar cannot drift apart
+/// between the two views.
+pub(crate) mod meta {
+    use super::*;
+
+    /// `FILE_ATTRIBUTES` flags word.
+    pub fn file_attributes(r: &mut Reader) -> Result<u32> {
+        r.u32()
+    }
+
+    /// `SCRIPT_LIMITS`: max recursion depth and timeout in seconds.
+    pub fn script_limits(r: &mut Reader) -> Result<(u16, u16)> {
+        Ok((r.u16()?, r.u16()?))
+    }
+
+    /// `METADATA`: the raw XML string. Line endings stay as stored; folding CRLF to LF is a
+    /// presentation choice of the differ.
+    pub fn metadata(r: &mut Reader) -> Result<String> {
+        r.string()
+    }
+
+    /// `SET_BACKGROUND_COLOR` as RGB.
+    pub fn background_color(r: &mut Reader) -> Result<Rgba> {
+        Rgba::read_rgb(r)
+    }
+
+    /// `PROTECT` / `ENABLE_DEBUGGER`: optional password hash.
+    pub fn protect_hash(r: &mut Reader) -> Result<Option<String>> {
+        Ok(if r.is_empty() { None } else { Some(r.string()?) })
+    }
+
+    /// `ENABLE_DEBUGGER2`: two reserved bytes, then the optional password hash.
+    pub fn debugger2_hash(r: &mut Reader) -> Result<Option<String>> {
+        r.skip(2)?;
+        protect_hash(r)
+    }
+
+    /// `ENABLE_TELEMETRY`: two reserved bytes, then an optional fixed 32-byte digest.
+    /// `Some(hex)` (always 64 lowercase hex characters) when the full digest is present, `None`
+    /// when the tag only enables it. A shorter tail is an `Err`, so callers can report truncation
+    /// rather than a shortened digest; bytes after the fixed digest are not part of it.
+    pub fn telemetry_digest(r: &mut Reader) -> Result<Option<String>> {
+        r.skip(2)?;
+        match r.remaining() {
+            0 => Ok(None),
+            n if n >= 32 => Ok(Some(hex(r.bytes(32)?))),
+            _ => Err(Error::Eof),
+        }
+    }
+
+    /// `PRODUCT_INFO`: product id, edition, `(major, minor)` version, build number, and
+    /// compile stamp, both 64-bit values read as low word first.
+    pub fn product_info(r: &mut Reader) -> Result<(u32, u32, u8, u8, u64, u64)> {
+        let product_id = r.u32()?;
+        let edition = r.u32()?;
+        let major = r.u8()?;
+        let minor = r.u8()?;
+        let build = u64::from(r.u32()?) | (u64::from(r.u32()?) << 32);
+        let date = u64::from(r.u32()?) | (u64::from(r.u32()?) << 32);
+        Ok((product_id, edition, major, minor, build, date))
+    }
+
+    /// `DEBUG_ID`: the whole body as hex.
+    pub fn debug_id(body: &[u8]) -> String {
+        hex(body)
+    }
+
+    /// One `id: name` entry of an id/name list tag.
+    pub struct IdName {
+        pub id: u16,
+        pub name: String,
+    }
+
+    /// The `(count, entries)` of `EXPORT_ASSETS` / `SYMBOL_CLASS`.
+    pub fn id_name_list(r: &mut Reader) -> Result<Vec<IdName>> {
+        let count = r.u16()?;
+        // Each entry needs at least its two-byte id, so a count larger than the remaining
+        // payload cannot be satisfied. Cap the initial reservation accordingly; the parsing
+        // loop and error behavior stay identical.
+        let capacity = (count as usize).min(r.remaining() / 2);
+        let mut entries = Vec::with_capacity(capacity);
+        for _ in 0..count {
+            let id = r.u16()?;
+            let name = r.string()?;
+            entries.push(IdName { id, name });
+        }
+        Ok(entries)
+    }
+
+    /// `IMPORT_ASSETS` / `IMPORT_ASSETS2`: the source URL plus its id/name entries.
+    ///
+    /// Standard `ImportAssets2` carries two reserved bytes (`[1, 0]`) between the URL and the
+    /// entry count; Flex/Iggy also emit a digest variant whose second byte is `1`, followed by
+    /// a 20-byte SHA-1 digest before the entry count.
+    pub fn import_assets(r: &mut Reader, tag_code: u16) -> Result<(String, Vec<IdName>)> {
+        let (url, _, entries) = import_assets_with_digest(r, tag_code)?;
+        Ok((url, entries))
+    }
+
+    /// `IMPORT_ASSETS` / `IMPORT_ASSETS2` with optional 20-byte SHA-1 digest (when `hasDigest == 1`).
+    pub fn import_assets_with_digest(
+        r: &mut Reader,
+        tag_code: u16,
+    ) -> Result<(String, Option<[u8; 20]>, Vec<IdName>)> {
+        let url = r.string()?;
+        let mut digest = None;
+        if tag_code == IMPORT_ASSETS2 {
+            let _download_now = r.u8()?;
+            let has_digest = r.u8()?;
+            if has_digest > 1 {
+                return Err(Error::Other(format!("invalid ImportAssets2 hasDigest {has_digest}")));
+            }
+            if has_digest == 1 {
+                let bytes = r.bytes(20)?;
+                let mut sha1 = [0u8; 20];
+                sha1.copy_from_slice(bytes);
+                digest = Some(sha1);
+            }
+        }
+        Ok((url, digest, id_name_list(r)?))
+    }
+
+    /// One named scene or frame label: its zero-based offset or frame number, plus the name.
+    pub type SceneLabel = (u32, String);
+
+    /// `DEFINE_SCENE_AND_FRAME_LABEL_DATA`: zero-based scene offsets and frame numbers with
+    /// their names. Display code adds one; that stays the caller's choice.
+    pub fn scene_and_frame_labels(r: &mut Reader) -> Result<(Vec<SceneLabel>, Vec<SceneLabel>)> {
+        let scene_count = r.encoded_u32()?;
+        let mut scenes = Vec::new();
+        for _ in 0..scene_count {
+            let offset = r.encoded_u32()?;
+            let name = r.string()?;
+            scenes.push((offset, name));
+        }
+        let label_count = r.encoded_u32()?;
+        let mut labels = Vec::new();
+        for _ in 0..label_count {
+            let frame = r.encoded_u32()?;
+            let name = r.string()?;
+            labels.push((frame, name));
+        }
+        Ok((scenes, labels))
+    }
+
+    /// Lowercase hex, two characters per byte, shared by every digest this module emits.
+    pub fn hex(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &byte in bytes {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `EXPORT_ASSETS` / `SYMBOL_CLASS` body: count, then (id, null-terminated name)*.
+    fn id_name_body(entries: &[(u16, &str)]) -> Vec<u8> {
+        let mut body = (entries.len() as u16).to_le_bytes().to_vec();
+        for (id, name) in entries {
+            body.extend(id.to_le_bytes());
+            body.extend_from_slice(name.as_bytes());
+            body.push(0);
+        }
+        body
+    }
+
+    fn value<'a>(fields: &'a [Field], name: &str) -> &'a str {
+        fields
+            .iter()
+            .find(|field| field.name == name)
+            .map_or_else(|| panic!("missing {name}: {fields:?}"), |field| field.value.as_str())
+    }
+
+    fn position(fields: &[Field], name: &str) -> usize {
+        fields
+            .iter()
+            .position(|field| field.name == name)
+            .unwrap_or_else(|| panic!("missing {name}: {fields:?}"))
+    }
+
+    #[test]
+    fn id_name_lists_report_their_count_before_the_entries() {
+        for (code, label) in [(EXPORT_ASSETS, "Export"), (SYMBOL_CLASS, "Symbol")] {
+            let fields = describe(&Tag::new(code, id_name_body(&[(3, "alpha"), (9, "beta")])));
+            assert_eq!(value(&fields, "Count"), "2", "{fields:?}");
+            // The count line precedes the entries, matching the pre-refactor output.
+            let count = position(&fields, "Count");
+            let first = position(&fields, label);
+            assert!(count < first, "Count must precede {label}: {fields:?}");
+            let entries: Vec<&str> = fields
+                .iter()
+                .filter(|field| field.name == label)
+                .map(|field| field.value.as_str())
+                .collect();
+            assert_eq!(entries, ["3: alpha", "9: beta"], "{fields:?}");
+        }
+    }
+
+    #[test]
+    fn import_assets_report_url_then_count_then_entries() {
+        let mut body = b"lib.swf\0".to_vec();
+        body.extend(id_name_body(&[(5, "sym"), (8, "other")]));
+        let fields = describe(&Tag::new(IMPORT_ASSETS, body));
+        assert_eq!(value(&fields, "URL"), "lib.swf", "{fields:?}");
+        assert_eq!(value(&fields, "Count"), "2", "{fields:?}");
+        let url = position(&fields, "URL");
+        let count = position(&fields, "Count");
+        let first = position(&fields, "Import");
+        assert!(url < count && count < first, "{fields:?}");
+        let imports: Vec<&str> = fields
+            .iter()
+            .filter(|field| field.name == "Import")
+            .map(|field| field.value.as_str())
+            .collect();
+        assert_eq!(imports, ["5: sym", "8: other"], "{fields:?}");
+
+        // IMPORT_ASSETS2 carries two reserved bytes (`[1, 0]`) between the URL and the count.
+        let mut body2 = b"lib2.swf\0".to_vec();
+        body2.extend([1, 0]);
+        body2.extend(id_name_body(&[(6, "only")]));
+        let fields2 = describe(&Tag::new(IMPORT_ASSETS2, body2));
+        assert_eq!(value(&fields2, "URL"), "lib2.swf", "{fields2:?}");
+        assert_eq!(value(&fields2, "Count"), "1", "{fields2:?}");
+        assert_eq!(value(&fields2, "Import"), "6: only", "{fields2:?}");
+
+        // Flex/Iggy ImportAssets2 digest variant: `[1, 1]` followed by 20-byte SHA-1 digest.
+        let mut body_digest = b"lib3.swf\0".to_vec();
+        body_digest.extend([1, 1]);
+        body_digest.extend([0xab; 20]);
+        body_digest.extend(id_name_body(&[(11, "hero"), (12, "boss")]));
+        let fields_digest = describe(&Tag::new(IMPORT_ASSETS2, body_digest));
+        assert_eq!(value(&fields_digest, "URL"), "lib3.swf", "{fields_digest:?}");
+        assert_eq!(value(&fields_digest, "Count"), "2", "{fields_digest:?}");
+        let entries_digest: Vec<&str> = fields_digest
+            .iter()
+            .filter(|field| field.name == "Import")
+            .map(|field| field.value.as_str())
+            .collect();
+        assert_eq!(entries_digest, ["11: hero", "12: boss"], "{fields_digest:?}");
+    }
+
+    #[test]
+    fn import_assets2_rejects_unknown_has_digest_flag() {
+        for has_digest in [2u8, 0xff] {
+            let mut body = b"lib4.swf\0".to_vec();
+            body.extend([1, has_digest]);
+            // If the unknown flag were treated as "no digest", the count would be read from
+            // the following bytes (the 20-byte digest placeholder + count) and misparse.
+            body.extend([0xff; 20]);
+            body.extend(id_name_body(&[(7, "hero")]));
+            let mut r = Reader::new(&body);
+            let error = match meta::import_assets_with_digest(&mut r, IMPORT_ASSETS2) {
+                Ok(_) => panic!("hasDigest {has_digest} should be rejected"),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains(&format!("invalid ImportAssets2 hasDigest {has_digest}")),
+                "{error}"
+            );
+
+            // describe() reports the parse error instead of a bogus entry list.
+            let fields = describe(&Tag::new(IMPORT_ASSETS2, body));
+            assert!(
+                fields.iter().any(|f| f.name == "Parse error" && f.value == error),
+                "{fields:?}"
+            );
+            assert!(
+                !fields.iter().any(|f| f.name == "Import"),
+                "unknown flag must not emit entries: {fields:?}"
+            );
+        }
+
+        // hasDigest == 0 stays valid and takes no digest.
+        let mut body = b"lib5.swf\0".to_vec();
+        body.extend([1, 0]);
+        body.extend(id_name_body(&[(7, "hero")]));
+        let mut r = Reader::new(&body);
+        let (url, digest, entries) = meta::import_assets_with_digest(&mut r, IMPORT_ASSETS2).unwrap();
+        assert_eq!(url, "lib5.swf");
+        assert_eq!(digest, None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, 7);
+        assert_eq!(entries[0].name, "hero");
+    }
+
+    #[test]
+    fn edit_text_with_only_has_font_class_reads_height_variable_and_initial_text() {
+        let mut w = crate::io::Writer::new();
+        w.u16(7);
+        Rect { x_min: 0, x_max: 200, y_min: 0, y_max: 100 }.write(&mut w);
+        // f1: HasText (0x80), HasFont = 0
+        w.u8(0x80);
+        // f2: HasFontClass (0x80)
+        w.u8(0x80);
+        w.string("MyFontClass");
+        w.u16(240); // FontHeight = 12.0 pt
+        w.string("myVar");
+        w.string("Hello FontClass");
+        let fields = describe(&Tag::new(DEFINE_EDIT_TEXT, w.data));
+        assert_eq!(value(&fields, "Font class"), "MyFontClass", "{fields:?}");
+        assert_eq!(value(&fields, "Font height"), "12", "{fields:?}");
+        assert_eq!(value(&fields, "Variable"), "myVar", "{fields:?}");
+        assert_eq!(value(&fields, "Initial text"), "Hello FontClass", "{fields:?}");
+    }
+
+    #[test]
+    fn telemetry_digest_is_fixed_at_32_bytes() {
+        let body = |tail: &[u8]| {
+            let mut b = vec![0u8; 2];
+            b.extend_from_slice(tail);
+            b
+        };
+        // No digest: tag only enables telemetry.
+        let enabled = describe(&Tag::new(ENABLE_TELEMETRY, body(&[])));
+        assert_eq!(value(&enabled, "Password protected"), "false", "{enabled:?}");
+
+        // Exact 32-byte digest.
+        let digest: Vec<u8> = (0..32).collect();
+        let fields = describe(&Tag::new(ENABLE_TELEMETRY, body(&digest)));
+        assert_eq!(value(&fields, "Password protected"), "true", "{fields:?}");
+        let digest_body = body(&digest);
+        let mut r = Reader::new(&digest_body);
+        assert_eq!(meta::telemetry_digest(&mut r).unwrap().unwrap().len(), 64);
+
+        // Extra trailing bytes do not extend the digest: only the first 32 bytes are hashed.
+        let mut long = digest.clone();
+        long.extend_from_slice(&[0xaa; 16]);
+        let long_body = body(&long);
+        let mut r = Reader::new(&long_body);
+        let parsed = meta::telemetry_digest(&mut r).unwrap().unwrap();
+        assert_eq!(parsed.len(), 64, "digest stays exactly 32 bytes");
+        assert_eq!(parsed, meta::hex(&digest));
+        assert_eq!(r.remaining(), 16, "trailing bytes are left unconsumed");
+
+        // Short digest: truncated error, not a shortened digest.
+        for len in 1..32 {
+            let short_body = body(&vec![0xbb; len]);
+            let mut r = Reader::new(&short_body);
+            assert!(matches!(meta::telemetry_digest(&mut r), Err(Error::Eof)), "len {len}");
+        }
+    }
+
+    #[test]
+    fn id_name_list_caps_capacity_to_bounded_input() {
+        // A huge declared count with a tiny payload errors as Eof and never allocates for
+        // 65535 entries; the helper still reports the entries it can actually read.
+        let short = vec![0xff, 0xff, 0x01, 0x00];
+        let mut r = Reader::new(&short);
+        assert!(matches!(meta::id_name_list(&mut r), Err(Error::Eof)));
+
+        let entries = [(3u16, "alpha"), (9u16, "beta")];
+        let fields = describe(&Tag::new(EXPORT_ASSETS, id_name_body(&entries)));
+        assert_eq!(value(&fields, "Count"), "2", "{fields:?}");
+        assert_eq!(value(&fields, "Export"), "3: alpha", "{fields:?}");
+        assert_eq!(fields.iter().filter(|f| f.name == "Export").count(), 2);
+
+        // Empty list stays empty.
+        let empty = describe(&Tag::new(EXPORT_ASSETS, 0u16.to_le_bytes().to_vec()));
+        assert_eq!(value(&empty, "Count"), "0", "{empty:?}");
+        assert_eq!(empty.iter().filter(|f| f.name == "Export").count(), 0);
+    }
+
+    #[test]
+    fn scene_and_frame_label_u32_max_does_not_overflow() {
+        // DEFINE_SCENE_AND_FRAME_LABEL_DATA: scene_count=1, offset=u32::MAX, name;
+        // label_count=1, frame=u32::MAX, name (u32::MAX as 5-byte encoded_u32).
+        let mut body = Vec::new();
+        body.push(1); // scene count
+        body.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x0f]); // offset u32::MAX
+        body.extend_from_slice(b"S\0");
+        body.push(1); // label count
+        body.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x0f]); // frame u32::MAX
+        body.extend_from_slice(b"L\0");
+        let fields = describe(&Tag::new(DEFINE_SCENE_AND_FRAME_LABEL_DATA, body));
+        assert_eq!(value(&fields, "Scene"), "frame 4294967296: S", "{fields:?}");
+        assert_eq!(value(&fields, "Frame label"), "frame 4294967296: L", "{fields:?}");
+    }
 }

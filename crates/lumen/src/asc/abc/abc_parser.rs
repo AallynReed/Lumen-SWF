@@ -15,7 +15,6 @@ use crate::asc::emit::global_builder::new_global_builder;
 use crate::asc::emit::instance_builder::new_instance_builder;
 use crate::asc::emit::runtime_constants::TYPE_object;
 use crate::asc::parser::factory::NodeFactory;
-use crate::asc::parser::meta_data_evaluator::{GO_TO_CTOR_DEFINITION_HELP, GO_TO_DEFINITION_HELP};
 use crate::asc::parser::node::{new_node_list, NodeList, NodeRef};
 use crate::asc::parser::tokens::*;
 use crate::asc::semantics::builder::Builder;
@@ -881,10 +880,22 @@ impl AbcParser {
                             }
                         }
                         if let Some(slot) = &d.slot {
-                            let md_id = meta_node.borrow().as_meta_data().unwrap().get_id();
-                            // The go-to-definition hints are only for tools and cost a lot of memory.
-                            if md_id.as_deref() != Some(GO_TO_CTOR_DEFINITION_HELP) && md_id.as_deref() != Some(GO_TO_DEFINITION_HELP) {
-                                let md = meta_node.borrow().as_meta_data().unwrap().get_metadata();
+                            let md = meta_node.borrow().as_meta_data().unwrap().get_metadata();
+                            let is_compiler_location = md.as_ref().is_some_and(|m| {
+                                let Some(id) = m.id() else { return false };
+                                let vals = m.values().unwrap_or_default();
+                                let keys: Vec<&str> = vals
+                                    .iter()
+                                    .map(|v| match v {
+                                        Value::KeyValuePair(kv) => kv.key.as_str(),
+                                        _ => "",
+                                    })
+                                    .collect();
+                                crate::abc::metadata::classify_metadata(&id, &keys).is_compiler_location()
+                            });
+                            // Pure go-to-definition hints are only for tools and cost a lot of
+                            // memory; markers with custom keys stay semantic and are preserved.
+                            if !is_compiler_location {
                                 slot.add_metadata(md);
                             }
                         }
@@ -1221,5 +1232,74 @@ pub(crate) mod tests {
             dump_object(&cxb, "globalPrototype", &gp, &mut all);
             std::fs::write(path, &all).unwrap();
         }
+    }
+
+    #[test]
+    fn imports_semantic_metadata_on_position_marker_name_with_custom_key() {
+        use crate::abc::{ns_kind, pool, trait_attr, Abc, Class, Instance, Metadata, MethodBody, MethodInfo, Script, Trait, TraitData};
+
+        let mut abc = Abc::empty();
+        let pkg = pool::ns(&mut abc, ns_kind::PACKAGE, "demo");
+        let cls_mn = pool::qname(&mut abc, pkg, "Sample");
+        let obj_mn = pool::qname_of(&mut abc, "Object", ns_kind::PACKAGE, "");
+        let md_name = pool::str_id(&mut abc, crate::abc::metadata::GO_TO_DEFINITION_HELP);
+        let k_pos = pool::str_id(&mut abc, "pos");
+        let k_custom = pool::str_id(&mut abc, "custom");
+        let v_one = pool::str_id(&mut abc, "1");
+        let v_keep = pool::str_id(&mut abc, "keep");
+        // Metadata 0: pure compiler location -> dropped on import.
+        abc.metadata.push(Metadata { name: md_name, keys: vec![k_pos], values: vec![v_one] });
+        // Metadata 1: same marker name with custom key -> semantic, must be preserved.
+        abc.metadata.push(Metadata { name: md_name, keys: vec![k_pos, k_custom], values: vec![v_one, v_keep] });
+
+        let add_empty_method = |abc: &mut Abc| {
+            let mi = abc.methods.len();
+            abc.methods.push(MethodInfo { param_types: vec![], return_type: 0, name: 0, flags: 0, optional: vec![], param_names: vec![] });
+            let bi = abc.bodies.len();
+            abc.bodies.push(MethodBody { method: mi, max_stack: 1, max_regs: 1, init_scope_depth: 0, max_scope_depth: 1, code: vec![0x47], exceptions: vec![], traits: vec![] });
+            abc.body_of.push(Some(bi));
+            mi
+        };
+        let iinit = add_empty_method(&mut abc);
+        let cinit = add_empty_method(&mut abc);
+        let sinit = add_empty_method(&mut abc);
+        let field_mn = pool::qname(&mut abc, pkg, "x");
+        abc.instances.push(Instance {
+            name: cls_mn,
+            super_name: obj_mn,
+            flags: 0,
+            protected_ns: 0,
+            interfaces: vec![],
+            iinit,
+            traits: vec![Trait {
+                name: field_mn,
+                attrs: trait_attr::METADATA,
+                data: TraitData::Slot { slot_id: 0, type_name: 0, value: None },
+                metadata: vec![0, 1],
+            }],
+        });
+        abc.classes.push(Class { cinit, traits: vec![] });
+        abc.scripts.push(Script {
+            init: sinit,
+            traits: vec![Trait {
+                name: cls_mn,
+                attrs: 0,
+                data: TraitData::Class { slot_id: 0, class: 0 },
+                metadata: vec![],
+            }],
+        });
+
+        let cx = mxmlc_context();
+        let mut p = AbcParser::new(&cx, abc.to_bytes());
+        assert!(p.parse_abc().is_some(), "AbcParser failed");
+        let cxb = cx.borrow();
+        let sample = cxb.user_defined("demo:Sample").expect("demo:Sample imported");
+        let iframe = sample.prototype().expect("instance prototype");
+        let ns = cxb.get_namespace("demo");
+        let slot = iframe.get(&cxb, "x", &ns).expect("field slot");
+        let metas = slot.get_metadata().expect("semantic metadata preserved on slot");
+        assert_eq!(metas.len(), 1, "pure compiler location must be dropped while custom-key metadata is kept");
+        assert_eq!(metas[0].id().as_deref(), Some(crate::abc::metadata::GO_TO_DEFINITION_HELP));
+        assert_eq!(metas[0].get_value_key("custom").as_deref(), Some("keep"));
     }
 }
