@@ -8,9 +8,30 @@ thread_local! {
     static POOL_WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Whether the current thread is a `BigStackPool` worker running on a large stack.
+/// Whether the current thread is already running on a large stack (`BigStackPool` worker or
+/// inside an active `with_big_stack` thread).
 pub(super) fn on_pool_worker() -> bool {
     POOL_WORKER.with(|w| w.get())
+}
+
+/// Marks the current thread as running on a large stack for the guard's lifetime so nested
+/// `with_big_stack` calls execute inline instead of spawning extra threads.
+pub(super) struct BigStackGuard {
+    prev: bool,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl BigStackGuard {
+    pub(super) fn enter() -> Self {
+        let prev = POOL_WORKER.with(|w| w.replace(true));
+        Self { prev, _not_send: std::marker::PhantomData }
+    }
+}
+
+impl Drop for BigStackGuard {
+    fn drop(&mut self) {
+        POOL_WORKER.with(|w| w.set(self.prev));
+    }
 }
 
 /// A persistent pool of worker threads with large stacks.

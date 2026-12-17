@@ -1062,3 +1062,67 @@ fn visit_paths_and_sources_stay_on_the_serial_order_despite_initializer_probes()
     assert_eq!(errors, vec!["AS3 selective export requires order-independent identifiers (ABC 0)".to_string()]);
     assert!(!target.exists(), "a rejected ABC creates no output directory");
 }
+
+#[test]
+fn inspect_as3_serial_and_big_stack_pool_produce_identical_multi_abc_reports() {
+    use lumen::export::inspection::{Coverage, PackStatus, Selection};
+    let mut swf = heavy_swf();
+    // A genuine second DoABC2 tag: the fixture has two distinct parsed ABCs, not one.
+    add_abc_tag(&mut swf, 1, &synth_abc(1, &["OtherA", "OtherB"], 1, None));
+    let expected_paths = as3_paths(&swf);
+    assert!(expected_paths.len() > 40, "the two-ABC plan carries both ABCs' packs: {}", expected_paths.len());
+
+    let serial = Exporter::new(&swf).inspect_as3(|_| Selection::All, |pv, _| pv.path().map(str::to_owned));
+    let pool = lumen::abc::decomp::pool::BigStackPool::new(1, 32 << 20).expect("pool");
+    let pooled = pool.install(|| {
+        Exporter::new(&swf).inspect_as3(|_| Selection::All, |pv, _| pv.path().map(str::to_owned))
+    });
+
+    // Both ABCs are present and every pack is genuinely selected and visited with a path.
+    assert_eq!(serial.abcs.len(), 2, "two DoABC2 tags are in the manifest");
+    assert_eq!(pooled.abcs.len(), 2);
+    assert_eq!(serial.packs.len(), expected_paths.len());
+    assert_eq!(pooled.packs.len(), expected_paths.len());
+    assert_eq!(serial.abcs[0].packs + serial.abcs[1].packs, expected_paths.len());
+    assert!(serial.abcs.iter().all(|a| a.parse_ok && a.coverage == Coverage::Complete));
+    assert_eq!(serial.inventory_coverage, Coverage::Complete);
+    assert_eq!(serial.ast_coverage, Coverage::Complete);
+
+    let serial_values: Vec<Option<String>> = serial.packs.iter().map(|p| p.value.clone().flatten()).collect();
+    let pooled_values: Vec<Option<String>> = pooled.packs.iter().map(|p| p.value.clone().flatten()).collect();
+    assert_eq!(serial_values, pooled_values, "callback payloads match");
+    let callback_paths: Vec<String> = serial_values.iter().map(|v| v.clone().expect("every selected pack hands its path to the callback")).collect();
+    assert_eq!(callback_paths, expected_paths, "callback paths follow the serial export paths");
+    for (i, p) in serial.packs.iter().enumerate() {
+        assert_eq!(p.path, serial_values[i], "pack {i} report path matches its callback path");
+        assert_eq!(p.status, PackStatus::Done, "pack {i} selected and visited");
+        assert_eq!(p.ast_coverage, Coverage::Complete, "pack {i} coverage");
+    }
+    for (i, p) in pooled.packs.iter().enumerate() {
+        assert_eq!(p.path, pooled_values[i], "pooled pack {i} report path matches its callback path");
+        assert_eq!(p.status, PackStatus::Done, "pooled pack {i} selected and visited");
+        assert_eq!(p.ast_coverage, Coverage::Complete, "pooled pack {i} coverage");
+    }
+
+    // Selected states, coverages, stats and diagnostics are compared field by field, not
+    // merely by empty diagnostics: stats must show real conversion work over both ABCs.
+    assert_eq!(
+        serial.packs.iter().map(|p| (p.id.abc_ordinal(), p.id.script(), p.id.pack(), p.path.clone(), p.status, p.ast_coverage, p.value.clone())).collect::<Vec<_>>(),
+        pooled.packs.iter().map(|p| (p.id.abc_ordinal(), p.id.script(), p.id.pack(), p.path.clone(), p.status, p.ast_coverage, p.value.clone())).collect::<Vec<_>>(),
+        "pack reports match pack for pack"
+    );
+    assert_eq!(
+        serial.abcs.iter().map(|a| (a.abc.ordinal, a.parse_ok, a.scripts, a.packs, a.coverage)).collect::<Vec<_>>(),
+        pooled.abcs.iter().map(|a| (a.abc.ordinal, a.parse_ok, a.scripts, a.packs, a.coverage)).collect::<Vec<_>>(),
+        "ABC manifest counts match"
+    );
+    assert_eq!(serial.inventory_coverage, pooled.inventory_coverage);
+    assert_eq!(serial.ast_coverage, pooled.ast_coverage);
+    assert_eq!(serial.stats, pooled.stats, "stats match");
+    let stats = serial.stats.expect("the inspected report carries stats");
+    assert_eq!((stats.rounds.input_reads, stats.rounds.swf_parses, stats.rounds.abc_parses), (0, 0, 2), "the driver reads no file and decodes both ABCs once");
+    assert!(stats.conversions.counts.roots > 0, "root conversions were observed: {:?}", stats);
+    assert_eq!(stats.conversions.unmeasured_packs, 0, "no pack panicked");
+    assert!(serial.diagnostics.is_empty(), "{:?}", serial.diagnostics);
+    assert!(pooled.diagnostics.is_empty(), "{:?}", pooled.diagnostics);
+}
