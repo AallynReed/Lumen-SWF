@@ -66,7 +66,7 @@ pub fn replace_script(abcs: &[Abc], selected: usize, script: usize, trait_index:
         .collect();
     let plan = Plan::new(abc, script, &pack, simple)?;
     let unit = compile_source(abcs, selected, &plan, source, &package, &name, keep_embedded, &names)?;
-    plan.link(script, &unit)
+    plan.link(script, &unit).and_then(order_classes)
 }
 
 /// Compiles `text`, the new definition `package.name`, into a script added to `abcs[selected]` before its last script,
@@ -75,7 +75,93 @@ pub fn add_script(abcs: &[Abc], selected: usize, text: &str, package: &str, name
     let abc = abcs.get(selected).ok_or_else(|| fail("not an ABC tag"))?;
     let plan = Plan::whole(abc);
     let unit = compile_source(abcs, selected, &plan, text.to_string(), package, name, Vec::new(), &Renames::default())?;
-    plan.link(abc.scripts.len().saturating_sub(1), &unit)
+    plan.link(abc.scripts.len().saturating_sub(1), &unit).and_then(order_classes)
+}
+
+/// The player builds classes in their order in the ABC and fails on one whose base class or interface comes later
+/// (VerifyError 1014). A linked unit can land after classes that extend it, so classes move up behind what they need.
+fn order_classes(bytes: Vec<u8>) -> Result<Vec<u8>, ParseError> {
+    let Ok(mut abc) = Abc::parse(&bytes) else { return Ok(bytes) };
+    let order = class_order(&abc);
+    if order.iter().enumerate().all(|(i, &c)| i == c) {
+        return Ok(bytes);
+    }
+    let mut new_of = vec![0; order.len()];
+    for (n, &old) in order.iter().enumerate() {
+        new_of[old] = n;
+    }
+    abc.instances = order.iter().map(|&c| abc.instances[c].clone()).collect();
+    abc.classes = order.iter().map(|&c| abc.classes[c].clone()).collect();
+    let renumber = |ts: &mut Vec<Trait>| {
+        for t in ts {
+            if let TraitData::Class { class, .. } = &mut t.data {
+                *class = new_of[*class];
+            }
+        }
+    };
+    for s in &mut abc.scripts {
+        renumber(&mut s.traits);
+    }
+    for i in &mut abc.instances {
+        renumber(&mut i.traits);
+    }
+    for c in &mut abc.classes {
+        renumber(&mut c.traits);
+    }
+    let dialect = Dialect::of(abc.major, abc.minor);
+    for b in &mut abc.bodies {
+        renumber(&mut b.traits);
+        if !remap_code(b, dialect, &|k, v| matches!(k, Operand::ClassIndex).then(|| new_of.get(v as usize).map_or(v, |&n| n as i64))) {
+            return Err(fail("the classes could not be put in an order the player accepts"));
+        }
+    }
+    Ok(abc.to_bytes())
+}
+
+/// Class indices in an order where each class comes after its base class and interfaces of the same ABC.
+fn class_order(abc: &Abc) -> Vec<usize> {
+    let c = &abc.constants;
+    let key = |ns: usize, name: usize| {
+        let n = &c.namespaces[ns];
+        (n.kind, abc.str(n.name).to_string(), abc.str(name).to_string(), if n.kind == ns_kind::PRIVATE { ns } else { 0 })
+    };
+    let mut by_name = HashMap::new();
+    for (i, inst) in abc.instances.iter().enumerate() {
+        if let Some(Multiname::QName { ns, name, .. }) = c.multinames.get(inst.name) {
+            by_name.entry(key(*ns, *name)).or_insert(i);
+        }
+    }
+    let find = |m: usize| -> Option<usize> {
+        match c.multinames.get(m).filter(|_| m != 0)? {
+            Multiname::QName { ns, name, .. } => by_name.get(&key(*ns, *name)).copied(),
+            Multiname::Multiname { name, ns_set, .. } => c.ns_sets.get(*ns_set)?.iter().find_map(|&ns| by_name.get(&key(ns, *name)).copied()),
+            _ => None,
+        }
+    };
+    let deps: Vec<Vec<usize>> = abc.instances.iter().enumerate().map(|(i, inst)| std::iter::once(inst.super_name).chain(inst.interfaces.iter().copied()).filter_map(find).filter(|&d| d != i).collect()).collect();
+    let mut state = vec![0u8; deps.len()];
+    let mut order = Vec::with_capacity(deps.len());
+    for root in 0..deps.len() {
+        let mut stack = vec![(root, 0usize)];
+        while let Some((c, next)) = stack.pop() {
+            if next == 0 {
+                if state[c] != 0 {
+                    continue;
+                }
+                state[c] = 1;
+            }
+            if let Some(&d) = deps[c].get(next) {
+                stack.push((c, next + 1));
+                if state[d] == 0 {
+                    stack.push((d, 0));
+                }
+            } else {
+                state[c] = 2;
+                order.push(c);
+            }
+        }
+    }
+    order
 }
 
 /// Compiles `source`, the file of `package.name`, against the plan's kept scripts and the SWF's other ABCs.
