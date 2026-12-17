@@ -142,8 +142,8 @@ With a Flex SDK (FLEX_HOME, or +flexlib=<sdk>/frameworks) the SDK's flex-config.
     #[command(after_help = "Examples:
   lumen-swf-cli as2 movie.swf frame_1/DoAction")]
     As2 { file: PathBuf, name: String },
-    /// Replace a character (by id) with a file, or a script (by name) with ActionScript or
-    /// .pcode
+    /// Replace characters (by id) with files, or scripts (by name) with ActionScript or .pcode,
+    /// one TARGET DATA pair after another
     #[command(after_help = "Examples:
   lumen-swf-cli replace in.swf out.swf 4 image.png
   lumen-swf-cli replace in.swf out.swf 7 shape.svg
@@ -155,8 +155,10 @@ With a Flex SDK (FLEX_HOME, or +flexlib=<sdk>/frameworks) the SDK's flex-config.
     Replace {
         input: PathBuf,
         output: PathBuf,
-        target: String,
-        data: PathBuf,
+  lumen-swf-cli replace in.swf out.swf com.example.Main Main.as com.example.Helper Helper.as
+        /// TARGET DATA, repeated to replace several things in one run
+        #[arg(num_args = 2.., required = true, value_names = ["TARGET", "DATA"])]
+        pairs: Vec<String>,
         /// The AS3 method to replace, as named by `pcode --method`
         #[arg(long)]
         method: Option<String>,
@@ -575,6 +577,50 @@ fn save(swf: &Swf, out: &PathBuf) -> Result<()> {
     std::fs::write(out, swf.save(&opts)?).with_context(|| format!("writing {}", out.display()))
 }
 
+/// One `replace` pair: `data` put in place of the character, tag or script `target`.
+fn replace_one(swf: &mut Swf, target: &str, data: &Path, method: Option<&str>, raw: bool, chars: Option<&str>, deobfuscate: bool) -> Result<()> {
+    let bytes = std::fs::read(data).with_context(|| format!("reading {}", data.display()))?;
+    let text = || String::from_utf8_lossy(&bytes).into_owned();
+    if raw {
+        let p = tree::parse_path(target).ok_or_else(|| anyhow!("bad tag path '{target}'"))?;
+        swf.set_tag_body(&p, bytes)?;
+    } else if let Ok(id) = target.parse::<u16>() {
+        let p = swf.find_character(id).ok_or_else(|| anyhow!("no character {id}"))?;
+        match chars {
+            Some(c) => {
+                lumen::importers::font(swf, &p, &bytes, &c.chars().collect::<Vec<_>>())?;
+            }
+            None => lumen::importers::import(swf, &p, &bytes)?,
+        }
+    } else if let Some(label) = method {
+        let (path, mut abc, _, m) = as3_method(swf, target, label)?;
+        lumen::abc::asm::assemble_method(&mut abc, m.method, m.owner, &text())?;
+        swf.set_abc(&path, &abc)?;
+    } else if let Some((_, src)) = as2_scripts(swf).into_iter().find(|(n, _)| *n == target) {
+        if data.extension().is_some_and(|e| e.eq_ignore_ascii_case("pcode")) {
+            let list = lumen::action::asm::parse_pcode(&text(), swf.header.version)?;
+            src.set_actions(swf, &list)?;
+        } else {
+            use lumen::action::compile::{compile, swf_classes, Target};
+            use lumen::action::scripts::Kind;
+            let target = match src.kind {
+                Kind::ButtonCond => Target::ButtonCond,
+                Kind::ClipAction => Target::ClipAction,
+                _ => Target::Actions,
+            };
+            let c = compile(&text(), swf.header.version, target, &swf_classes(swf), Some(&*swf))?;
+            src.set_compiled(swf, &c)?;
+        }
+    } else if let Some((path, id)) = abcs(swf).iter().find_map(|(p, a)| lumen::abc::scripts::entries(a).into_iter().find(|e| e.full_name() == target).map(|e| (p.clone(), e.id()))) {
+        let dir = data.parent().map(Path::to_path_buf).unwrap_or_default();
+        let include = |name: &str| std::fs::read(dir.join(name)).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+        lumen::edit::set_script_source_with_cfg(swf, &path, &id, &text(), &include, deobfuscate).map_err(|e| anyhow!("line {}: {}", e.line, e.message))?;
+    } else {
+        return Err(anyhow!("no character or script '{target}'"));
+    }
+    Ok(())
+}
+
 /// `CON`, `NUL`, `COM1` and the like, with or without an extension; `c` is already uppercased.
 fn is_reserved_windows_name(c: &str) -> bool {
     let stem = c.split('.').next().unwrap_or_default().trim_end();
@@ -886,46 +932,17 @@ fn main() -> Result<()> {
             let src = as2_scripts(&swf).into_iter().find(|(n, _)| *n == name).map(|(_, s)| s).ok_or_else(|| anyhow!("no script named '{name}'"))?;
             print!("{}", Exporter::with_deobfuscate(&swf, cli.deobfuscate).as2_source(&src));
         }
-        Cmd::Replace { input, output, target, data, method, raw, chars } => {
+        Cmd::Replace { input, output, pairs, method, raw, chars } => {
+            if pairs.len() % 2 != 0 {
+                return Err(anyhow!("replace takes TARGET DATA pairs, but '{}' has no DATA", pairs[pairs.len() - 1]));
+            }
+            if pairs.len() > 2 && (method.is_some() || chars.is_some()) {
+                return Err(anyhow!("--method and --chars take a single TARGET DATA pair"));
+            }
             let mut swf = open(&input)?;
-            let bytes = std::fs::read(&data).with_context(|| format!("reading {}", data.display()))?;
-            let text = || String::from_utf8_lossy(&bytes).into_owned();
-            if raw {
-                let p = tree::parse_path(&target).ok_or_else(|| anyhow!("bad tag path '{target}'"))?;
-                swf.set_tag_body(&p, bytes)?;
-            } else if let Ok(id) = target.parse::<u16>() {
-                let p = swf.find_character(id).ok_or_else(|| anyhow!("no character {id}"))?;
-                match chars {
-                    Some(c) => {
-                        lumen::importers::font(&mut swf, &p, &bytes, &c.chars().collect::<Vec<_>>())?;
-                    }
-                    None => lumen::importers::import(&mut swf, &p, &bytes)?,
-                }
-            } else if let Some(label) = method {
-                let (path, mut abc, _, m) = as3_method(&swf, &target, &label)?;
-                lumen::abc::asm::assemble_method(&mut abc, m.method, m.owner, &text())?;
-                swf.set_abc(&path, &abc)?;
-            } else if let Some((_, src)) = as2_scripts(&swf).into_iter().find(|(n, _)| *n == target) {
-                if data.extension().is_some_and(|e| e.eq_ignore_ascii_case("pcode")) {
-                    let list = lumen::action::asm::parse_pcode(&text(), swf.header.version)?;
-                    src.set_actions(&mut swf, &list)?;
-                } else {
-                    use lumen::action::compile::{compile, swf_classes, Target};
-                    use lumen::action::scripts::Kind;
-                    let target = match src.kind {
-                        Kind::ButtonCond => Target::ButtonCond,
-                        Kind::ClipAction => Target::ClipAction,
-                        _ => Target::Actions,
-                    };
-                    let c = compile(&text(), swf.header.version, target, &swf_classes(&swf), Some(&swf))?;
-                    src.set_compiled(&mut swf, &c)?;
-                }
-            } else if let Some((path, id)) = abcs(&swf).iter().find_map(|(p, a)| lumen::abc::scripts::entries(a).into_iter().find(|e| e.full_name() == target).map(|e| (p.clone(), e.id()))) {
-                let dir = data.parent().map(Path::to_path_buf).unwrap_or_default();
-                let include = |name: &str| std::fs::read(dir.join(name)).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
-                lumen::edit::set_script_source_with_cfg(&mut swf, &path, &id, &text(), &include, cli.deobfuscate).map_err(|e| anyhow!("line {}: {}", e.line, e.message))?;
-            } else {
-                return Err(anyhow!("no character or script '{target}'"));
+            for pair in pairs.chunks(2) {
+                let (target, data) = (&pair[0], Path::new(&pair[1]));
+                replace_one(&mut swf, target, data, method.as_deref(), raw, chars.as_deref(), cli.deobfuscate).with_context(|| format!("replacing {target}"))?;
             }
             save(&swf, &output)?;
         }
