@@ -874,7 +874,7 @@ fn init_traits(ctx: &Ctx, req: &MethodReq, cd: &mut ConvertData, list: &List, in
                 }
             }
         } else if !req.is_static {
-            if req.initializer == TRAIT_INSTANCE_INITIALIZER && matches!(k, K::SetLocal { .. } | K::Declaration { .. }) {
+            if req.initializer == TRAIT_INSTANCE_INITIALIZER && matches!(k, K::SetLocal { .. } | K::Declaration { .. } | K::StoreNewActivation { .. }) {
                 i += 1;
                 continue;
             }
