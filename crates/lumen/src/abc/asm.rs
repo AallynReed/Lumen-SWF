@@ -288,6 +288,49 @@ impl Lexer {
             }
         }
     }
+
+    /// Parse the exact `unknown(0x<kind>, <index>)` value spelling produced by
+    /// `value_pcode` for unrecognized value kinds. The token `unknown` has already been
+    /// consumed, so the remainder is read positionally from the raw text.
+    fn unknown_value(&mut self) -> R<ValueKind> {
+        let take = |this: &mut Self, ch: char| -> R<()> {
+            if this.at(this.pos) == Some(ch) {
+                this.pos += 1;
+                Ok(())
+            } else {
+                this.err(format!("unknown value expected '{ch}'"))
+            }
+        };
+        take(self, '(')?;
+        take(self, '0')?;
+        take(self, 'x')?;
+        let hex = |this: &mut Self| -> R<u8> {
+            let mut v = 0u8;
+            for _ in 0..2 {
+                let Some(c) = this.at(this.pos) else { return this.err("unknown value expected two hex digits") };
+                let Some(d) = c.to_digit(16).filter(|_| c.is_ascii_digit() || ('a'..='f').contains(&c)) else {
+                    return this.err("unknown value expected two lowercase hex digits");
+                };
+                v = (v << 4) | d as u8;
+                this.pos += 1;
+            }
+            Ok(v)
+        };
+        let kind = hex(self)?;
+        take(self, ',')?;
+        take(self, ' ')?;
+        let start = self.pos;
+        while matches!(self.at(self.pos), Some(c) if c.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return self.err("unknown value expected decimal index");
+        }
+        let digits: String = self.s[start..self.pos].iter().collect();
+        let index = digits.parse::<usize>().or_else(|_| self.err("unknown value index out of range"))?;
+        take(self, ')')?;
+        Ok(ValueKind { kind, index })
+    }
 }
 
 fn integer(lx: &Lexer, s: &Sym, what: &str) -> R<i64> {
@@ -334,8 +377,12 @@ impl Pool<'_> {
         c.strings.len() - 1
     }
 
-    fn opt_string(&mut self, s: Option<&str>) -> usize {
-        s.map_or(0, |s| self.string(s))
+    fn str_arg(&mut self, arg: &StrArg) -> usize {
+        match arg {
+            StrArg::Null => 0,
+            StrArg::Text(s) => self.string(s),
+            StrArg::Unknown(idx) => *idx,
+        }
     }
 
     fn find_or_add<T: Clone>(v: &mut Vec<T>, x: T, eq: impl Fn(&T, &T) -> bool) -> usize {
@@ -365,11 +412,20 @@ impl Pool<'_> {
         Self::find_or_add(&mut self.abc.constants.floats, v, |a, b| a.to_bits() == b.to_bits())
     }
 
-    fn namespace(&mut self, kind: u8, name: Option<&str>, mut sub: usize) -> usize {
-        let name = self.opt_string(name);
+    fn namespace(&mut self, kind: u8, name: &StrArg, mut sub: usize) -> usize {
+        let name_idx = self.str_arg(name);
         let c = &mut self.abc.constants;
+        let matches_name = |ns_name: usize| match name {
+            StrArg::Null => ns_name == 0,
+            StrArg::Unknown(idx) => ns_name == *idx,
+            StrArg::Text(s) => {
+                ns_name == name_idx || (ns_name != 0 && c.string(ns_name) == Some(s.as_str()))
+            }
+        };
         for (n, ns) in c.namespaces.iter().enumerate().skip(1) {
-            if ns.kind == kind && ns.name == name {
+            // Ordinals count equal spellings even if the string pool stores that spelling more
+            // than once, while keeping null, valid text, and out-of-bounds indices distinct.
+            if ns.kind == kind && matches_name(ns.name) {
                 if sub == 0 {
                     return n;
                 }
@@ -379,7 +435,7 @@ impl Pool<'_> {
         if c.namespaces.is_empty() {
             c.namespaces.push(Namespace { kind: 0, name: 0 });
         }
-        c.namespaces.push(Namespace { kind, name });
+        c.namespaces.push(Namespace { kind, name: name_idx });
         c.namespaces.len() - 1
     }
 
@@ -400,10 +456,43 @@ impl Pool<'_> {
     }
 }
 
-fn opt_str(lx: &mut Lexer, what: &str) -> R<Option<String>> {
+#[test]
+fn namespace_ordinals_span_duplicate_string_entries_for_private_and_package() {
+    let mut abc = Abc::empty();
+    abc.constants.strings = vec![
+        String::new(),
+        "dup".into(),
+        "dup".into(),
+        "flash.display".into(),
+        "flash.display".into(),
+    ];
+    abc.constants.namespaces = vec![
+        Namespace { kind: 0, name: 0 },
+        Namespace { kind: super::ns_kind::PRIVATE, name: 1 },
+        Namespace { kind: super::ns_kind::PRIVATE, name: 2 },
+        Namespace { kind: super::ns_kind::PACKAGE, name: 3 },
+        Namespace { kind: super::ns_kind::PACKAGE, name: 3 },
+        Namespace { kind: super::ns_kind::PACKAGE, name: 4 },
+    ];
+    let mut pool = Pool { abc: &mut abc };
+    assert_eq!(pool.namespace(super::ns_kind::PRIVATE, &StrArg::Text("dup".into()), 1), 2);
+    assert_eq!(pool.namespace(super::ns_kind::PACKAGE, &StrArg::Text("flash.display".into()), 0), 3);
+    assert_eq!(pool.namespace(super::ns_kind::PACKAGE, &StrArg::Text("flash.display".into()), 1), 4);
+    assert_eq!(pool.namespace(super::ns_kind::PACKAGE, &StrArg::Text("flash.display".into()), 2), 5);
+    assert_eq!(abc.constants.namespaces.len(), 6);
+}
+
+enum StrArg {
+    Null,
+    Text(String),
+    Unknown(usize),
+}
+
+fn str_arg(lx: &mut Lexer, what: &str) -> R<StrArg> {
     match lx.lex()? {
-        Sym::Key("null") => Ok(None),
-        Sym::Str(s) => Ok(Some(s)),
+        Sym::Key("null") => Ok(StrArg::Null),
+        Sym::Str(s) => Ok(StrArg::Text(s)),
+        Sym::Key("Unknown") => Ok(StrArg::Unknown(unknown_index(lx)?)),
         _ => lx.err(format!("{what} expected")),
     }
 }
@@ -437,7 +526,7 @@ fn namespace(lx: &mut Lexer, p: &mut Pool) -> R<usize> {
         _ => return lx.err("Namespace kind expected"),
     };
     lx.expect("(")?;
-    let name = opt_str(lx, "String or null")?;
+    let name = str_arg(lx, "String or null")?;
     let mut sub = 0;
     match lx.lex()? {
         Sym::Key(",") => match lx.lex()? {
@@ -447,7 +536,7 @@ fn namespace(lx: &mut Lexer, p: &mut Pool) -> R<usize> {
         s => lx.pushback(s),
     }
     lx.expect(")")?;
-    Ok(p.namespace(kind, name.as_deref(), sub))
+    Ok(p.namespace(kind, &name, sub))
 }
 
 fn namespace_set(lx: &mut Lexer, p: &mut Pool) -> R<usize> {
@@ -474,7 +563,8 @@ fn namespace_set(lx: &mut Lexer, p: &mut Pool) -> R<usize> {
 }
 
 fn name_arg(lx: &mut Lexer, p: &mut Pool) -> R<usize> {
-    Ok(p.opt_string(opt_str(lx, "String")?.as_deref()))
+    let arg = str_arg(lx, "String")?;
+    Ok(p.str_arg(&arg))
 }
 
 fn multiname(lx: &mut Lexer, p: &mut Pool) -> R<usize> {
@@ -523,12 +613,17 @@ fn multiname(lx: &mut Lexer, p: &mut Pool) -> R<usize> {
             lx.expect("(")?;
             let name = multiname(lx, p)?;
             lx.expect("<")?;
-            let mut params = vec![multiname(lx, p)?];
-            loop {
-                match lx.lex()? {
-                    Sym::Key(",") => params.push(multiname(lx, p)?),
-                    Sym::Key(">") => break,
-                    _ => return lx.err("> expected"),
+            let mut params = Vec::new();
+            let s = lx.lex()?;
+            if s != Sym::Key(">") {
+                lx.pushback(s);
+                loop {
+                    params.push(multiname(lx, p)?);
+                    match lx.lex()? {
+                        Sym::Key(",") => {}
+                        Sym::Key(">") => break,
+                        _ => return lx.err("> expected"),
+                    }
                 }
             }
             lx.expect(")")?;
@@ -611,6 +706,8 @@ fn value(lx: &mut Lexer, p: &mut Pool) -> R<ValueKind> {
             empty_parens(lx)?;
             vk(0x0c, 0x0c)
         }
+        // The p-code formatter's fallback for unrecognized value kinds.
+        Sym::Ident(n) if n == "unknown" => lx.unknown_value(),
         Sym::Key(k) if NS_KINDS.iter().any(|(n, _)| *n == k) => {
             let kind = NS_KINDS.iter().find(|(n, _)| *n == k).unwrap().1;
             lx.expect("(")?;
@@ -682,10 +779,10 @@ fn trait_params(lx: &mut Lexer, p: &mut Pool, t: &mut Trait) -> R<()> {
             }
             Sym::Key("metadata") => {
                 let Sym::Str(name) = lx.lex()? else { return lx.err("string metadata expected") };
-                let mut items: Vec<(Option<String>, String)> = Vec::new();
+                let mut items: Vec<(StrArg, String)> = Vec::new();
                 let mut s = lx.lex()?;
                 while s == Sym::Key("item") {
-                    let key = opt_str(lx, "string/null value")?;
+                    let key = str_arg(lx, "string/null value")?;
                     let Sym::Str(v) = lx.lex()? else { return lx.err("string value expected") };
                     items.push((key, v));
                     s = lx.lex()?;
@@ -709,7 +806,7 @@ fn trait_params(lx: &mut Lexer, p: &mut Pool, t: &mut Trait) -> R<()> {
             .map(|(name, items)| {
                 let md = Metadata {
                     name: p.string(&name),
-                    keys: items.iter().map(|(k, _)| p.opt_string(k.as_deref())).collect(),
+                    keys: items.iter().map(|(k, _)| p.str_arg(k)).collect(),
                     values: items.iter().map(|(_, v)| p.string(v)).collect(),
                 };
                 let all = &mut p.abc.metadata;
@@ -782,6 +879,7 @@ pub fn encode(ins: &Instruction) -> Vec<u8> {
                 }
                 break;
             }
+            Operand::OptS16 => write_u32v(&mut w, u32::from(v as i16 as u16)),
             _ => write_u32v(&mut w, v as i32 as u32),
         }
     }
@@ -887,7 +985,10 @@ fn parse(abc: &mut Abc, method: usize, owner: Option<TraitLoc>, text: &str) -> R
             }
             Sym::Key("name") => info.name = name_arg(&mut lx, &mut p).or_else(|_| lx.err("String or null expected"))?,
             Sym::Key("param") => param_types.push(multiname(&mut lx, &mut p)?),
-            Sym::Key("paramname") => param_names.push(p.opt_string(opt_str(&mut lx, "String or null")?.as_deref())),
+            Sym::Key("paramname") => {
+                let arg = str_arg(&mut lx, "String or null")?;
+                param_names.push(p.str_arg(&arg));
+            }
             Sym::Key("optional") => optional.push(value(&mut lx, &mut p)?),
             Sym::Key(k @ ("maxstack" | "localcount" | "initscopedepth" | "maxscopedepth")) => {
                 let s = lx.lex()?;
@@ -1089,4 +1190,120 @@ fn parse(abc: &mut Abc, method: usize, owner: Option<TraitLoc>, text: &str) -> R
         *abc.trait_at_mut(loc).unwrap() = t;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abc::{pcode::method_pcode, MethodBody, MethodInfo};
+
+    fn abc_with_method(text: &str) -> Result<Abc, ParseError> {
+        let mut abc = Abc::empty();
+        abc.methods.push(MethodInfo {
+            param_types: vec![],
+            return_type: 0,
+            name: 0,
+            flags: 0,
+            optional: vec![],
+            param_names: vec![],
+        });
+        abc.body_of.push(Some(0));
+        abc.bodies.push(MethodBody {
+            method: 0,
+            max_stack: 2,
+            max_regs: 2,
+            init_scope_depth: 0,
+            max_scope_depth: 2,
+            code: vec![0x47],
+            exceptions: vec![],
+            traits: vec![],
+        });
+        assemble_method(&mut abc, 0, None, text)?;
+        Ok(abc)
+    }
+
+    #[test]
+    fn unknown_value_pcode_roundtrips_exactly() {
+        let original = ValueKind { kind: 0x7f, index: 42 };
+        let mut abc = Abc::empty();
+        abc.methods.push(MethodInfo {
+            param_types: vec![],
+            return_type: 0,
+            name: 0,
+            flags: super::method_flags::HAS_OPTIONAL,
+            optional: vec![original],
+            param_names: vec![],
+        });
+        abc.body_of.push(Some(0));
+        abc.bodies.push(MethodBody {
+            method: 0,
+            max_stack: 2,
+            max_regs: 2,
+            init_scope_depth: 0,
+            max_scope_depth: 2,
+            code: vec![0x47],
+            exceptions: vec![],
+            traits: vec![],
+        });
+        let text = method_pcode(&abc, 0);
+        assert!(text.contains("optional unknown(0x7f, 42)"), "{text}");
+        let mut reparsed = abc.clone();
+        assemble_method(&mut reparsed, 0, None, &text).unwrap();
+        assert_eq!(reparsed.methods[0].optional, vec![original]);
+        assert_eq!(reparsed.methods[0].flags, super::method_flags::HAS_OPTIONAL);
+        assert_eq!(method_pcode(&reparsed, 0), text);
+
+        // Direct parser boundaries for kind/index spellings.
+        for (kind, index) in [(0u8, 0usize), (0x01, 7), (0xff, 255), (0x0a, 65536)] {
+            let v = ValueKind { kind, index };
+            let src = format!("unknown(0x{kind:02x}, {index})");
+            let mut abc = Abc::empty();
+            let mut r = Lexer { s: src.chars().collect(), pos: 0, line: 1, params: true, pushed: vec![] };
+            let _p = Pool { abc: &mut abc };
+            assert!(matches!(r.lex(), Ok(Sym::Ident(n)) if n == "unknown"));
+            assert_eq!(r.unknown_value().unwrap(), v, "{src}");
+            assert!(matches!(r.lex(), Ok(Sym::Eof)), "{src}");
+        }
+    }
+
+    #[test]
+    fn malformed_unknown_values_are_rejected() {
+        let malformed = [
+            "unknown(0x7, 42)",      // one hex digit
+            "unknown(0x7g, 42)",     // non-hex
+            "unknown(0X7f, 42)",     // uppercase X
+            "unknown(0x7F, 42)",     // uppercase hex
+            "unknown(0x7f,42)",      // missing space
+            "unknown(0x7f, -1)",     // negative index
+            "unknown(0x7f, )",       // missing index
+            "unknown(0x7f, 99999999999999999999999999999999999)", // overflow
+            "unknown(0x7f, 42",      // missing close paren
+            "unknown(0x7f, 42)extra", // trailing junk
+        ];
+        for src in malformed {
+            let mut abc = Abc::empty();
+            let mut r = Lexer { s: src.chars().collect(), pos: 0, line: 1, params: true, pushed: vec![] };
+            let _p = Pool { abc: &mut abc };
+            let _ = r.lex();
+            let result = r.unknown_value();
+            if src.ends_with("extra") {
+                // Core parses; the trailing token is rejected by the caller as an unexpected symbol.
+                assert!(result.is_ok(), "{src}");
+                assert!(matches!(r.lex(), Ok(Sym::Ident(_))), "{src}");
+            } else {
+                assert!(result.is_err(), "{src} was accepted");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_instruction_name_is_not_confused_with_unknown_value() {
+        // In the code section, `unknown(...)` is lexed as a single instruction token, never as
+        // a value, so it stays rejected rather than being silently accepted.
+        let err = abc_with_method(
+            "method\nname null\nreturns *\nbody\nmax_stack 1\nlocalcount 1\ninitscopedepth 0\nmaxscopedepth 1\ncode\nunknown(0x7f, 42)\nend ; code\nend ; body\nend ; method",
+        )
+        .unwrap_err();
+        assert!(!err.message.is_empty(), "{err:?}");
+    }
 }

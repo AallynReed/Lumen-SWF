@@ -12,7 +12,7 @@ use super::ld::{CodeStats, InsStats, Ld};
 use super::names::Dotted;
 use super::props::*;
 use crate::abc::opcodes::Operand;
-use crate::abc::{MethodBody, Multiname, TraitData};
+use crate::abc::{MethodBody, Multiname, Trait, TraitData};
 
 /// Per-method translation context (the immutable parts of `AVM2GraphSource`/`AVM2LocalData`).
 pub struct Tr<'c, 'a> {
@@ -737,6 +737,153 @@ impl<'x, 'c, 'a> X<'x, 'c, 'a> {
         (None, None)
     }
 
+    fn resolve_disp_id(&self, disp_id: usize, receiver: &It) -> Option<String> {
+        if disp_id == 0 {
+            return None;
+        }
+        let mut obj = receiver.clone();
+        if let K::Comma { cmds } = &receiver.borrow().k {
+            if let Some(last) = cmds.borrow().last() {
+                obj = last.clone();
+            }
+        }
+        let find_in_traits = |traits: &[Trait]| -> Option<String> {
+            traits.iter().find_map(|t| match t.data {
+                TraitData::Method { disp_id: d, .. } | TraitData::Getter { disp_id: d, .. } | TraitData::Setter { disp_id: d, .. } if d == disp_id => {
+                    let n = self.mn_name(t.name);
+                    (!n.is_empty()).then_some(n)
+                }
+                _ => None,
+            })
+        };
+        let abc = self.ctx().abc;
+        let names = self.ctx().names();
+        let script_pkg = index::script_package(self.ctx(), self.tr.script_index);
+        // Match full type identity (including private namespace tag) so a private class never
+        // collides with a same-named public class in this ABC.
+        let find_instance_spec = |target: &index::TySpec| -> Option<usize> {
+            abc.instances
+                .iter()
+                .position(|inst| index::mn_spec(&names, inst.name).as_ref() == Some(target))
+        };
+        let resolve_static_spec = |target: &index::TySpec| -> Option<String> {
+            if let Some(ci) = find_instance_spec(target) {
+                if let Some(c) = abc.classes.get(ci) {
+                    if let Some(n) = find_in_traits(&c.traits) {
+                        return Some(n);
+                    }
+                }
+                return None;
+            }
+            if let index::TySpec::Type(full, None) = target {
+                if let Some(idx) = self.ctx().index.as_ref() {
+                    return idx.resolve_disp_id(full, script_pkg.clone(), disp_id, true);
+                }
+            }
+            None
+        };
+
+        let mut start_instance: Option<usize> = None;
+        let mut start_external: Option<Dotted> = None;
+        match &obj.borrow().k {
+            K::NewActivation => return find_in_traits(&self.tr.body.traits),
+            K::Global => {
+                let s = abc.scripts.get(self.tr.script_index.max(0) as usize)?;
+                return find_in_traits(&s.traits);
+            }
+            K::Class { mn, name } => {
+                if let Some(mn) = mn {
+                    if let Some(spec) = index::mn_spec(&names, *mn) {
+                        return resolve_static_spec(&spec);
+                    }
+                    return None;
+                }
+                if let Some(cn) = name {
+                    return resolve_static_spec(&index::TySpec::Type(cn.clone(), None));
+                }
+                let ci = usize::try_from(self.tr.class_index).ok()?;
+                return abc.classes.get(ci).and_then(|c| find_in_traits(&c.traits));
+            }
+            K::FindDef { mn } => {
+                let spec = index::mn_spec(&names, *mn)?;
+                return resolve_static_spec(&spec);
+            }
+            K::GetLex { mn, ty, is_static, .. } => {
+                let mn_ty = index::mn_spec(&names, *mn);
+                let is_class_receiver = (*is_static
+                    && mn_ty.is_some()
+                    && mn_ty == index::TySpec::of(ty))
+                    || (is_unknown(ty)
+                        && mn_ty
+                            .as_ref()
+                            .is_some_and(|spec| find_instance_spec(spec).is_some()));
+                if is_class_receiver {
+                    return mn_ty.as_ref().and_then(resolve_static_spec);
+                }
+                if let Some(ref spec @ index::TySpec::Type(ref full, ref ns)) = index::TySpec::of(&return_type(&obj)) {
+                    start_instance = find_instance_spec(spec);
+                    if start_instance.is_none() && ns.is_none() {
+                        start_external = Some(full.clone());
+                    }
+                }
+            }
+            K::GetProperty { prop, ty, is_static: true, .. }
+                if fm_index(prop)
+                    .and_then(|mn| index::mn_spec(&names, mn))
+                    .is_some_and(|spec| Some(spec) == index::TySpec::of(ty))
+                    && index::find_class(self.ctx(), ty, self.tr.script_index) =>
+            {
+                let spec = index::TySpec::of(ty)?;
+                return resolve_static_spec(&spec);
+            }
+            K::This { class_name, .. } => {
+                start_instance = usize::try_from(self.tr.class_index).ok().or_else(|| {
+                    class_name
+                        .as_ref()
+                        .and_then(|cn| find_instance_spec(&index::TySpec::Type(cn.clone(), None)))
+                });
+                if start_instance.is_none() {
+                    start_external = class_name.clone();
+                }
+            }
+            _ => {
+                if let Some(ref spec @ index::TySpec::Type(ref full, ref ns)) = index::TySpec::of(&return_type(&obj)) {
+                    start_instance = find_instance_spec(spec);
+                    if start_instance.is_none() && ns.is_none() {
+                        start_external = Some(full.clone());
+                    }
+                }
+            }
+        }
+        let mut cur = start_instance;
+        for _ in 0..64 {
+            let Some(ci) = cur else { break };
+            let Some(inst) = abc.instances.get(ci) else { break };
+            if let Some(n) = find_in_traits(&inst.traits) {
+                return Some(n);
+            }
+            if inst.super_name == 0 {
+                return None;
+            }
+            let Some(sup_spec) = index::mn_spec(&names, inst.super_name) else { break };
+            cur = find_instance_spec(&sup_spec);
+            if cur.is_none() {
+                if let index::TySpec::Type(sup_full, None) = sup_spec {
+                    if let Some(idx) = self.ctx().index.as_ref() {
+                        return idx.resolve_disp_id(&sup_full, None, disp_id, false);
+                    }
+                }
+                break;
+            }
+        }
+        if let Some(ext) = start_external {
+            if let Some(idx) = self.ctx().index.as_ref() {
+                return idx.resolve_disp_id(&ext, script_pkg, disp_id, false);
+            }
+        }
+        None
+    }
+
     fn activation_slot_type(&self, slot: i32) -> It {
         for t in &self.tr.body.traits {
             if let TraitData::Slot { slot_id, type_name, .. } | TraitData::Const { slot_id, type_name, .. } = t.data {
@@ -1206,12 +1353,16 @@ impl<'x, 'c, 'a> X<'x, 'c, 'a> {
                 self.push(self.mk(K::DecimalValue(v), prec::PRIMARY, None));
             }
             "pushfloat4" => self.push(self.mk(K::Float4Value([0.0; 4]), prec::PRIMARY, None)),
-            // String index 0 is the valid empty-string sentinel; abc.str maps both it and an
-            // out-of-range index to "", so a malformed operand degrades to the empty string
-            // instead of panicking.
+            // String index 0 represents `null` in AVM2 (§4.3 / §5 pushstring); non-zero
+            // out-of-range indices degrade to `""` via `abc.str` instead of panicking.
             "pushstring" => {
-                let s = self.ctx().abc.str(self.op(0) as usize).to_string();
-                self.push(string_item(Some(self.ip), self.ls(), s));
+                let idx = self.op(0) as usize;
+                if idx == 0 {
+                    self.push(null(Some(self.ip), self.ls()));
+                } else {
+                    let s = self.ctx().abc.str(idx).to_string();
+                    self.push(string_item(Some(self.ip), self.ls(), s));
+                }
             }
             "pushnamespace" => self.push(self.mk(K::NameSpace(self.op(0) as usize), prec::NOPRECEDENCE, None)),
             "pushnan" => self.push(self.mk(K::Nan, prec::NOPRECEDENCE, None)),
@@ -1418,14 +1569,20 @@ impl<'x, 'c, 'a> X<'x, 'c, 'a> {
                 self.handle_set_slot(slot, obj, value);
             }
             "call" => self.call(),
-            "callmethod" | "callstatic" => {
+            "callmethod" => {
+                let disp_id = self.op(0) as usize;
+                let args = self.args(self.op(1));
+                let receiver = self.pop();
+                let mname = self.resolve_disp_id(disp_id, &receiver).unwrap_or_else(|| format!("disp#{disp_id}"));
+                self.push(self.mk(K::CallMethod { receiver, name: mname, args: new_list(args) }, prec::PRIMARY, None));
+            }
+            "callstatic" => {
                 let mi = self.op(0) as usize;
                 let args = self.args(self.op(1));
                 let receiver = self.pop();
                 let abc = self.ctx().abc;
                 let mname = abc.methods.get(mi).map(|m| abc.str(m.name).to_string()).unwrap_or_default();
-                let k = if name == "callmethod" { K::CallMethod { receiver, name: mname, args: new_list(args) } } else { K::CallStatic { receiver, name: mname, args: new_list(args) } };
-                self.push(self.mk(k, prec::PRIMARY, None));
+                self.push(self.mk(K::CallStatic { receiver, name: mname, args: new_list(args) }, prec::PRIMARY, None));
             }
             "callproperty" | "callpropvoid" | "callproplex" => {
                 let mn = self.op(0) as usize;
