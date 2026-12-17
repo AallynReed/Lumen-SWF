@@ -230,11 +230,24 @@ pub struct Code {
 /// bytes it could not decode (an unknown opcode, or one whose operands were truncated).
 /// The vectors live only for this decision; nothing stores them.
 pub(crate) fn disassemble_code(abc: &Abc, body: &MethodBody) -> (Code, bool) {
+    let (code, decode_error, overlap_error) = disassemble_code_parts(abc, body);
+    (code, decode_error || overlap_error)
+}
+
+/// Like [`disassemble_code`], returning the code plus `decode_error` (unknown opcode /
+/// truncated operand / lookupswitch error) and `overlap_error` (mid-instruction target
+/// landing / span overlap) separately.
+pub(crate) fn disassemble_code_parts(abc: &Abc, body: &MethodBody) -> (Code, bool, bool) {
     let handlers: Vec<usize> = body.exceptions.iter().map(|e| e.target).collect();
     let dialect = Dialect::of(abc.major, abc.minor);
-    let (ins, decode_damaged) = crate::abc::opcodes::disassemble_checked(&body.code, &handlers, dialect);
+    let (ins, decode_error, overlap_error) =
+        crate::abc::opcodes::disassemble_checked_parts(&body.code, &handlers, dialect);
     let ins = ins.into_iter().map(Ins::from).collect();
-    (Code { ins, exceptions: body.exceptions.clone(), start_ip: 0 }, decode_damaged)
+    (
+        Code { ins, exceptions: body.exceptions.clone(), start_ip: 0 },
+        decode_error,
+        overlap_error,
+    )
 }
 
 impl Code {
@@ -271,7 +284,11 @@ impl Code {
     }
 
     /// `adr2pos(addr, true)`: addresses inside an instruction round up to the next one.
+    /// Negative addresses are out of bounds and return `None`.
     pub fn adr2pos_nearest(&self, addr: i64) -> Option<usize> {
+        if addr < 0 {
+            return None;
+        }
         match self.adr2pos_raw(addr) {
             Ok(p) => Some(p),
             Err(p) if addr < self.end_offset() => Some(p),

@@ -108,12 +108,17 @@ pub fn stats(abc: &Abc, code: &[Instruction], handlers: &[usize], init_scope: us
             match i.code {
                 0x03 | 0x47 | 0x48 => break,
                 0x10 => {
-                    p = pos(i.targets()[0])?;
+                    p = pos(*i.targets().first()?)?;
                     continue;
                 }
-                0x0c..=0x0f | 0x11..=0x1a => q.push_back((pos(i.targets()[0])?, stack, scope)),
+                0x0c..=0x0f | 0x11..=0x1a => q.push_back((pos(*i.targets().first()?)?, stack, scope)),
                 0x1b => {
-                    for t in i.targets() {
+                    let expected = i.operands.len().saturating_sub(1);
+                    let targets = i.targets();
+                    if targets.len() != expected {
+                        return None;
+                    }
+                    for t in targets {
                         q.push_back((pos(t)?, stack, scope));
                     }
                     break;
