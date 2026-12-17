@@ -57,6 +57,7 @@ With a Flex SDK (FLEX_HOME, or +flexlib=<sdk>/frameworks) the SDK's flex-config.
   lumen-swf-cli export movie.swf outdir
   lumen-swf-cli export movie.swf outdir --kinds shapes,sprites --png
   lumen-swf-cli export movie.swf outdir --kinds scripts --pcode
+  lumen-swf-cli export movie.swf outdir --select-class com.example.Main,com.example.ui.+
   lumen-swf-cli export movie.swf outdir --kinds frames --frames-svg --zoom 2")]
     Export {
         file: PathBuf,
@@ -86,6 +87,10 @@ With a Flex SDK (FLEX_HOME, or +flexlib=<sdk>/frameworks) the SDK's flex-config.
         /// Scripts as p-code instead of decompiled ActionScript
         #[arg(long)]
         pcode: bool,
+        /// Export only these AS3 classes, comma-separated: a full name, pkg.+ for a package,
+        /// pkg.++ for a package and its subpackages. Exports scripts only unless --kinds is given
+        #[arg(long, value_delimiter = ',')]
+        select_class: Vec<String>,
     },
     /// Export the scripts of every SWF listed in a manifest with one pool of large-stack workers
     #[command(after_help = "Examples:
@@ -150,12 +155,12 @@ With a Flex SDK (FLEX_HOME, or +flexlib=<sdk>/frameworks) the SDK's flex-config.
   lumen-swf-cli replace in.swf out.swf 2 font.ttf --chars \"àéü€\"
   lumen-swf-cli replace in.swf out.swf frame_1/DoAction script.as
   lumen-swf-cli replace in.swf out.swf com.example.Main Main.as
+  lumen-swf-cli replace in.swf out.swf com.example.Main Main.as com.example.Helper Helper.as
   lumen-swf-cli replace in.swf out.swf com.example.Main method.pcode --method foo
   lumen-swf-cli replace in.swf out.swf 12/3 body.bin --raw")]
     Replace {
         input: PathBuf,
         output: PathBuf,
-  lumen-swf-cli replace in.swf out.swf com.example.Main Main.as com.example.Helper Helper.as
         /// TARGET DATA, repeated to replace several things in one run
         #[arg(num_args = 2.., required = true, value_names = ["TARGET", "DATA"])]
         pairs: Vec<String>,
@@ -572,11 +577,6 @@ fn as3_method(swf: &Swf, name: &str, label: &str) -> Result<(Vec<usize>, lumen::
     Err(anyhow!("no AS3 script named '{name}'"))
 }
 
-fn save(swf: &Swf, out: &PathBuf) -> Result<()> {
-    let opts = SaveOptions { compression: swf.header.compression, encrypt: swf.header.encrypted };
-    std::fs::write(out, swf.save(&opts)?).with_context(|| format!("writing {}", out.display()))
-}
-
 /// One `replace` pair: `data` put in place of the character, tag or script `target`.
 fn replace_one(swf: &mut Swf, target: &str, data: &Path, method: Option<&str>, raw: bool, chars: Option<&str>, deobfuscate: bool) -> Result<()> {
     let bytes = std::fs::read(data).with_context(|| format!("reading {}", data.display()))?;
@@ -619,6 +619,11 @@ fn replace_one(swf: &mut Swf, target: &str, data: &Path, method: Option<&str>, r
         return Err(anyhow!("no character or script '{target}'"));
     }
     Ok(())
+}
+
+fn save(swf: &Swf, out: &PathBuf) -> Result<()> {
+    let opts = SaveOptions { compression: swf.header.compression, encrypt: swf.header.encrypted };
+    std::fs::write(out, swf.save(&opts)?).with_context(|| format!("writing {}", out.display()))
 }
 
 /// `CON`, `NUL`, `COM1` and the like, with or without an extension; `c` is already uppercased.
@@ -796,16 +801,27 @@ fn main() -> Result<()> {
             let swf = open(&file)?;
             std::fs::write(&out, &tag_at(&swf, &path)?.body)?;
         }
-        Cmd::Export { file, outdir, kinds, png, wav, shapes_png, frames_svg, texts_svg, zoom, pcode } => {
+        Cmd::Export { file, outdir, kinds, png, wav, shapes_png, frames_svg, texts_svg, zoom, pcode, select_class } => {
             let swf = open(&file)?;
-            let kinds = if kinds.is_empty() {
-                Kind::ALL.to_vec()
+            let mut kinds: Vec<Kind> = if kinds.is_empty() {
+                if select_class.is_empty() { Kind::ALL.to_vec() } else { vec![Kind::Scripts] }
             } else {
                 kinds.iter().map(|k| Kind::parse(k).ok_or_else(|| anyhow!("unknown kind '{k}'"))).collect::<Result<_>>()?
             };
+            let selected = !select_class.is_empty() && kinds.contains(&Kind::Scripts);
+            if selected {
+                kinds.retain(|&k| k != Kind::Scripts);
+            }
             let opts = Options { png_only: png, wav_only: wav, shapes_png, frames_svg, texts_svg, zoom, scripts_pcode: pcode };
-            let (written, errors) = Exporter::with_deobfuscate(&swf, cli.deobfuscate).write_all(&outdir, &kinds, opts);
-            println!("{} files written to {}", written.len(), outdir.display());
+            let exporter = Exporter::with_deobfuscate(&swf, cli.deobfuscate);
+            let (written, mut errors) = if kinds.is_empty() { (Vec::new(), Vec::new()) } else { exporter.write_all(&outdir, &kinds, opts) };
+            let mut count = written.len();
+            if selected {
+                let (n, e) = exporter.write_as3_selected(&outdir, pcode, |name| select_class.iter().any(|p| lumen::abc::scripts::class_matches(p, name)));
+                count += n;
+                errors.extend(e);
+            }
+            println!("{count} files written to {}", outdir.display());
             for e in &errors {
                 eprintln!("error: {e}");
             }

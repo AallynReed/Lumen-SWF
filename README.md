@@ -99,6 +99,7 @@ lumen-swf-cli tag movie.swf 12/3
 lumen-swf-cli extract-tag movie.swf 12 body.bin
 lumen-swf-cli export movie.swf outdir [--kinds shapes,sprites] [--png] [--wav] [--shapes-png] [--frames-svg] [--texts-svg] [--pcode] [--zoom 2]
 lumen-swf-cli export movie.swf outdir --kinds scripts --pcode
+lumen-swf-cli export movie.swf outdir --select-class com.example.Main,com.example.ui.+
 lumen-swf-cli export movie.swf outdir --kinds frames --frames-svg --zoom 2
 lumen-swf-cli render movie.swf 12 shape.svg
 lumen-swf-cli render movie.swf frame:5 frame.png --zoom 2
@@ -134,7 +135,7 @@ lumen-swf-cli compress in.swf out.swf --format lzma [--encrypt]
 lumen-swf-cli compress in.swf out.swf --format zlib --encrypt
 ```
 
-`mxmlc` takes mxmlc.jar's own arguments and builds the same SWF, with mxmlc's error output and exit code. A tag path is the tag's index in the root timeline, then its index inside each nested sprite. `replace` takes a character id, a script name, or with `--raw` a tag path, and several target and file pairs replace several things in one run. An AS1/2 script is assembled from `.pcode` and compiled from anything else; an AS3 class is compiled whole, or one method's p-code is assembled with `--method`.
+`mxmlc` takes mxmlc.jar's own arguments and builds the same SWF, with mxmlc's error output and exit code. A tag path is the tag's index in the root timeline, then its index inside each nested sprite. `replace` takes a character id, a script name, or with `--raw` a tag path, and several target and file pairs replace several things in one run. `--select-class` exports only the AS3 classes it names: a full name, `pkg.+` for a package, `pkg.++` for a package and its subpackages. An AS1/2 script is assembled from `.pcode` and compiled from anything else; an AS3 class is compiled whole, or one method's p-code is assembled with `--method`.
 
 ## Building
 

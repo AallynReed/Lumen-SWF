@@ -579,12 +579,7 @@ impl<'a> Exporter<'a> {
     /// zero-based parsed ordinal of the first such ABC. The check is conservative: unused pooled
     /// strings can reject an ABC, and even a filter that would select nothing fails this way.
     pub fn write_scripts_filtered(&self, dir: &Path, filter: impl Fn(&str) -> bool + Sync) -> (usize, Vec<String>) {
-        // A failure here may be a false positive from unused pooled strings, not proof that
-        // this ABC actually prints order-dependently; the selective call stays conservative.
-        let as3 = self.as3();
-        let index = self.as3_index();
-        let unverified = as3.abcs.iter().enumerate().find_map(|(abc_index, (_, abc))| (!batch::abc_shard_safe(abc, &index.custom_namespaces(abc))).then_some(abc_index));
-        if let Some(abc_index) = unverified {
+        if let Some(abc_index) = self.as3_order_dependent() {
             return (0, vec![format!("AS3 selective export requires order-independent identifiers (ABC {abc_index})")]);
         }
         const PACK_WRITE_BATCH: usize = 12;
@@ -622,6 +617,37 @@ impl<'a> Exporter<'a> {
             staged.push((planned[at].clone(), text));
             if staged.len() >= PACK_WRITE_BATCH {
                 write_staged(&mut staged, dir, &mut files, &mut errors);
+            }
+        });
+        write_staged(&mut staged, dir, &mut files, &mut errors);
+        (files, errors)
+    }
+
+    /// The first parsed ABC whose printed identifiers may depend on which packs are converted. A hit may be a false
+    /// positive from unused pooled strings, so callers that skip packs stay conservative.
+    fn as3_order_dependent(&self) -> Option<usize> {
+        let as3 = self.as3();
+        let index = self.as3_index();
+        as3.abcs.iter().enumerate().find_map(|(abc_index, (_, abc))| (!batch::abc_shard_safe(abc, &index.custom_namespaces(abc))).then_some(abc_index))
+    }
+
+    /// Writes the AS3 classes whose dotted name `select` accepts to `dir/scripts/`, as source or p-code. AS1/2 scripts
+    /// are left out. Only the selected packs are converted when that cannot change their output; otherwise every pack
+    /// is converted and only the selected ones are written.
+    pub fn write_as3_selected(&self, dir: &Path, pcode: bool, select: impl Fn(&str) -> bool + Sync) -> (usize, Vec<String>) {
+        let ext = if pcode { ".pcode" } else { ".as" };
+        let name = |path: &str| path.strip_suffix(ext).unwrap_or(path).replace('/', ".");
+        if !pcode && self.as3_order_dependent().is_none() {
+            return self.write_scripts_filtered(dir, |p| select(&name(p)));
+        }
+        let (mut files, mut errors) = (0usize, Vec::new());
+        let mut staged: Vec<(String, String)> = Vec::new();
+        self.for_each_as3_pack(false, pcode, |p, text, _| {
+            if select(&name(&p)) {
+                staged.push((p, text));
+                if staged.len() >= 12 {
+                    write_staged(&mut staged, dir, &mut files, &mut errors);
+                }
             }
         });
         write_staged(&mut staged, dir, &mut files, &mut errors);

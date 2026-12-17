@@ -242,3 +242,39 @@ pub fn methods(abc: &Abc, e: &Entry) -> Vec<MethodRef> {
     }
     out
 }
+
+/// Whether the dotted class name `name` matches `pattern`: a full name, `pkg.+` for the classes of package `pkg`,
+/// `pkg.++` for those of `pkg` and its subpackages, `+` for the top-level package and `++` for every class.
+pub fn class_matches(pattern: &str, name: &str) -> bool {
+    if pattern == "++" {
+        return true;
+    }
+    if let Some(pkg) = pattern.strip_suffix(".++") {
+        return name.strip_prefix(pkg).is_some_and(|rest| rest.starts_with('.'));
+    }
+    let (pkg, local) = name.rsplit_once('.').unwrap_or(("", name));
+    match pattern.strip_suffix('+') {
+        Some(p) if p.is_empty() || p.ends_with('.') => pkg == p.strip_suffix('.').unwrap_or(""),
+        _ => pattern == name && !local.is_empty(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::class_matches;
+
+    #[test]
+    fn class_patterns() {
+        assert!(class_matches("com.a.B", "com.a.B"));
+        assert!(!class_matches("com.a.B", "com.a.BC"));
+        assert!(class_matches("com.a.+", "com.a.B"));
+        assert!(!class_matches("com.a.+", "com.a.b.C"));
+        assert!(!class_matches("com.a.+", "com.ab.C"));
+        assert!(class_matches("com.++", "com.a.b.C"));
+        assert!(class_matches("com.++", "com.C"));
+        assert!(!class_matches("com.++", "comx.C"));
+        assert!(class_matches("+", "Main"));
+        assert!(!class_matches("+", "com.Main"));
+        assert!(class_matches("++", "com.Main"));
+    }
+}
