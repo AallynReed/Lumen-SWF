@@ -390,14 +390,12 @@ impl Plan {
 
     /// The ABC without the replaced pack. When nothing can be renumbered the old definitions stay behind unreferenced.
     fn kept_abc(&self) -> Abc {
-        match &self.keep {
-            Some((m, c)) => subset(&self.base, &self.kept, m, c, Dialect::of(self.base.major, self.base.minor)),
-            None => {
-                let mut a = self.base.clone();
-                a.scripts = self.kept.iter().map(|&s| self.base.scripts[s].clone()).collect();
-                a
-            }
-        }
+        let renumbered = self.keep.as_ref().and_then(|(m, c)| subset(&self.base, &self.kept, m, c, Dialect::of(self.base.major, self.base.minor)));
+        renumbered.unwrap_or_else(|| {
+            let mut a = self.base.clone();
+            a.scripts = self.kept.iter().map(|&s| self.base.scripts[s].clone()).collect();
+            a
+        })
     }
 
     /// The kept scripts one block each, as the units of the build they came from: one block for them all would be a
@@ -410,13 +408,17 @@ impl Plan {
             let Some((m, c)) = self.keep.as_ref().and_then(|_| Reach::of(&self.base, &self.code, std::iter::once(&self.base.scripts[s]), &[])) else {
                 return vec![self.kept_abc()];
             };
-            let block = subset_compact(&self.base, &[s], &m, &c, dialect);
-            let keep = metadata_names(&block);
-            let mut one = vec![DoAbc { name: String::new(), flag: 1, abc: block.to_bytes() }];
-            post_link::merge(&mut one, false, false, "block", &keep);
-            // A block the encoder rejects is kept as it was before compacting.
-            let merged = (one[0].name == "block").then(|| Abc::parse(&one[0].abc).ok()).flatten();
-            out.push(merged.unwrap_or_else(|| subset(&self.base, &[s], &m, &c, dialect)));
+            let merged = subset_compact(&self.base, &[s], &m, &c, dialect).and_then(|block| {
+                let keep = metadata_names(&block);
+                let mut one = vec![DoAbc { name: String::new(), flag: 1, abc: block.to_bytes() }];
+                post_link::merge(&mut one, false, false, "block", &keep);
+                (one[0].name == "block").then(|| Abc::parse(&one[0].abc).ok()).flatten()
+            });
+            // A block that cannot be compacted, or that the encoder rejects, is kept as it was before compacting.
+            match merged.or_else(|| subset(&self.base, &[s], &m, &c, dialect)) {
+                Some(block) => out.push(block),
+                None => return vec![self.kept_abc()],
+            }
         }
         out
     }
@@ -456,14 +458,14 @@ fn encoder_link(base: &Abc, code: &[Option<Vec<Instruction>>], kept: &[usize], a
     let mut pieces = Vec::new();
     if three {
         if !before.is_empty() {
-            pieces.push(subset(base, before, &bm, &bc, dialect).to_bytes());
+            pieces.push(subset(base, before, &bm, &bc, dialect)?.to_bytes());
         }
         pieces.push(unit.to_bytes());
         if !after.is_empty() {
-            pieces.push(subset(base, after, &am, &ac, dialect).to_bytes());
+            pieces.push(subset(base, after, &am, &ac, dialect)?.to_bytes());
         }
     } else {
-        pieces.push(subset(base, kept, keep_m, keep_c, dialect).to_bytes());
+        pieces.push(subset(base, kept, keep_m, keep_c, dialect)?.to_bytes());
         pieces.push(unit.to_bytes());
     }
     let mut keep = metadata_names(base);
@@ -645,23 +647,22 @@ fn is_ns_value(kind: u8) -> bool {
 }
 
 /// The ABC with only `scripts` and the kept methods and classes, renumbered in their order. Constants and metadata
-/// are copied whole; the encoder writes only what is used.
-fn subset(abc: &Abc, scripts: &[usize], keep_m: &[bool], keep_c: &[bool], dialect: Dialect) -> Abc {
-    let mut out = subset_shape(abc, scripts, keep_m, keep_c, dialect);
+/// are copied whole; the encoder writes only what is used. None when some body cannot be renumbered.
+fn subset(abc: &Abc, scripts: &[usize], keep_m: &[bool], keep_c: &[bool], dialect: Dialect) -> Option<Abc> {
+    let mut out = subset_shape(abc, scripts, keep_m, keep_c, dialect)?;
     out.constants = abc.constants.clone();
-    out
+    Some(out)
 }
 
 /// `subset` with only the constants it uses, so that splitting a large ABC into its scripts does not copy its
 /// whole constant pool once per script.
-fn subset_compact(abc: &Abc, scripts: &[usize], keep_m: &[bool], keep_c: &[bool], dialect: Dialect) -> Abc {
-    let mut out = subset_shape(abc, scripts, keep_m, keep_c, dialect);
-    compact(&mut out, &abc.constants, dialect);
-    out
+fn subset_compact(abc: &Abc, scripts: &[usize], keep_m: &[bool], keep_c: &[bool], dialect: Dialect) -> Option<Abc> {
+    let mut out = subset_shape(abc, scripts, keep_m, keep_c, dialect)?;
+    compact(&mut out, &abc.constants, dialect).then_some(out)
 }
 
 /// `subset` without constants: its indexes still point into `abc`'s pools.
-fn subset_shape(abc: &Abc, scripts: &[usize], keep_m: &[bool], keep_c: &[bool], dialect: Dialect) -> Abc {
+fn subset_shape(abc: &Abc, scripts: &[usize], keep_m: &[bool], keep_c: &[bool], dialect: Dialect) -> Option<Abc> {
     // Kept indexes in order, so that splitting a large ABC into its scripts only touches what each one keeps.
     let kept = |keep: &[bool]| -> Vec<usize> { keep.iter().enumerate().filter(|(_, k)| **k).map(|(i, _)| i).collect() };
     let (km, kc) = (kept(keep_m), kept(keep_c));
@@ -707,11 +708,14 @@ fn subset_shape(abc: &Abc, scripts: &[usize], keep_m: &[bool], keep_c: &[bool], 
         let mut b = abc.bodies[bi].clone();
         b.method = m(b.method);
         b.traits = fix(&b.traits);
-        remap_code(&mut b, dialect, &|kind, v| match kind {
+        let remapped = remap_code(&mut b, dialect, &|kind, v| match kind {
             Operand::MethodIndex => mm(v as usize).map(|x| x as i64),
             Operand::ClassIndex => cm(v as usize).map(|x| x as i64),
             _ => None,
         });
+        if !remapped {
+            return None;
+        }
         out.bodies.push(b);
     }
     out.body_of = vec![None; out.methods.len()];
@@ -720,7 +724,7 @@ fn subset_shape(abc: &Abc, scripts: &[usize], keep_m: &[bool], keep_c: &[bool], 
             *s = Some(i);
         }
     }
-    out
+    Some(out)
 }
 
 #[derive(Clone, Copy)]
@@ -736,8 +740,9 @@ enum Ref {
 }
 
 /// Replaces every constant index `abc` holds with what `f` returns for it. Multinames, namespace sets and namespaces
-/// are not followed into the pools.
-fn map_refs(abc: &mut Abc, dialect: Dialect, f: &dyn Fn(Ref, usize) -> usize) {
+/// are not followed into the pools. False when some body could not be decoded or re-encoded.
+#[must_use]
+fn map_refs(abc: &mut Abc, dialect: Dialect, f: &dyn Fn(Ref, usize) -> usize) -> bool {
     let decimal = abc.minor >= 17;
     let value = |v: &mut ValueKind| {
         let r = match v.kind {
@@ -787,13 +792,14 @@ fn map_refs(abc: &mut Abc, dialect: Dialect, f: &dyn Fn(Ref, usize) -> usize) {
     for s in &mut abc.scripts {
         traits(&mut s.traits);
     }
+    let mut ok = true;
     for b in &mut abc.bodies {
         traits(&mut b.traits);
         for e in &mut b.exceptions {
             e.type_name = f(Ref::Mn, e.type_name);
             e.var_name = f(Ref::Mn, e.var_name);
         }
-        remap_code(b, dialect, &|kind, v| {
+        ok &= remap_code(b, dialect, &|kind, v| {
             let r = match kind {
                 Operand::StringIndex => Ref::Str,
                 Operand::IntIndex => Ref::Int,
@@ -808,17 +814,23 @@ fn map_refs(abc: &mut Abc, dialect: Dialect, f: &dyn Fn(Ref, usize) -> usize) {
             Some(f(r, v as usize) as i64)
         });
     }
+    ok
 }
 
 /// Gives `abc`, whose indexes point into `pool`, its own pools with only the constants it uses, in `pool`'s order.
-fn compact(abc: &mut Abc, pool: &Constants, dialect: Dialect) {
+/// False, with `abc` left unusable, when some body could not be decoded or re-encoded.
+#[must_use]
+fn compact(abc: &mut Abc, pool: &Constants, dialect: Dialect) -> bool {
     let used: RefCell<[Vec<usize>; 8]> = RefCell::default();
-    map_refs(abc, dialect, &|r, i| {
+    let read = map_refs(abc, dialect, &|r, i| {
         if i != 0 {
             used.borrow_mut()[r as usize].push(i);
         }
         i
     });
+    if !read {
+        return false;
+    }
     let mut used = used.into_inner();
     let mut sets = Vec::new();
     let mut todo = std::mem::take(&mut used[Ref::Mn as usize]);
@@ -880,8 +892,9 @@ fn compact(abc: &mut Abc, pool: &Constants, dialect: Dialect) {
             Multiname::TypeName { name, params } => Multiname::TypeName { name: at(Ref::Mn, *name), params: params.iter().map(|&p| at(Ref::Mn, p)).collect() },
         }))
         .collect();
-    map_refs(abc, dialect, &|r, i| at(r, i));
+    let mapped = map_refs(abc, dialect, &|r, i| at(r, i));
     abc.constants = c;
+    mapped
 }
 
 /// Finds or adds constants of another ABC; private namespaces are always added.
@@ -1074,7 +1087,7 @@ fn append(dst: &mut Abc, src: &Abc) -> Result<(), ParseError> {
         b.method += moff;
         b.traits = traits(&b.traits);
         b.exceptions = b.exceptions.iter().map(|e| Exception { type_name: mn_of(e.type_name), var_name: mn_of(e.var_name), ..e.clone() }).collect();
-        remap_code(&mut b, dialect, &|kind, v| {
+        let remapped = remap_code(&mut b, dialect, &|kind, v| {
             let v = v as usize;
             Some((match kind {
                 Operand::MultinameIndex => mn_of(v),
@@ -1090,6 +1103,9 @@ fn append(dst: &mut Abc, src: &Abc) -> Result<(), ParseError> {
                 _ => return None,
             }) as i64)
         });
+        if !remapped {
+            return Err(fail("the compiled code could not be linked into the ABC"));
+        }
         dst.bodies.push(b);
     }
     dst.body_of = vec![None; dst.methods.len()];
@@ -1102,8 +1118,10 @@ fn append(dst: &mut Abc, src: &Abc) -> Result<(), ParseError> {
 }
 
 /// Re-encodes a body with some operands replaced, keeping branches and exceptions pointing at the same instructions.
-fn remap_code(b: &mut crate::abc::MethodBody, dialect: Dialect, f: &dyn Fn(Operand, i64) -> Option<i64>) {
-    let Ok(code) = decode(&b.code, dialect) else { return };
+/// False when the body cannot be decoded, or an operand had to change and the body could not be re-encoded.
+#[must_use]
+fn remap_code(b: &mut crate::abc::MethodBody, dialect: Dialect, f: &dyn Fn(Operand, i64) -> Option<i64>) -> bool {
+    let Ok(code) = decode(&b.code, dialect) else { return false };
     let mut out = code.clone();
     let mut changed = false;
     for i in &mut out {
@@ -1116,10 +1134,11 @@ fn remap_code(b: &mut crate::abc::MethodBody, dialect: Dialect, f: &dyn Fn(Opera
             }
         }
     }
-    if changed {
-        let keep: Vec<usize> = (0..out.len()).collect();
-        let _ = reencode(b, &code, &out, &keep);
+    if !changed {
+        return true;
     }
+    let keep: Vec<usize> = (0..out.len()).collect();
+    reencode(b, &code, &out, &keep).is_some()
 }
 
 /// Writes the instructions of `out` at `keep` (indexes into `code`, the body's decoded form), moving branch targets
@@ -1137,10 +1156,11 @@ fn reencode(b: &mut crate::abc::MethodBody, code: &[Instruction], out: &[Instruc
         }
     }
     new_off[code.len()] = a;
-    let total = code.last().map_or(0, |i| i.offset + i.len);
+    let total = code.last().map_or(0, |i| i.offset + i.len) as i64;
     let map = |old: i64| -> Option<i64> {
-        if old as usize == total {
-            return Some(a as i64);
+        // A target at or past the end is a dead jump the compiler left behind: it keeps its distance from the end.
+        if old >= total {
+            return Some(a as i64 + old - total);
         }
         code.binary_search_by_key(&(old as usize), |i| i.offset).ok().map(|p| new_off[p] as i64)
     };
@@ -1194,4 +1214,19 @@ fn strip_class_init(b: &mut crate::abc::MethodBody, class: usize, dialect: Diale
     }
     let keep: Vec<usize> = (0..code.len()).filter(|&p| p < j || p > e).collect();
     reencode(b, &code, &code, &keep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dead_jump_past_the_end_survives_a_remap() {
+        // getlex 1; pop; returnvoid; jump +4, which lands 4 bytes past the end.
+        let code = vec![0x60, 0x01, 0x29, 0x47, 0x10, 0x04, 0x00, 0x00];
+        let mut b = crate::abc::MethodBody { method: 0, max_stack: 1, max_regs: 1, init_scope_depth: 0, max_scope_depth: 1, code, exceptions: Vec::new(), traits: Vec::new() };
+        let ok = remap_code(&mut b, Dialect::of(46, 16), &|k, v| matches!(k, Operand::MultinameIndex).then_some(v + 200));
+        assert!(ok);
+        assert_eq!(b.code, vec![0x60, 0xc9, 0x01, 0x29, 0x47, 0x10, 0x04, 0x00, 0x00]);
+    }
 }
