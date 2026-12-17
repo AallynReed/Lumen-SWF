@@ -10,6 +10,9 @@ pub fn format_address(a: u64) -> String {
 }
 
 fn number(v: f64) -> String {
+    if v == 0.0 && v.is_sign_negative() {
+        return "-0".into();
+    }
     if v.fract() == 0.0 && v >= i32::MIN as f64 && v <= i32::MAX as f64 {
         return format!("{}", v as i32);
     }
@@ -25,10 +28,21 @@ pub fn value_to_string(v: &Value, pool: Option<&[String]>) -> String {
         },
         Value::Str(s) => format!("\"{}\"", escape_as(s)),
         Value::Register(n) => format!("register{n}"),
-        Value::Float(f) => format!("{}f", number(*f as f64)),
+        Value::Float(f) => {
+            if *f == 0.0 && f.is_sign_negative() {
+                "-0.0f".into()
+            } else {
+                format!("{}f", number(*f as f64))
+            }
+        }
         Value::Double(d) => {
             let s = number(*d);
-            if s.bytes().all(|b| b.is_ascii_digit()) && !s.is_empty() { format!("{s}.0") } else { s }
+            let digits = s.strip_prefix('-').unwrap_or(&s);
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                format!("{s}.0")
+            } else {
+                s
+            }
         }
         Value::Int(i) => i.to_string(),
         Value::Bool(b) => b.to_string(),
