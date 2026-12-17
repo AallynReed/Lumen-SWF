@@ -119,7 +119,7 @@ fn dxt(d: &[u8], width: usize, height: usize, format: u32, px: &mut [u32]) {
             for i in 0..16 {
                 let mut p = colors[((indices >> (2 * i)) & 3) as usize];
                 if format == DXT3 {
-                    p = (p & 0xff_ffff) | (((d[at + i / 2] as u32) >> (4 * (i % 2))) & 15) * 17 << 24;
+                    p = (p & 0xff_ffff) | ((((d[at + i / 2] as u32) >> (4 * (i % 2))) & 15) * 17) << 24;
                 } else if format == DXT5 {
                     p = (p & 0xff_ffff) | alpha[((alpha_indices >> (3 * i)) & 7) as usize] << 24;
                 }
@@ -407,25 +407,102 @@ impl External {
         Ok(External { width, height, pixel, kind, format, length, scale, file_name, resource, replacement })
     }
 
+    /// The companion texture filename stored in this tag.
+    pub fn companion_name(&self) -> String {
+        String::from_utf8_lossy(&self.file_name).into_owned()
+    }
+
+    /// Decode a companion-backed bitmap using an explicitly supplied companion buffer (without
+    /// consulting the process-global registry) so old/new diff sides cannot cross-contaminate.
+    pub fn image_for_diff_with(&self, texture: Option<&[u8]>) -> Result<RgbaImage> {
+        let name = self.companion_name();
+        let Some(texture) = texture else {
+            return err(format!("IggyExternalImage: companion .raw.iggytex is missing: {name}"));
+        };
+        let (ty, offset, format, w, h) = self.resource;
+        if ty != 8 || offset == u32::MAX {
+            return err(format!("IggyExternalImage: companion .raw.iggytex has no decoded texture resource: {name}"));
+        }
+        external_image(texture, (offset, format, w, h), (self.width, self.height), self.scale)
+            .map_err(|e| crate::error::Error::Other(format!("IggyExternalImage: cannot decode companion .raw.iggytex {name}: {e}")))
+    }
+
+    /// Decode a companion-backed bitmap without substituting preview pixels.
+    pub fn image_for_diff(&self) -> Result<RgbaImage> {
+        let name = self.companion_name();
+        let texture = lookup_companion(&name);
+        self.image_for_diff_with(texture.as_deref().map(Vec::as_slice))
+    }
+
     /// The pixels from the registered companion file, or a red placeholder.
     pub fn image(&self) -> RgbaImage {
-        let name = String::from_utf8_lossy(&self.file_name).to_ascii_lowercase();
-        let texture = COMPANIONS.lock().unwrap().iter().rev().find(|c| c.0 == name).map(|c| c.1.clone());
-        let (ty, offset, format, w, h) = self.resource;
-        if let Some(t) = texture.filter(|_| ty == 8 && offset != u32::MAX) {
-            if let Ok(img) = external_image(&t, (offset, format, w, h), (self.width, self.height), self.scale) {
-                return img;
+        match self.image_for_diff() {
+            Ok(img) => img,
+            Err(_) => {
+                let ok = self.width > 0 && self.height > 0 && self.width as u64 * self.height as u64 <= 67_108_864;
+                let (w, h) = if ok { (self.width, self.height) } else { (1, 1) };
+                RgbaImage::from_pixel(w, h, image::Rgba([255, 0, 0, 255]))
             }
         }
-        let ok = self.width > 0 && self.height > 0 && self.width as u64 * self.height as u64 <= 67_108_864;
-        let (w, h) = if ok { (self.width, self.height) } else { (1, 1) };
-        RgbaImage::from_pixel(w, h, image::Rgba([255, 0, 0, 255]))
     }
 }
-
 static COMPANIONS: Mutex<Vec<(String, Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
+
+/// Looks up the most recently registered global companion texture matching `file_name`.
+pub(crate) fn lookup_companion(file_name: &str) -> Option<Arc<Vec<u8>>> {
+    let key = file_name.to_ascii_lowercase();
+    COMPANIONS.lock().unwrap().iter().rev().find(|c| c.0 == key).map(|c| c.1.clone())
+}
 
 /// Makes a companion texture file available to the external bitmaps naming it.
 pub fn register_companion(file_name: &str, data: Vec<u8>) {
     COMPANIONS.lock().unwrap().push((file_name.to_ascii_lowercase(), Arc::new(data)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{register_companion, External};
+
+    fn external(file_name: &str) -> External {
+        External {
+            width: 1,
+            height: 1,
+            pixel: 0,
+            kind: 0,
+            format: 0,
+            length: 4,
+            scale: [1.0, 1.0, 0.0, 0.0],
+            file_name: file_name.as_bytes().to_vec(),
+            resource: (8, 0, 0, 1, 1),
+            replacement: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn missing_companion_is_a_diff_error_and_a_red_preview() {
+        let image = external("lumen-test-missing.raw.iggytex");
+        let error = image.image_for_diff().unwrap_err().to_string();
+        assert!(error.contains("IggyExternalImage"), "{error}");
+        assert!(error.contains("companion .raw.iggytex is missing"), "{error}");
+        assert_eq!(image.image().get_pixel(0, 0).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn corrupt_companion_is_a_diff_error_and_a_red_preview() {
+        register_companion("lumen-test-corrupt.raw.iggytex", vec![1, 2]);
+        let image = external("lumen-test-corrupt.raw.iggytex");
+        let error = image.image_for_diff().unwrap_err().to_string();
+        assert!(error.contains("IggyExternalImage"), "{error}");
+        assert!(error.contains("cannot decode companion .raw.iggytex"), "{error}");
+        assert!(error.contains("lumen-test-corrupt.raw.iggytex"), "{error}");
+        assert!(error.contains("texture resource outside companion file"), "{error}");
+        assert_eq!(image.image().get_pixel(0, 0).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn registered_companion_decodes_for_diff() {
+        register_companion("lumen-test-valid.raw.iggytex", vec![10, 20, 30, 255]);
+        let image = external("lumen-test-valid.raw.iggytex");
+        assert_eq!(image.image_for_diff().unwrap().get_pixel(0, 0).0, [10, 20, 30, 255]);
+    }
 }
