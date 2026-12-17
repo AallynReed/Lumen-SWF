@@ -95,13 +95,15 @@ pub fn edit_text_raw(tag: &Tag) -> Result<(String, bool)> {
     Rect::read(&mut r)?;
     let f1 = r.u8()?;
     let f2 = r.u8()?;
-    if f1 & 0x01 != 0 {
+    let has_font = f1 & 0x01 != 0;
+    let has_font_class = f2 & 0x80 != 0;
+    if has_font {
         r.u16()?;
     }
-    if f2 & 0x80 != 0 {
+    if has_font_class {
         r.string()?;
     }
-    if f1 & 0x01 != 0 {
+    if has_font || has_font_class {
         r.u16()?;
     }
     if f1 & 0x04 != 0 {
@@ -151,8 +153,29 @@ fn strip_html(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::io::Writer;
+    use crate::tags::{code::DEFINE_EDIT_TEXT, Tag};
+    use crate::types::Rect;
+
     #[test]
     fn html_to_plain() {
         assert_eq!(super::strip_html("<p align=\"left\"><font face=\"A\">Hi &amp; bye</font></p><p>2</p>"), "Hi & bye\n2");
+    }
+
+    #[test]
+    fn edit_text_with_only_has_font_class_skips_height_before_var_and_text() {
+        let mut w = Writer::new();
+        w.u16(5);
+        Rect { x_min: 0, x_max: 200, y_min: 0, y_max: 100 }.write(&mut w);
+        // f1: HasText (0x80), HasFont = 0
+        w.u8(0x80);
+        // f2: HasFontClass (0x80)
+        w.u8(0x80);
+        w.string("SharedFont");
+        w.u16(240); // FontHeight (present because HasFontClass is set)
+        w.string("scoreVar");
+        w.string("Actual Text");
+        let tag = Tag::new(DEFINE_EDIT_TEXT, w.data);
+        assert_eq!(super::edit_text(&tag).unwrap(), "Actual Text");
     }
 }

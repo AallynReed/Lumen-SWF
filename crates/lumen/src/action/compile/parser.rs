@@ -388,82 +388,111 @@ impl<'a> Parser<'a> {
     }
 
     /// `on(...)`/`onClipEvent(...)` before the body of a button condition or clip event.
+    /// Clip action headers can combine `onClipEvent(...)`, `on(...)` and `unknownFlags(0x...)`,
+    /// as emitted by `scripts::clip_header`.
     fn header(&mut self, target: Target) -> R<Option<Events>> {
         if target == Target::Actions {
             return Ok(None);
         }
-        let s = self.lex()?;
-        let word = s.text();
-        let ok = s.t == T::Identifier && (word == "on" || (target == Target::ClipAction && word == "onClipEvent"));
+        let first = self.lex()?;
+        let word = first.text();
+        let ok = first.t == T::Identifier
+            && (word == "on" || (target == Target::ClipAction && matches!(word.as_str(), "onClipEvent" | "unknownFlags")));
         if !ok {
             let what = if target == Target::ButtonCond { "on" } else { "on or onClipEvent" };
-            return err(self.line(), format!("{what} keyword expected but {:?} found", s.t));
+            return err(self.line(), format!("{what} keyword expected but {:?} found", first.t));
         }
-        self.expected_type(&[T::ParentOpen])?;
         let mut ev = Events::default();
-        if word == "on" {
-            let mut s = self.lex()?;
-            let mut empty = true;
-            while s.t == T::Identifier {
-                empty = false;
-                let name = s.text();
-                let clip = |n: u32| Some(1u32 << (31 - n));
-                let bit: Option<u32> = if target == Target::ButtonCond {
-                    match name.as_str() {
-                        "press" => Some(0x0400),
-                        "release" => Some(0x0800),
-                        "releaseOutside" => Some(0x4000),
-                        "rollOver" => Some(0x0100),
-                        "rollOut" => Some(0x0200),
-                        "dragOut" => Some(0x1000),
-                        "dragOver" => Some(0x2000),
-                        "keyPress" => None,
-                        _ => return err(self.line(), "Unrecognized event type"),
-                    }
-                } else {
-                    match name.as_str() {
-                        "press" => clip(13),
-                        "release" => clip(12),
-                        "releaseOutside" => clip(11),
-                        "rollOver" => clip(10),
-                        "rollOut" => clip(9),
-                        "dragOut" => clip(23),
-                        "dragOver" => clip(8),
-                        "initialize" => clip(14),
-                        "construct" => clip(21),
-                        "keyPress" => None,
-                        _ => return err(self.line(), "Unrecognized event type"),
-                    }
-                };
-                match bit {
-                    Some(bit) => ev.flags |= bit,
-                    None => {
-                        let k = self.lex()?;
-                        if k.t != T::String {
-                            return err(self.line(), format!("String expected but {:?} found", k.t));
-                        }
-                        ev.key = string_to_key(&k.text()).ok_or_else(|| CompileError { line: self.line(), message: "Invalid key".into() })?;
-                        if target == Target::ClipAction {
-                            ev.flags |= 1 << (31 - 22);
-                        }
-                    }
-                }
-                s = self.lex()?;
-                if s.t == T::ParentClose {
-                    break;
-                }
-                self.expected(&s, &[T::Comma])?;
-                s = self.lex()?;
+        let mut clause = word;
+        loop {
+            match clause.as_str() {
+                "on" => self.on_header(target, &mut ev)?,
+                "onClipEvent" => self.clip_event_header(&mut ev)?,
+                "unknownFlags" => self.unknown_flags_header(&mut ev)?,
+                _ => unreachable!(),
             }
-            self.expected(&s, &[T::ParentClose])?;
-            if empty {
-                return err(self.line(), "condition must be non empty");
-            }
-        } else {
             let s = self.lex()?;
-            if s.t != T::Identifier {
-                return err(self.line(), format!("Identifier expected but {:?} found", s.t));
+            if s.t == T::CurlyOpen {
+                break;
             }
+            if target == Target::ClipAction && s.t == T::Identifier && matches!(s.text().as_str(), "on" | "onClipEvent" | "unknownFlags") {
+                clause = s.text();
+                continue;
+            }
+            self.expected(&s, &[T::CurlyOpen])?;
+        }
+        Ok(Some(ev))
+    }
+
+    fn on_header(&mut self, target: Target, ev: &mut Events) -> R<()> {
+        self.expected_type(&[T::ParentOpen])?;
+        let mut s = self.lex()?;
+        let mut empty = true;
+        while s.t == T::Identifier {
+            empty = false;
+            let name = s.text();
+            let clip = |n: u32| Some(1u32 << (31 - n));
+            let bit: Option<u32> = if target == Target::ButtonCond {
+                match name.as_str() {
+                    "press" => Some(0x0400),
+                    "release" => Some(0x0800),
+                    "releaseOutside" => Some(0x4000),
+                    "rollOver" => Some(0x0100),
+                    "rollOut" => Some(0x0200),
+                    "dragOut" => Some(0x1000),
+                    "dragOver" => Some(0x2000),
+                    "keyPress" => None,
+                    _ => return err(self.line(), "Unrecognized event type"),
+                }
+            } else {
+                match name.as_str() {
+                    "press" => clip(13),
+                    "release" => clip(12),
+                    "releaseOutside" => clip(11),
+                    "rollOver" => clip(10),
+                    "rollOut" => clip(9),
+                    "dragOut" => clip(23),
+                    "dragOver" => clip(8),
+                    "initialize" => clip(14),
+                    "construct" => clip(21),
+                    "keyPress" => None,
+                    _ => return err(self.line(), "Unrecognized event type"),
+                }
+            };
+            match bit {
+                Some(bit) => ev.flags |= bit,
+                None => {
+                    let k = self.lex()?;
+                    if k.t != T::String {
+                        return err(self.line(), format!("String expected but {:?} found", k.t));
+                    }
+                    ev.key = string_to_key(&k.text()).ok_or_else(|| CompileError { line: self.line(), message: "Invalid key".into() })?;
+                    if target == Target::ClipAction {
+                        ev.flags |= 1 << (31 - 22);
+                    }
+                }
+            }
+            s = self.lex()?;
+            if s.t == T::ParentClose {
+                break;
+            }
+            self.expected(&s, &[T::Comma])?;
+            s = self.lex()?;
+        }
+        self.expected(&s, &[T::ParentClose])?;
+        if empty {
+            return err(self.line(), "condition must be non empty");
+        }
+        Ok(())
+    }
+
+    fn clip_event_header(&mut self, ev: &mut Events) -> R<()> {
+        self.expected_type(&[T::ParentOpen])?;
+        let mut s = self.lex()?;
+        if s.t != T::Identifier {
+            return err(self.line(), format!("Identifier expected but {:?} found", s.t));
+        }
+        loop {
             let n = match s.text().as_str() {
                 "keyUp" => 0,
                 "keyDown" => 1,
@@ -477,10 +506,28 @@ impl<'a> Parser<'a> {
                 _ => return err(self.line(), "Unrecognized clipEvent type"),
             };
             ev.flags |= 1 << (31 - n);
-            self.expected_type(&[T::ParentClose])?;
+            s = self.lex()?;
+            if s.t == T::ParentClose {
+                break;
+            }
+            self.expected(&s, &[T::Comma])?;
+            s = self.lex()?;
+            if s.t != T::Identifier {
+                return err(self.line(), format!("Identifier expected but {:?} found", s.t));
+            }
         }
-        self.expected_type(&[T::CurlyOpen])?;
-        Ok(Some(ev))
+        Ok(())
+    }
+
+    fn unknown_flags_header(&mut self, ev: &mut Events) -> R<()> {
+        self.expected_type(&[T::ParentOpen])?;
+        let s = self.lex()?;
+        self.expected(&s, &[T::Integer])?;
+        let V::Int(n) = s.v else { unreachable!() };
+        let bits = u32::try_from(n).map_err(|_| CompileError { line: self.line(), message: "unknownFlags value is out of range".into() })?;
+        ev.flags |= bits;
+        self.expected_type(&[T::ParentClose])?;
+        Ok(())
     }
 
     fn lex(&mut self) -> R<Sym> {

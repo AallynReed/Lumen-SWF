@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use crate::container::{self, Compression, EncodeOptions, Header};
 use crate::error::Result;
 use crate::io::{Reader, Writer};
@@ -17,6 +20,14 @@ pub struct Swf {
     pub file_trailer: Vec<u8>,
     pub warnings: Vec<String>,
     original_body_len: usize,
+    /// Companion `.raw.iggytex` textures bound specifically to this SWF (keyed by
+    /// ASCII-lowercased filename) so old/new comparisons never cross-contaminate via the
+    /// process-global registry.
+    iggy_companions: BTreeMap<String, Arc<Vec<u8>>>,
+    /// Set when this SWF came from an Iggy file whose companion lookup was resolved
+    /// locally (even if the sidecar was absent). Prevents global fallback for missing
+    /// companions.
+    iggy_companions_isolated: bool,
 }
 
 pub struct SaveOptions {
@@ -54,6 +65,8 @@ impl Swf {
             file_trailer: decoded.trailer,
             warnings,
             original_body_len: body.len(),
+            iggy_companions: BTreeMap::new(),
+            iggy_companions_isolated: false,
         })
     }
 
@@ -78,6 +91,8 @@ impl Swf {
             file_trailer: Vec::new(),
             warnings: Vec::new(),
             original_body_len: usize::MAX,
+            iggy_companions: BTreeMap::new(),
+            iggy_companions_isolated: false,
         }
     }
 
@@ -90,6 +105,47 @@ impl Swf {
     pub fn file_attributes(&self) -> Option<u32> {
         let t = self.timeline.tags.iter().find(|t| t.code == code::FILE_ATTRIBUTES)?;
         Reader::new(&t.body).u32().ok()
+    }
+
+    /// The root-timeline frame rate in its exact on-disk 8.8 fixed-point form, so
+    /// comparisons and renders never round through `f32`. Falls back to converting the live
+    /// `frame_rate` field whenever it was edited in memory without re-saving.
+    pub fn frame_rate_8_8(&self) -> u16 {
+        let mut r = Reader::new(&self.movie_header_raw);
+        if Rect::read(&mut r).is_ok() {
+            if let Ok(raw) = r.u16() {
+                if raw as f32 / 256.0 == self.frame_rate {
+                    return raw;
+                }
+            }
+        }
+        (self.frame_rate * 256.0).round() as u16
+    }
+
+    /// Binds a companion `.raw.iggytex` texture directly to this SWF instance without
+    /// modifying the process-global companion registry.
+    pub fn attach_iggy_companion(&mut self, file_name: &str, data: Vec<u8>) {
+        self.iggy_companions
+            .insert(file_name.to_ascii_lowercase(), Arc::new(data));
+        self.iggy_companions_isolated = true;
+    }
+
+    /// Marks this SWF as authoritatively resolved for Iggy companions even when no
+    /// sidecar was found, so comparisons never fall back to the process-global table.
+    pub(crate) fn isolate_iggy_companions(&mut self) {
+        self.iggy_companions_isolated = true;
+    }
+
+    /// Looks up a companion `.raw.iggytex` texture bound directly to this SWF instance.
+    pub fn iggy_companion(&self, file_name: &str) -> Option<&[u8]> {
+        self.iggy_companions
+            .get(&file_name.to_ascii_lowercase())
+            .map(|data| data.as_slice())
+    }
+
+    /// Whether this SWF carries explicit per-SWF companion bindings.
+    pub fn has_iggy_companions(&self) -> bool {
+        self.iggy_companions_isolated || !self.iggy_companions.is_empty()
     }
 
     pub fn body_bytes(&self) -> Vec<u8> {
@@ -237,15 +293,9 @@ impl Swf {
             }
             if t.code == code::IMPORT_ASSETS || t.code == code::IMPORT_ASSETS2 {
                 let mut r = Reader::new(&t.body);
-                let ids = (|| -> Result<Vec<u16>> {
-                    r.string()?;
-                    if t.code == code::IMPORT_ASSETS2 {
-                        r.skip(2)?;
-                    }
-                    let n = r.u16()?;
-                    (0..n).map(|_| { let id = r.u16()?; r.string()?; Ok(id) }).collect()
-                })();
-                max = ids.unwrap_or_default().into_iter().fold(max, u16::max);
+                if let Ok((_, entries)) = crate::info::meta::import_assets(&mut r, t.code) {
+                    max = entries.into_iter().fold(max, |m, e| m.max(e.id));
+                }
             }
         });
         max + 1
@@ -288,5 +338,59 @@ impl Swf {
             }
         }
         go(&self.timeline, &mut Vec::new(), &mut f);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_rect() -> Rect {
+        Rect { x_min: 0, x_max: 800, y_min: 0, y_max: 600 }
+    }
+
+    #[test]
+    fn frame_rate_8_8_tracks_in_memory_edits_without_resave() {
+        let mut swf = Swf::new(
+            10,
+            empty_rect(),
+            24.0,
+            1,
+            vec![Tag::new(code::SHOW_FRAME, vec![]), Tag::new(code::END, vec![])],
+        );
+        assert_eq!(swf.frame_rate_8_8(), 24 * 256);
+
+        // Editing frame_rate in memory must immediately reflect in frame_rate_8_8().
+        swf.frame_rate = 25.0;
+        assert_eq!(swf.frame_rate_8_8(), 25 * 256);
+
+        // Fractional 8.8 values also stay exact.
+        swf.frame_rate = 29.5;
+        assert_eq!(swf.frame_rate_8_8(), (29.5f32 * 256.0) as u16);
+    }
+
+    #[test]
+    fn next_character_id_handles_import_assets2_with_sha1_digest() {
+        let mut body = b"shared.swf\0".to_vec();
+        body.extend([1, 1]); // downloadNow = 1, hasDigest = 1
+        // Put high bytes at the start of the 20-byte SHA-1 digest so reading count from digest
+        // bytes would misparse the entry list.
+        body.extend([0xff, 0xff]);
+        body.extend([0x11; 18]);
+        body.extend(1u16.to_le_bytes()); // count = 1
+        body.extend(42u16.to_le_bytes()); // imported character id = 42
+        body.extend_from_slice(b"Hero\0");
+        let swf = Swf::new(
+            10,
+            empty_rect(),
+            24.0,
+            1,
+            vec![
+                Tag::new(code::IMPORT_ASSETS2, body),
+                Tag::new(code::SHOW_FRAME, vec![]),
+                Tag::new(code::END, vec![]),
+            ],
+        );
+        assert_eq!(swf.next_character_id(), 43);
     }
 }
