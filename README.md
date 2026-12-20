@@ -154,6 +154,10 @@ Tests run locally before each push; CI only builds. The corpus tests read the te
 cargo test -p lumen --release
 ```
 
+## Contributing
+
+Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first: it covers the corpus, the full test run and the parity rules a PR has to meet. Security problems go through [SECURITY.md](SECURITY.md), and the project follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+
 ## Layout
 
 | Path | What |
