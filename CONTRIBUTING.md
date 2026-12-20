@@ -66,7 +66,7 @@ Each suite prints a line such as `AS3 decompile fixtures: 369/369 pass` and the 
 5. Large features are discussed in an issue first and split into PRs I can review one at a time. Each PR should build, pass the tests and be useful on its own.
 6. Don't weaken the tests. Don't add `#[ignore]`, remove cases, loosen comparisons or lower expected counts. Changing an expectation in `crates/lumen/tests/fixtures/*.json` is an output change under rule 2.
 7. No new dependencies without a reason in the PR description: what it does, and why the standard library or an existing dependency won't do.
-8. Don't change the version in `src-tauri/tauri.conf.json`. Releases are numbered by CI.
+8. Don't change the version in `src-tauri/tauri.conf.json`. I set the version myself.
 
 ### Checking parity with main
 
