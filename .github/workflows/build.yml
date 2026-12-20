@@ -1,6 +1,7 @@
 name: Build
 # Bundles the MSI and the CLI in parallel; tests run locally before pushing. Every push to main publishes
-# a release versioned 0.<phase>.<n> (see tools/version.mjs); pull requests only build.
+# a release versioned 0.<phase>.<n> (see tools/version.mjs); pull requests only build, and fail if they
+# change the version.
 on:
   push:
     branches: [main]
@@ -27,6 +28,17 @@ jobs:
       - name: Version
         id: version
         run: node tools/version.mjs
+
+  version-unchanged:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Version unchanged
+        run: node tools/check-version.mjs HEAD^1
 
   msi:
     needs: version
