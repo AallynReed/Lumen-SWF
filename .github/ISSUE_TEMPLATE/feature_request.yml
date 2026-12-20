@@ -14,6 +14,11 @@ body:
     attributes:
       label: How it could work
       description: Optional. A command, a button, an option, an example of the result.
+  - type: textarea
+    id: reference
+    attributes:
+      label: How JPEXS FFDec or mxmlc does it
+      description: Optional. If one of them already has this, which version and how it behaves.
   - type: dropdown
     id: where
     attributes:
@@ -22,3 +27,11 @@ body:
         - Desktop app
         - Command line (lumen-swf-cli)
         - Both
+  - type: dropdown
+    id: pr
+    attributes:
+      label: Would you send a PR?
+      description: For a large feature, describe the plan here and wait for my reply before writing it. See CONTRIBUTING.md.
+      options:
+        - "No"
+        - "Yes"

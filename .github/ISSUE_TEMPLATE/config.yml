@@ -3,3 +3,6 @@ contact_links:
   - name: Questions and help
     url: https://discord.gg/mE6MjKxBDf
     about: Ask on the Foxhearth Discord.
+  - name: Security issue
+    url: https://github.com/AallynReed/Lumen-SWF/security/advisories/new
+    about: Report it privately, not as a public issue.

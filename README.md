@@ -151,8 +151,12 @@ The MSI ends up in `target/release/bundle/msi/`. For development, run `npx tauri
 Tests run locally before each push; CI only builds. The corpus tests read the test corpus from `corpus/` and skip when it is missing:
 
 ```
-cargo test -p lumen --release
+cargo nextest run --release -p lumen
 ```
+
+## Contributing
+
+Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first: it covers the corpus, the full test run and the parity rules a PR has to meet. Security problems go through [SECURITY.md](SECURITY.md), and the project follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Layout
 
