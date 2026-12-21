@@ -106,15 +106,58 @@ pub fn script_packs(index: &Arc<index::AbcIndex>, abc: &Abc, deps: bool) -> Vec<
     script::swc_packs(&ctx, deps)
 }
 
+#[cfg(test)]
+thread_local! {
+    static BIG_STACK_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn big_stack_spawn_count() -> usize {
+    BIG_STACK_SPAWNS.with(|c| c.get())
+}
+
 /// Runs `f` on a thread with a large stack: the structuring code recurses once per nested block.
-/// On a dedicated [`BigStackPool`](pool::BigStackPool) worker the current thread already has a
-/// large stack, so `f` runs inline; anywhere else a scoped 1 GiB thread is spawned, preserving
-/// borrows and panic propagation.
+/// On a dedicated [`BigStackPool`](pool::BigStackPool) worker or an already-active `with_big_stack`
+/// thread the current thread already has a large stack, so `f` runs inline; anywhere else a scoped
+/// large-stack thread is spawned (falling back to smaller stacks or inline execution if the OS
+/// rejects the spawn, instead of panicking), preserving borrows and panic propagation.
 pub fn with_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     if pool::on_pool_worker() {
         return f();
     }
-    std::thread::scope(|s| std::thread::Builder::new().stack_size(1 << 30).spawn_scoped(s, f).expect("decompiler thread").join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+    let slot = std::sync::Mutex::new(Some(f));
+    let res = std::thread::scope(|s| {
+        let mut handle = None;
+        for stack_size in [1usize << 30, 64 << 20, 16 << 20] {
+            let slot_ref = &slot;
+            if let Ok(h) = std::thread::Builder::new().stack_size(stack_size).spawn_scoped(s, move || {
+                let _guard = pool::BigStackGuard::enter();
+                let task = slot_ref
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .expect("big-stack task");
+                task()
+            }) {
+                #[cfg(test)]
+                BIG_STACK_SPAWNS.with(|c| c.set(c.get() + 1));
+                handle = Some(h);
+                break;
+            }
+        }
+        handle.map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+    });
+    match res {
+        Some(v) => v,
+        None => {
+            // Every OS stack-sized thread spawn failed; run inline rather than panicking.
+            let task = slot
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("big-stack task");
+            task()
+        }
+    }
 }
 
 /// The script and class index of the public class named `class_name` (raw dotted name).
@@ -459,4 +502,21 @@ pub fn accessibility_with(index: &Arc<index::AbcIndex>, abc: &Abc, script: usize
         }));
         (root, items)
     })
+}
+
+#[cfg(test)]
+mod big_stack_tests {
+    use super::{big_stack_spawn_count, with_big_stack};
+
+    #[test]
+    fn nested_with_big_stack_reuses_active_thread() {
+        let before = big_stack_spawn_count();
+        let (outer, inner) = with_big_stack(|| {
+            let outer = std::thread::current().id();
+            let inner = with_big_stack(|| std::thread::current().id());
+            (outer, inner)
+        });
+        assert_eq!(outer, inner);
+        assert_eq!(big_stack_spawn_count() - before, 1);
+    }
 }
