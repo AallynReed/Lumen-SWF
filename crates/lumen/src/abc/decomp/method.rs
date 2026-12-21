@@ -1,6 +1,6 @@
 //! Method body decompilation.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -56,6 +56,54 @@ pub const TIMEOUT_SECS: u64 = 60;
 
 thread_local! {
     static DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    static CANONICAL_RECURSIVE_REFS: Cell<bool> = const { Cell::new(false) };
+    static RECURSIVE_REF_ORDINALS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// RAII guard enabling canonical placeholders (`??self` / `??outer#<depth>` / `??method#<ord>`)
+/// instead of raw `??method(N)` ABC method indices when printing recursive closures.
+pub(crate) struct CanonicalRecursiveRefsGuard {
+    prev_enabled: bool,
+    prev_ordinals: Vec<usize>,
+    /// Prevents moving the guard across threads, which would restore TLS on the wrong thread.
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for CanonicalRecursiveRefsGuard {
+    fn drop(&mut self) {
+        CANONICAL_RECURSIVE_REFS.set(self.prev_enabled);
+        RECURSIVE_REF_ORDINALS.with(|r| *r.borrow_mut() = std::mem::take(&mut self.prev_ordinals));
+    }
+}
+
+/// Enables canonical recursive closure placeholders for the lifetime of the returned guard.
+pub(crate) fn canonical_recursive_refs() -> CanonicalRecursiveRefsGuard {
+    let prev_enabled = CANONICAL_RECURSIVE_REFS.replace(true);
+    let prev_ordinals = RECURSIVE_REF_ORDINALS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    CanonicalRecursiveRefsGuard { prev_enabled, prev_ordinals, _not_send: std::marker::PhantomData }
+}
+
+fn format_recursive_ref(method: usize, call_stack: &[usize]) -> String {
+    if !CANONICAL_RECURSIVE_REFS.get() {
+        return format!("\u{a7}\u{a7}method({method})");
+    }
+    if let Some(idx) = call_stack.iter().rposition(|&m| m == method) {
+        let depth = call_stack.len() - 1 - idx;
+        if depth == 0 {
+            return "\u{a7}\u{a7}self".into();
+        }
+        return format!("\u{a7}\u{a7}outer#{depth}");
+    }
+    RECURSIVE_REF_ORDINALS.with(|r| {
+        let mut seen = r.borrow_mut();
+        let ord = if let Some(pos) = seen.iter().position(|&m| m == method) {
+            pos
+        } else {
+            seen.push(method);
+            seen.len() - 1
+        };
+        format!("\u{a7}\u{a7}method#{ord}")
+    })
 }
 
 /// Panic payload for a method that ran past its time limit.
@@ -1464,7 +1512,7 @@ pub fn print_new_function(it: &It, w: &mut Writer, ld: &LocalData) {
         _ => return,
     };
     if ld.seen_methods.contains(&method) {
-        w.append(&format!("\u{a7}\u{a7}method({method})"));
+        w.append(&format_recursive_ref(method, &ld.call_stack));
         w.note_recursive_reference();
         return;
     }

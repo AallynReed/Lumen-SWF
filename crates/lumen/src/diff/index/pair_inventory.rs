@@ -803,7 +803,7 @@ pub(super) fn collect_pair<'a, 'b>(
     }
 }
 
-fn record_incomplete_views(
+pub(super) fn record_incomplete_views(
     old_inv: &InputView<'_>,
     new_inv: &InputView<'_>,
     old_sprites: &[(Vec<usize>, [u8; 32])],

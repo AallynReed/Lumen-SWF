@@ -11,11 +11,14 @@
 //! resource definitions and action payloads (DoAction/DoInitAction and clip actions) are
 //! excluded, so a script edit cannot surface as an extra "asset" change.
 
+pub(super) mod as2;
+pub(super) mod as3_format;
 pub(super) mod emit;
+pub(super) mod frame_scan;
 pub(super) mod hash;
-#[allow(dead_code)]
 pub(super) mod pair_inventory;
 pub(super) mod pair;
+pub(super) mod scripts;
 mod tag_slots;
 
 use std::collections::BTreeMap;

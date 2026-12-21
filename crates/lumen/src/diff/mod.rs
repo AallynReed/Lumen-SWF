@@ -3,15 +3,21 @@
 
 mod align;
 mod as2_layout;
+mod ast;
 mod digest;
 mod encoder;
 mod frame_events;
 mod hungarian;
 mod image;
 mod index;
+mod inspect;
 mod lex;
 mod line_diff;
+mod metadata;
+mod names;
+mod pcode_norm;
 mod report;
+mod script;
 mod swf_meta;
 mod tag_meta;
 mod util;
@@ -185,6 +191,9 @@ fn compare(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool) -> Result<D
     }
     if includes(opts, DiffKind::Abc) {
         swf_meta::diff_abc_meta(old, new, opts, &mut report);
+    }
+    if includes(opts, DiffKind::Export(Kind::Scripts)) {
+        script::diff_scripts(old, new, &id_map, opts, parallel, &mut report);
     }
     report.sort();
     Ok(report)
