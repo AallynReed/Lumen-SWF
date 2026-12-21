@@ -574,28 +574,28 @@ pub(crate) fn execute_serial<R: Send>(
     // after that stay `None` — never overwritten by a guess.
     let mut used: HashSet<String> = HashSet::new();
     let mut prefix_known = true;
-    for (ai, (tag_path, abc)) in abcs.iter().enumerate() {
-        let Some(gi) = groups_by_tag.get(tag_path) else { continue };
-        let (ordinal, skippable, group) = &mut groups[*gi];
-        if plan.first_blocked_abc.is_some_and(|blocked| blocked < *ordinal) {
-            prefix_known = false;
-        }
-        if group.is_empty() {
-            continue;
-        }
-        if *skippable && !group.iter().any(|p| selected(p)) && (!prefix_known || group.iter().all(|p| p.path.is_some())) {
-            if prefix_known {
-                for p in group.iter() {
-                    if let Some(path) = &p.path {
-                        used.insert(super::fold_case(path));
+    with_big_stack(|| {
+        for (ai, (tag_path, abc)) in abcs.iter().enumerate() {
+            let Some(gi) = groups_by_tag.get(tag_path) else { continue };
+            let (ordinal, skippable, group) = &mut groups[*gi];
+            if plan.first_blocked_abc.is_some_and(|blocked| blocked < *ordinal) {
+                prefix_known = false;
+            }
+            if group.is_empty() {
+                continue;
+            }
+            if *skippable && !group.iter().any(|p| selected(p)) && (!prefix_known || group.iter().all(|p| p.path.is_some())) {
+                if prefix_known {
+                    for p in group.iter() {
+                        if let Some(path) = &p.path {
+                            used.insert(super::fold_case(path));
+                        }
                     }
                 }
+                continue;
             }
-            continue;
-        }
-        let seed = ctx_seeds.get_mut(ai).and_then(Option::take);
-        let mut pool_lost = false;
-        with_big_stack(|| {
+            let seed = ctx_seeds.get_mut(ai).and_then(Option::take);
+            let mut pool_lost = false;
             let mut ctx = match seed {
                 Some((custom_ns, display_ns)) => {
                     let display_ns = display_ns.unwrap_or_else(|| crate::abc::usages::colliding_multinames(abc));
@@ -623,12 +623,12 @@ pub(crate) fn execute_serial<R: Send>(
                         visit_selected(&ctx, abc, &pack, p, inspect, &mut outcome, input_id, false, abc_trust.get(p.abc).copied().unwrap_or(false));
                     }
                 }
-                return;
+                continue;
             }
 
             let Some(last_selected) = group.iter().rposition(|p| selected(p)) else {
                 prefix_known = false;
-                return;
+                continue;
             };
             let names = ctx.names();
             let mut cursor = 0;
@@ -663,8 +663,8 @@ pub(crate) fn execute_serial<R: Send>(
                     outcome.diags.push(unknown_diag(input_id, p));
                 }
             }
-        });
-    }
+        }
+    });
     outcome
 }
 
