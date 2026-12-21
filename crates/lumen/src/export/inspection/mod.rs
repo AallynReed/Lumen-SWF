@@ -485,7 +485,7 @@ pub(crate) fn ast_diagnostics(input_id: InputId, p: &SerialPack, ast: &PackAst<'
 
 /// The report kind, phase and human message for one evidence finding. Pure: the kind and the
 /// phase are decided by the evidence's kind alone, never by parsing any text.
-fn ast_diag_of(d: &crate::abc::decomp::inspection::InspectionDiagnostic) -> (DiagnosticKind, DiagnosticPhase, String) {
+pub(crate) fn ast_diag_of(d: &crate::abc::decomp::inspection::InspectionDiagnostic) -> (DiagnosticKind, DiagnosticPhase, String) {
     use crate::abc::decomp::inspection::DiagnosticKind as Src;
     match d.kind {
         Src::ConversionFailed { timeout: true } => (DiagnosticKind::Timeout, DiagnosticPhase::Convert, format!("method {}: conversion timed out", d.method)),

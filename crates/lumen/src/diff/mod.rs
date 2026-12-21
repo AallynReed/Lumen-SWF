@@ -1,29 +1,28 @@
+#![allow(dead_code)]
 //! Compare SWF headers, assets, and scripts and render deterministic plain-text diffs.
 
-#[allow(dead_code)]
 mod align;
-#[allow(dead_code)]
+mod as2_layout;
 mod digest;
-#[allow(dead_code)]
 mod encoder;
-#[allow(dead_code)]
 mod frame_events;
-#[allow(dead_code)]
 mod hungarian;
-#[allow(dead_code)]
+mod image;
+mod index;
 mod lex;
-#[allow(dead_code)]
 mod line_diff;
-#[allow(dead_code)]
 mod report;
-#[allow(dead_code)]
+mod swf_meta;
+mod tag_meta;
 mod util;
 
 use std::collections::BTreeSet;
 
 use serde::Serialize;
 
+use crate::abc::decomp::BigStackPool;
 use crate::export::Kind;
+use crate::{Result, Swf};
 
 pub use report::*;
 
@@ -148,7 +147,117 @@ impl Default for DiffOptions {
     }
 }
 
+/// Primary entry point: compares two parsed SWFs.
+pub fn diff_swfs(old: &Swf, new: &Swf, opts: &DiffOptions) -> Result<DiffReport> {
+    compare(old, new, opts, false)
+}
+
+/// Pool-backed entry point for parallel multi-core inspection (reusable by CLI and desktop).
+pub fn diff_swfs_with_pool(
+    pool: &BigStackPool,
+    old: &Swf,
+    new: &Swf,
+    opts: &DiffOptions,
+) -> Result<DiffReport> {
+    pool.install(|| compare(old, new, opts, true))
+}
+
+fn compare(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool) -> Result<DiffReport> {
+    if opts.rename_threshold_bps > 10_000 {
+        return Err(crate::Error::Other(
+            "rename threshold must be in 0..=10000 basis points".into(),
+        ));
+    }
+    let normalized;
+    let opts = if opts.filter.as_deref().is_some_and(str::is_empty) {
+        normalized = DiffOptions { filter: None, ..opts.clone() };
+        &normalized
+    } else {
+        opts
+    };
+    let mut report = DiffReport::new(opts);
+    let id_map = index::diff_assets(old, new, opts, parallel, &mut report);
+    if includes(opts, DiffKind::Swf) {
+        swf_meta::diff_swf_meta(old, new, opts, &mut report);
+    }
+    if includes(opts, DiffKind::Bindings) {
+        swf_meta::diff_bindings(old, new, &id_map, opts, &mut report);
+    }
+    if includes(opts, DiffKind::Abc) {
+        swf_meta::diff_abc_meta(old, new, opts, &mut report);
+    }
+    report.sort();
+    Ok(report)
+}
+
 #[allow(dead_code)]
 pub fn includes(opts: &DiffOptions, kind: DiffKind) -> bool {
     opts.kinds.is_empty() || opts.kinds.contains(&kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{diff_swfs, DiffOptions};
+    use crate::tags::code;
+    use crate::types::Rect;
+    use crate::{Swf, Tag};
+
+    fn minimal_swf(frame_rate: f32, tags: Vec<Tag>) -> Swf {
+        let swf = Swf::new(
+            10,
+            Rect { x_min: 0, x_max: 2000, y_min: 0, y_max: 2000 },
+            frame_rate,
+            1,
+            tags,
+        );
+        let bytes = swf
+            .save(&crate::SaveOptions { compression: crate::Compression::None, encrypt: false })
+            .unwrap();
+        Swf::parse(&bytes).unwrap()
+    }
+
+    #[test]
+    fn empty_filter_is_normalized_to_none_and_keeps_global_diffs() {
+        let old = minimal_swf(24.0, vec![Tag::new(code::SET_BACKGROUND_COLOR, vec![0, 0, 0])]);
+        let new = minimal_swf(
+            30.0,
+            vec![Tag::new(code::SET_BACKGROUND_COLOR, vec![255, 255, 255])],
+        );
+
+        let unfiltered = diff_swfs(&old, &new, &DiffOptions::default()).unwrap();
+        let empty_filter = diff_swfs(
+            &old,
+            &new,
+            &DiffOptions { filter: Some(String::new()), ..DiffOptions::default() },
+        )
+        .unwrap();
+
+        assert!(!unfiltered.header.is_empty(), "{unfiltered:#?}");
+        assert!(!unfiltered.swf.is_empty(), "{unfiltered:#?}");
+        assert_eq!(empty_filter, unfiltered);
+    }
+
+    #[test]
+    fn empty_metadata_tag_addition_and_removal_are_reported() {
+        let without = minimal_swf(24.0, Vec::new());
+        let with_empty = minimal_swf(24.0, vec![Tag::new(code::METADATA, vec![0])]);
+
+        let added = diff_swfs(&without, &with_empty, &DiffOptions::default()).unwrap();
+        assert!(
+            added
+                .swf
+                .iter()
+                .any(|f| f.field == "metadata" && f.old.is_empty() && f.new == "(empty)"),
+            "{added:#?}"
+        );
+
+        let removed = diff_swfs(&with_empty, &without, &DiffOptions::default()).unwrap();
+        assert!(
+            removed
+                .swf
+                .iter()
+                .any(|f| f.field == "metadata" && f.old == "(empty)" && f.new.is_empty()),
+            "{removed:#?}"
+        );
+    }
 }
