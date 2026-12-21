@@ -1,7 +1,9 @@
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use lumen::diff::{self, unique_visual_stem, DiffKind, DiffOptions, ScriptMode};
 use lumen::export::{Exporter, Kind, Options};
 use lumen::tree::{self, Node};
 use lumen::{Compression, SaveOptions, Swf};
@@ -30,6 +32,29 @@ With a Flex SDK (FLEX_HOME, or +flexlib=<sdk>/frameworks) the SDK's flex-config.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Compare two SWFs, inspecting their headers, assets, and scripts
+    #[command(after_help = format!("Examples:
+  lumen-swf-cli diff old.swf new.swf
+  lumen-swf-cli diff old.swf new.swf --kinds scripts --mode pcode
+  lumen-swf-cli diff old.swf new.swf --format git --out report.diff
+  lumen-swf-cli diff old.swf new.swf --format stat --summary-limit 10
+  lumen-swf-cli diff old.swf new.swf --format json --out report.json
+  lumen-swf-cli diff old.swf new.swf --filter 'com.example.*'
+  lumen-swf-cli diff old.swf new.swf --filter 'com.example.ui.?elp'
+
+--format json is complete; stat prints summary counts and the capped semantic overview, with
+no line hunks. bindings covers the SWF's document-class and symbol/export bindings
+(DocumentClass, SymbolClass, ExportAssets tags).
+
+--filter matches a fully qualified script name or an asset key. A plain pattern is a prefix
+match; * matches any run of characters and ? matches one character. The filter applies to
+reported scripts/assets and never hides incomplete diagnostics. For example:
+  --filter com.example          selects com.example.Main and com.example.ui.Panel
+  --filter 'com.example.*'      selects com.example.Main (glob)
+  --filter 'com.example.ui.?elp' matches Help (one ?), not Help2
+
+--kinds takes: {} (default all)", lumen::diff::DiffKind::canonical_names().join(", ")))]
+    Diff(DiffArgs),
     /// Print the header and any parse warnings
     #[command(after_help = "Examples:
   lumen-swf-cli info movie.swf")]
@@ -533,6 +558,659 @@ fn open(path: &PathBuf) -> Result<Swf> {
     Ok(lumen::bundle::open_swf(path, &data)?)
 }
 
+/// One diff input: the file held open (its handle anchors the identity checks below). The
+/// bytes are read through the handle and released right after parsing.
+struct Input {
+    path: PathBuf,
+    handle: std::fs::File,
+}
+
+impl Input {
+    fn open(path: &PathBuf) -> Result<Self> {
+        let handle = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+        Ok(Self { path: path.clone(), handle })
+    }
+
+    fn parse(&self) -> Result<Swf> {
+        let mut data = Vec::new();
+        (&self.handle).read_to_end(&mut data).with_context(|| format!("reading {}", self.path.display()))?;
+        Ok(Swf::parse(&data)?)
+    }
+}
+
+#[cfg(unix)]
+type FileId = (u64, u64);
+
+#[cfg(windows)]
+type FileId = (u32, u64);
+
+#[cfg(unix)]
+fn file_identity(file: &std::fs::File) -> io::Result<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(unix)]
+fn path_identity(path: &Path) -> io::Result<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+mod file_id {
+    #![allow(non_snake_case)]
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+
+    /// The official 13-DWORD `BY_HANDLE_FILE_INFORMATION` (52 bytes, aligned 4).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ByHandleFileInformation {
+        dwFileAttributes: u32,
+        ftCreationTime: [u32; 2],
+        ftLastAccessTime: [u32; 2],
+        ftLastWriteTime: [u32; 2],
+        dwVolumeSerialNumber: u32,
+        nFileSizeHigh: u32,
+        nFileSizeLow: u32,
+        nNumberOfLinks: u32,
+        nFileIndexHigh: u32,
+        nFileIndexLow: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(handle: *mut core::ffi::c_void, info: *mut ByHandleFileInformation) -> i32;
+    }
+
+    /// Volume serial plus 64-bit file index: the identity Windows uses for hard links. An
+    /// unknown identity (the kernel call failed) is an error, never a "different" verdict.
+    pub fn identity(file: &std::fs::File) -> io::Result<(u32, u64)> {
+        let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+        // SAFETY: `file` holds a valid, open kernel handle for the duration of the call
+        // (it is not closed or moved), and `info` is a valid, writable buffer of exactly
+        // `ByHandleFileInformation`'s layout.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as *mut _, info.as_mut_ptr()) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the kernel returned success, so it initialized the documented fields of
+        // the structure.
+        let info = unsafe { info.assume_init() };
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Ok((info.dwVolumeSerialNumber, index))
+    }
+}
+
+#[cfg(windows)]
+fn file_identity(file: &std::fs::File) -> io::Result<FileId> {
+    file_id::identity(file)
+}
+
+#[cfg(windows)]
+fn path_identity(path: &Path) -> io::Result<FileId> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new().access_mode(0).open(path)?;
+    file_id::identity(&file)
+}
+
+fn handles_alias(a: &std::fs::File, b: &std::fs::File) -> io::Result<bool> {
+    Ok(file_identity(a)? == file_identity(b)?)
+}
+
+/// Whether two paths currently resolve to the same physical file, without writing to either.
+/// Unix reads `(dev, ino)` from the path metadata. Windows opens metadata-only handles
+/// (`access_mode(0)`) for both paths and compares their kernel file identities, so a hard
+/// link (including a write-only target) is caught before any input is read or parsed. A
+/// handle that cannot be opened (the output does not exist yet) reads "different":
+/// `open_output` later re-verifies through the real handle.
+fn same_path_file(a: &Path, b: &Path) -> bool {
+    matches!((path_identity(a), path_identity(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Whether the opened output handle is the same physical file as one of the opened inputs.
+/// Canonical paths catch case variants, 8.3 names, relative paths, symlinks and directory
+/// junctions; when the canonical paths differ (two hard links to one file do), the kernel
+/// file identity decides. Identity queries failing is an error, not a "different" verdict.
+fn output_hits_input(out: &Path, inputs: &[&Input], handle: &std::fs::File) -> io::Result<bool> {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let out_canon = canon(out);
+    for input in inputs {
+        if out_canon == canon(&input.path) {
+            return Ok(true);
+        }
+        if handles_alias(handle, &input.handle)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn output_not_regular(out: &Path) -> anyhow::Error {
+    anyhow!("output '{}' is not a regular file; refusing to write", out.display())
+}
+
+fn existing_output_permissions(out: &Path) -> Result<Option<std::fs::Permissions>> {
+    match std::fs::metadata(out) {
+        Ok(meta) if meta.is_dir() => Err(anyhow!("output '{}' is a directory; expected a file", out.display())),
+        Ok(meta) if !meta.is_file() => Err(output_not_regular(out)),
+        Ok(meta) => Ok(Some(meta.permissions())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("checking output '{}'", out.display())),
+    }
+}
+
+/// Verifies an existing destination before any temporary file is created (and again before
+/// committing). Opening with `truncate(false)` binds the alias/visual verdict to the opened
+/// handle; metadata failures are errors, never a "regular" verdict.
+fn check_output_destination(
+    out: &Path,
+    inputs: &[&Input],
+    visuals: &std::collections::BTreeMap<FileId, PathBuf>,
+) -> Result<Option<std::fs::Permissions>> {
+    let permissions = existing_output_permissions(out)?;
+    if permissions.is_some() {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(false)
+            .open(out)
+            .with_context(|| format!("opening output {}", out.display()))?;
+        let meta = file.metadata().with_context(|| format!("checking output {}", out.display()))?;
+        if !meta.is_file() {
+            return Err(output_not_regular(out));
+        }
+        if output_hits_input(out, inputs, &file)
+            .with_context(|| format!("checking {} against the inputs", out.display()))?
+        {
+            return Err(anyhow!("output '{}' is the same file as an input; refusing to overwrite it", out.display()));
+        }
+        // A dangling report symlink may only start resolving once its PNG has been written.
+        if !visuals.is_empty() {
+            let out_id = file_identity(&file).with_context(|| format!("checking {}", out.display()))?;
+            if let Some(path) = visuals.get(&out_id) {
+                return Err(anyhow!("output '{}' conflicts with visual '{}'", out.display(), path.display()));
+            }
+        }
+        Ok(Some(meta.permissions()))
+    } else {
+        Ok(None)
+    }
+}
+
+fn create_output_temp(target: &Path) -> Result<(PathBuf, std::fs::File)> {
+    static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    for _ in 0..64 {
+        let nonce = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!(".lumen-{}-{}.tmp", std::process::id(), nonce);
+        let temp = parent.join(name);
+        if temp.file_name() == target.file_name() {
+            continue;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("creating temporary output for {}", target.display()));
+            }
+        }
+    }
+    Err(anyhow!("could not create a temporary output for {}", target.display()))
+}
+
+/// A same-directory temporary file that replaces the destination only after its complete
+/// contents were written and flushed. Dropping an uncommitted output removes the temporary
+/// file and leaves any existing destination untouched.
+#[derive(Debug)]
+struct StagedOutput {
+    target: PathBuf,
+    temp: PathBuf,
+    writer: Option<io::BufWriter<std::fs::File>>,
+    permissions: Option<std::fs::Permissions>,
+    committed: bool,
+}
+
+impl StagedOutput {
+    fn identity(&self) -> io::Result<FileId> {
+        match &self.writer {
+            Some(writer) => file_identity(writer.get_ref()),
+            None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "staged output is already closed")),
+        }
+    }
+}
+
+impl Write for StagedOutput {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.writer.as_mut() {
+            Some(writer) => writer.write(buf),
+            None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "staged output is already closed")),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self.writer.as_mut() {
+            Some(writer) => writer.flush(),
+            None => Err(io::Error::new(io::ErrorKind::BrokenPipe, "staged output is already closed")),
+        }
+    }
+}
+
+impl Drop for StagedOutput {
+    fn drop(&mut self) {
+        if !self.committed {
+            drop(self.writer.take());
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
+}
+
+/// Opens a regular destination for staged writing after verifying it against inputs and
+/// already-written visuals. Non-regular files are rejected before opening, so devices and
+/// FIFOs can neither block nor consume the report.
+fn open_output(
+    out: &Path,
+    inputs: &[&Input],
+    visuals: &std::collections::BTreeMap<FileId, PathBuf>,
+) -> Result<StagedOutput> {
+    let permissions = check_output_destination(out, inputs, visuals)?;
+    let (temp, file) = create_output_temp(out)?;
+    Ok(StagedOutput {
+        target: out.to_path_buf(),
+        temp,
+        writer: Some(io::BufWriter::new(file)),
+        permissions,
+        committed: false,
+    })
+}
+
+/// Flushes the staged bytes, re-verifies the destination (catching a path swapped to an
+/// input/visual or non-regular file while writing), preserves the destination's permissions
+/// where it already existed, and only then commits with a same-directory rename.
+fn commit_output(
+    mut out: StagedOutput,
+    inputs: &[&Input],
+    visuals: &std::collections::BTreeMap<FileId, PathBuf>,
+) -> Result<()> {
+    let target = &out.target;
+    let mut writer = out.writer.take().context("staged output is already closed")?;
+    writer.flush().with_context(|| format!("writing {}", target.display()))?;
+    let current = check_output_destination(target, inputs, visuals)?;
+    if let Some(permissions) = current.or_else(|| out.permissions.take()) {
+        writer.get_ref().set_permissions(permissions)
+            .with_context(|| format!("setting permissions on temporary output for {}", target.display()))?;
+    }
+    drop(writer);
+    std::fs::rename(&out.temp, target).with_context(|| format!("writing {}", target.display()))?;
+    out.committed = true;
+    Ok(())
+}
+
+fn fold_name_for_fs(name: &str, case_insensitive: bool, strip_win_trailing: bool) -> String {
+    let name = if strip_win_trailing {
+        name.trim_end_matches(['.', ' '])
+    } else {
+        name
+    };
+    if case_insensitive {
+        name.to_lowercase()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn same_fs_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr, case_insensitive: bool, strip_win_trailing: bool) -> bool {
+    if a == b {
+        return true;
+    }
+    if !case_insensitive && !strip_win_trailing {
+        return false;
+    }
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => {
+            let a_trimmed = if strip_win_trailing { a.trim_end_matches(['.', ' ']) } else { a };
+            let b_trimmed = if strip_win_trailing { b.trim_end_matches(['.', ' ']) } else { b };
+            if case_insensitive {
+                a_trimmed.to_lowercase() == b_trimmed.to_lowercase()
+                    || a_trimmed.to_uppercase() == b_trimmed.to_uppercase()
+            } else {
+                a_trimmed == b_trimmed
+            }
+        }
+        _ => a.eq_ignore_ascii_case(b),
+    }
+}
+
+fn same_path_component(
+    a: std::path::Component<'_>,
+    b: std::path::Component<'_>,
+    case_insensitive: bool,
+    strip_win_trailing: bool,
+) -> bool {
+    use std::path::Component;
+    match (a, b) {
+        (Component::Normal(a), Component::Normal(b)) => {
+            same_fs_name(a, b, case_insensitive, strip_win_trailing)
+        }
+        (Component::Prefix(a), Component::Prefix(b)) => {
+            a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+        }
+        _ => a == b,
+    }
+}
+
+fn same_parent_dir(a: Option<&Path>, b: Option<&Path>, case_insensitive: bool, strip_win_trailing: bool) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let mut ac = a.components();
+            let mut bc = b.components();
+            loop {
+                match (ac.next(), bc.next()) {
+                    (Some(x), Some(y)) => {
+                        if !same_path_component(x, y, case_insensitive, strip_win_trailing) {
+                            return false;
+                        }
+                    }
+                    (None, None) => return true,
+                    _ => return false,
+                }
+            }
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Resolve a destination path the way the OS does: existing components are canonicalized
+/// (following symlinks) as they are walked, and `..` pops the component that was actually
+/// reached. Lexically collapsing `..` before resolving a symlink parent would disagree with
+/// the OS for paths like `link/../vis/file` when `link` points to another directory. Missing
+/// trailing components stay as written so an output file that does not exist yet can still be
+/// compared with the export visuals directory.
+fn normalize_destination_path(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("reading current directory")?
+            .join(path)
+    };
+    let mut resolved = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            other => {
+                resolved.push(other.as_os_str());
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+            }
+        }
+    }
+    if resolved.as_os_str().is_empty() {
+        return Ok(abs);
+    }
+    Ok(resolved)
+}
+
+fn path_equals_or_is_ancestor(candidate: &Path, target: &Path) -> bool {
+    let case_insensitive = cfg!(any(windows, target_os = "macos"));
+    let strip_win_trailing = cfg!(windows);
+    let cand_comps: Vec<_> = candidate.components().collect();
+    let target_comps: Vec<_> = target.components().collect();
+    if cand_comps.is_empty() || cand_comps.len() > target_comps.len() {
+        return false;
+    }
+    cand_comps
+        .into_iter()
+        .zip(target_comps)
+        .all(|(a, b)| same_path_component(a, b, case_insensitive, strip_win_trailing))
+}
+
+/// Validates output destinations before parsing or comparing either input.
+fn validate_diff_destinations(out: Option<&Path>, export_visuals: Option<&Path>) -> Result<()> {
+    if let Some(out) = out {
+        if out.as_os_str().is_empty() {
+            return Err(anyhow!("output path must not be empty"));
+        }
+        match std::fs::metadata(out) {
+            Ok(meta) if meta.is_dir() => {
+                return Err(anyhow!("output '{}' is a directory; expected a file", out.display()));
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(anyhow!(
+                    "output '{}' is not a regular file; refusing to write",
+                    out.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound || err.kind() == io::ErrorKind::NotADirectory => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("checking output '{}'", out.display()));
+            }
+        }
+        let parent = out.parent().filter(|path| !path.as_os_str().is_empty());
+        if let Some(parent) = parent.filter(|path| !path.is_dir()) {
+            return Err(anyhow!("output parent '{}' is not an existing directory", parent.display()));
+        }
+    }
+    if let Some(dir) = export_visuals {
+        if dir.as_os_str().is_empty() {
+            return Err(anyhow!("export visuals path must not be empty"));
+        }
+        if dir.to_str().is_none() {
+            return Err(anyhow!(
+                "export visuals path '{}' is not valid UTF-8 and cannot be represented accurately in diff output",
+                dir.display()
+            ));
+        }
+        for ancestor in dir.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            match std::fs::metadata(ancestor) {
+                Ok(meta) if meta.is_dir() => break,
+                Ok(_) => {
+                    if ancestor == dir {
+                        return Err(anyhow!(
+                            "export visuals path '{}' is an existing file; expected a directory",
+                            dir.display()
+                        ));
+                    }
+                    return Err(anyhow!(
+                        "export visuals path '{}' has existing file ancestor '{}'; expected a directory",
+                        dir.display(),
+                        ancestor.display()
+                    ));
+                }
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        || err.kind() == io::ErrorKind::NotADirectory =>
+                {
+                    if std::fs::symlink_metadata(ancestor).is_ok() {
+                        return Err(anyhow!(
+                            "export visuals path '{}' conflicts with existing non-directory '{}'",
+                            dir.display(),
+                            ancestor.display()
+                        ));
+                    }
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("checking export visuals path '{}'", ancestor.display())
+                    });
+                }
+            }
+        }
+    }
+    if let (Some(out), Some(dir)) = (out, export_visuals) {
+        let out_norm = normalize_destination_path(out)?;
+        let dir_norm = normalize_destination_path(dir)?;
+        if same_path_file(out, dir) || path_equals_or_is_ancestor(&out_norm, &dir_norm) {
+            return Err(anyhow!(
+                "output '{}' conflicts with export visuals directory '{}'",
+                out.display(),
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn same_visual_name_for_platform(
+    visual: &Path,
+    report: &Path,
+    case_insensitive: bool,
+    strip_win_trailing: bool,
+) -> bool {
+    if visual == report {
+        return true;
+    }
+    if !case_insensitive && !strip_win_trailing {
+        return false;
+    }
+    if !same_parent_dir(visual.parent(), report.parent(), case_insensitive, strip_win_trailing) {
+        return false;
+    }
+    match (visual.file_name(), report.file_name()) {
+        (Some(a), Some(b)) => same_fs_name(a, b, case_insensitive, strip_win_trailing),
+        _ => same_fs_name(
+            visual.as_os_str(),
+            report.as_os_str(),
+            case_insensitive,
+            strip_win_trailing,
+        ),
+    }
+}
+
+fn same_visual_name(visual: &Path, report: &Path) -> bool {
+    same_visual_name_for_platform(
+        visual,
+        report,
+        cfg!(any(windows, target_os = "macos")),
+        cfg!(windows),
+    )
+}
+
+fn allocate_cli_visual_stem(
+    key: &str,
+    used: &mut std::collections::BTreeSet<String>,
+    folded_used: &mut std::collections::BTreeSet<String>,
+) -> String {
+    let base = unique_visual_stem(key, used);
+    let mut stem = base.clone();
+    let mut ordinal = 1u64;
+    while !folded_used.insert(fold_name_for_fs(&stem, true, true)) {
+        ordinal += 1;
+        stem = format!("{base}_{ordinal}");
+        used.insert(stem.trim_end_matches(['.', ' ']).to_ascii_lowercase());
+    }
+    stem
+}
+
+#[derive(Default)]
+struct ExportedVisuals {
+    stems: std::collections::BTreeMap<String, String>,
+    written: std::collections::BTreeMap<FileId, PathBuf>,
+}
+
+/// Writes `<stem>.old.png` and `<stem>.new.png` for every changed image before report
+/// rendering. Only a pair that was completely written enters the returned asset-key mapping:
+/// skipped decodes and failed runs can therefore neither claim a collision suffix nor leave a
+/// report pointing at a PNG that does not exist.
+fn export_visuals(
+    dir: &Path,
+    out: Option<&Path>,
+    inputs: &[&Input],
+    old: &Swf,
+    new: &Swf,
+    report: &lumen::diff::DiffReport,
+    pool: &lumen::abc::decomp::BigStackPool,
+) -> Result<ExportedVisuals> {
+    let visuals = pool.install(|| lumen::diff::render_visual_diffs(old, new, report));
+    let mut exported = ExportedVisuals::default();
+    if visuals.is_empty() {
+        return Ok(exported);
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    // Two successful keys can sanitize to one stem (`images:1` and `images_1`), or fold to the
+    // same name on Unicode case-insensitive volumes (`Ä` and `ä`); a decode that was skipped in
+    // the library has no job here and consumes no suffix.
+    let mut used = std::collections::BTreeSet::new();
+    let mut folded_used = std::collections::BTreeSet::new();
+    let report_path = out.map(|p| {
+        let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        std::fs::canonicalize(parent).map(|dir| dir.join(p.file_name().unwrap_or_default()))
+    }).transpose()?;
+    let dir = std::fs::canonicalize(dir)?;
+    let input_ids: Vec<(FileId, &Path)> = inputs
+        .iter()
+        .map(|input| {
+            let id = file_identity(&input.handle)
+                .with_context(|| format!("checking {}", input.path.display()))?;
+            Ok((id, input.path.as_path()))
+        })
+        .collect::<Result<_>>()?;
+    let mut planned: Vec<(lumen::diff::VisualDiff, String)> = Vec::with_capacity(visuals.len());
+    let mut existing = std::collections::BTreeMap::new();
+    for visual in visuals {
+        let stem = allocate_cli_visual_stem(&visual.key, &mut used, &mut folded_used);
+        for suffix in ["old", "new"] {
+            let path = dir.join(format!("{stem}.{suffix}.png"));
+            // Reject linked or volume-aliased outputs and input collisions before writing the
+            // first PNG. The opened handle is checked again against already-written files below.
+            match path_identity(&path) {
+                Ok(id) => {
+                    if input_ids.iter().any(|(in_id, _)| *in_id == id) {
+                        return Err(anyhow!(
+                            "output '{}' is the same file as an input; refusing to overwrite it",
+                            path.display()
+                        ));
+                    }
+                    if let Some(other) = existing.insert(id, path.clone()) {
+                        return Err(anyhow!("visual outputs '{}' and '{}' are the same file", other.display(), path.display()));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("checking {}", path.display())),
+            }
+            if let Some((raw_out, report)) = out.zip(report_path.as_deref()) {
+                if same_visual_name(&path, report)
+                    || same_path_file(&path, report)
+                    || same_path_file(&path, raw_out)
+                {
+                    return Err(anyhow!("report output conflicts with visual '{}'", path.display()));
+                }
+            }
+        }
+        let prev = exported.stems.insert(visual.key.clone(), stem.clone());
+        debug_assert!(prev.is_none(), "duplicate visual key {}", visual.key);
+        planned.push((visual, stem));
+    }
+    for (visual, stem) in planned {
+        for (suffix, png) in [("old", &visual.old_png), ("new", &visual.new_png)] {
+            let path = dir.join(format!("{stem}.{suffix}.png"));
+            let mut file = open_output(&path, inputs, &exported.written)?;
+            file.write_all(png).with_context(|| format!("writing {}", path.display()))?;
+            let id = file.identity().with_context(|| format!("checking {}", path.display()))?;
+            commit_output(file, inputs, &exported.written)?;
+            exported.written.insert(id, path);
+        }
+    }
+    Ok(exported)
+}
+
 fn abcs(swf: &Swf) -> Vec<(Vec<usize>, lumen::abc::Abc)> {
     let mut out = Vec::new();
     swf.walk(|path, t| {
@@ -721,9 +1399,257 @@ fn parse_batch_manifest(manifest: &Path) -> Result<Vec<lumen::export::batch::Bat
     Ok(inputs)
 }
 
+#[derive(clap::Args)]
+struct DiffArgs {
+    /// Older SWF to use as the comparison baseline
+    old: PathBuf,
+    /// Newer SWF to compare against OLD
+    new: PathBuf,
+    /// Comma-separated categories to compare: header, swf, bindings, abc, binaryData, images,
+    /// sounds, fonts, texts, movies, shapes, morphshapes, frames, sprites, buttons, scripts
+    /// (default: all)
+    #[arg(long, value_delimiter = ',')]
+    kinds: Vec<String>,
+    /// Restrict reported script FQNs and asset keys. A plain pattern is a prefix; `*` matches
+    /// any run of characters and `?` matches one character (examples: `com.example.*`,
+    /// `com.example.ui.?elp`, `images/Logo*`). The filter never hides incomplete diagnostics
+    #[arg(long, value_name = "PATTERN")]
+    filter: Option<String>,
+    /// Script comparison mode: `auto` decompiles healthy ActionScript and falls back to
+    /// normalized p-code; `as` renders ActionScript only without fallback; `pcode` compares raw
+    /// p-code verbatim and skips decompilation. This affects script bodies/views only
+    #[arg(long, value_enum, default_value_t = ScriptModeChoice::Auto)]
+    mode: ScriptModeChoice,
+    /// Context lines around each changed hunk (unified, git and json; ignored by stat)
+    #[arg(short = 'U', long, default_value_t = 3)]
+    context: usize,
+    /// Representative entries per semantic summary group (0 shows all; ignored by git)
+    #[arg(long, default_value_t = lumen::diff::DEFAULT_SUMMARY_LIMIT)]
+    summary_limit: usize,
+    /// Output format: `unified` (stat header plus line hunks), `stat` (summary and capped
+    /// semantic overview without hunks), `json` (complete machine-readable report), or `git`
+    /// (viewer-readable virtual `.diff` projection; not `git apply` compatible)
+    #[arg(long, value_enum, default_value = "unified")]
+    format: DiffFormat,
+    /// Export `<stem>.old.png` and `<stem>.new.png` under DIR for changed images. Only `git`
+    /// output references written paths; other formats write PNGs without paths. Skipped with
+    /// a warning when `--kinds` excludes images
+    #[arg(long, value_name = "DIR")]
+    export_visuals: Option<PathBuf>,
+    /// Write the report to this regular file instead of stdout; a temporary file in the same
+    /// directory is replaced into place only after the report is complete
+    #[arg(short, long, value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// Number of large-stack worker threads (default: available cores, capped at 8; 0 is
+    /// rejected)
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Return 0 for identical, 1 for differences, or 2 for errors. With this flag an
+    /// incomplete comparison also returns 2 after writing the report
+    #[arg(long)]
+    exit_code: bool,
+}
+
+/// The script comparison tier, one-to-one with [`lumen::diff::ScriptMode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ScriptModeChoice {
+    Auto,
+    As,
+    Pcode,
+}
+
+impl ScriptModeChoice {
+    fn into_mode(self) -> ScriptMode {
+        match self {
+            Self::Auto => ScriptMode::Auto,
+            Self::As => ScriptMode::As,
+            Self::Pcode => ScriptMode::Pcode,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DiffFormat {
+    Unified,
+    Git,
+    Stat,
+    Json,
+}
+
+fn run_diff(args: DiffArgs, deobfuscate: bool) -> Result<bool> {
+    if args.threads == Some(0) {
+        return Err(anyhow!("threads must be greater than zero"));
+    }
+    let kinds: Vec<DiffKind> = args
+        .kinds
+        .iter()
+        .map(|k| DiffKind::parse(k).ok_or_else(|| anyhow!("unknown diff kind '{k}'; valid kinds are {}", DiffKind::canonical_names().join(", "))))
+        .collect::<Result<_>>()?;
+    let images_enabled = kinds.is_empty()
+        || kinds.contains(&DiffKind::Export(lumen::export::Kind::Images));
+    validate_diff_destinations(
+        args.out.as_deref(),
+        args.export_visuals.as_deref().filter(|_| images_enabled),
+    )?;
+    // Fail fast on an output path that already looks like an input, before either input is
+    // read or parsed. Canonical paths catch case variants and junctions; on Unix the path
+    // metadata (dev, ino) also catches hard links here, cheaply and without opening the
+    // output. The opened-handle re-verification in `open_output` closes the window this
+    // early path check leaves (a path swapped in between the two) and is what decides on
+    // Windows hard links.
+    if let Some(out) = &args.out {
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let path_alias = [&args.old, &args.new]
+            .into_iter()
+            .any(|input| canon(out) == canon(input) || same_path_file(out, input));
+        if path_alias {
+            return Err(anyhow!("output '{}' is the same file as an input; refusing to overwrite it", out.display()));
+        }
+    }
+    let opts = DiffOptions {
+        kinds: kinds.into_iter().collect(),
+        // One three-tier mode: auto/as are semantic with AST gating, pcode is raw verbatim.
+        script_mode: args.mode.into_mode(),
+        deobfuscate,
+        filter: args.filter.filter(|pattern| !pattern.is_empty()),
+        context_lines: args.context,
+        // `stat` omits line hunks; it still prints summary counts and the capped overview.
+        include_hunks: matches!(args.format, DiffFormat::Unified | DiffFormat::Json | DiffFormat::Git),
+        ..DiffOptions::default()
+    };
+    if args.export_visuals.is_some() && !images_enabled {
+        eprintln!("warning: --export-visuals skipped because --kinds excludes images");
+    }
+    // Only a run that will actually write PNGs keeps the parsed models alive; every other
+    // run releases them before the report is written.
+    let export_visuals_dir = args.export_visuals.filter(|_| images_enabled);
+    let old = Input::open(&args.old)?;
+    let new = Input::open(&args.new)?;
+    // Only the open handles stay alive after parsing, except when `--export-visuals` asks
+    // for the decoded image tags again: then the parsed models live until the export is
+    // written. The report owns no bytes from either model.
+    //
+    // An omitted `--threads` means "use the machine": the interpreter diff is the expensive
+    // part of a run, and serial default behavior left every core idle. `--threads 1` stays
+    // strictly single-threaded, and the parsed models are still released right below.
+    let threads = args.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |count| count.get().min(8)));
+    let (old_swf, new_swf) = if threads > 1 {
+        std::thread::scope(|s| {
+            let old_handle = s.spawn(|| old.parse());
+            let new_res = new.parse();
+            let old_res = old_handle.join().expect("parse thread panicked");
+            (old_res, new_res)
+        })
+    } else {
+        (old.parse(), new.parse())
+    };
+    let (old_swf, new_swf) = (old_swf?, new_swf?);
+    // Always use a reusable `BigStackPool` (even for `--threads 1`) so serial runs never spawn
+    // a fresh 1 GiB thread per pack and thread-pool creation failures return exit code 2 cleanly.
+    let pool = lumen::abc::decomp::BigStackPool::new(threads, 32 << 20)
+        .context("creating worker thread pool")?;
+    let report = if threads > 1 {
+        diff::diff_swfs_with_pool(&pool, &old_swf, &new_swf, &opts)?
+    } else {
+        pool.install(|| diff::diff_swfs(&old_swf, &new_swf, &opts))?
+    };
+    // Keep the bounded pool alive across visual PNG export so `--threads` governs multi-image
+    // encoding too (avoiding Rayon's global thread pool).
+    let exported = match &export_visuals_dir {
+        Some(dir) => export_visuals(
+            dir,
+            args.out.as_deref(),
+            &[&old, &new],
+            &old_swf,
+            &new_swf,
+            &report,
+            &pool,
+        )?,
+        None => ExportedVisuals::default(),
+    };
+    drop(pool);
+    drop((old_swf, new_swf));
+    // The output is always plain text — no ANSI escapes on any path — so a pipe, a file, or
+    // a diff tool reading this command gets exactly the same bytes. The labels are the real
+    // input paths, which is what makes the closing hint copy-pasteable.
+    let visuals_dir = export_visuals_dir
+        .as_ref()
+        .map(|dir| {
+            dir.to_str().map(str::to_owned).ok_or_else(|| {
+                anyhow!(
+                    "export visuals path '{}' is not valid UTF-8 and cannot be represented accurately in diff output",
+                    dir.display()
+                )
+            })
+        })
+        .transpose()?;
+    // A non-UTF-8 input path cannot be written losslessly into a copy-pasteable shell command:
+    // `display()` would substitute U+FFFD and point at a file that does not exist. An empty
+    // label tells the renderer to suppress inspect hints instead of emitting an unusable command.
+    let path_label = |path: &Path| -> String {
+        path.to_str().map(str::to_owned).unwrap_or_default()
+    };
+    let render = diff::RenderOptions {
+        summary_limit: args.summary_limit,
+        visuals_dir,
+        visual_stems: exported.stems,
+        old_label: Some(path_label(&args.old)),
+        new_label: Some(path_label(&args.new)),
+    };
+    let write_report = |out: &mut dyn Write| {
+        match args.format {
+            DiffFormat::Unified => diff::write_unified(&report, out, &render)?,
+            DiffFormat::Git => diff::write_git(&report, out, &render)?,
+            DiffFormat::Stat => diff::write_stat(&report, out, &render)?,
+            DiffFormat::Json => diff::write_json(&report, out, &render)?,
+        }
+        out.flush()
+    };
+    if let Some(path) = args.out {
+        let mut out = open_output(&path, &[&old, &new], &exported.written)?;
+        write_report(&mut out).with_context(|| format!("writing {}", path.display()))?;
+        commit_output(out, &[&old, &new], &exported.written)?;
+    } else {
+        write_report(&mut io::BufWriter::new(io::stdout().lock())).context("writing diff to stdout")?;
+    }
+    // A closed downstream pipe (for example `diff ... | head`) ends the stream; the
+    // comparison itself succeeded and the partial report is expected.
+    // An incomplete verdict is an error for a caller that asked for a machine-readable one:
+    // the raw-byte comparison of an unindexable ABC or untraversable sprite cannot prove
+    // "identical". Return normally through `main` so pool, file and process resources drop.
+    if !report.is_complete() && args.exit_code {
+        return Err(anyhow!(
+            "{} incomplete comparison(s); the diff verdict is not exhaustive",
+            report.incomplete.len()
+        ));
+    }
+    Ok(report.has_differences())
+}
+
+fn is_broken_pipe(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|io_err| io_err.kind() == io::ErrorKind::BrokenPipe)
+    })
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::Diff(args) => {
+            let exit_code = args.exit_code;
+            match run_diff(args, cli.deobfuscate) {
+                Ok(changed) if exit_code && changed => std::process::exit(1),
+                Ok(_) => return Ok(()),
+                Err(err) if is_broken_pipe(&err) => std::process::exit(0),
+                Err(err) if exit_code => {
+                    eprintln!("Error: {err:#}");
+                    std::process::exit(2);
+                }
+                Err(err) => return Err(err),
+            }
+        }
         Cmd::Mxmlc { args } => {
             let (opts, output, configs) = mxmlc_options(&args)?;
             for c in &configs {
@@ -1048,4 +1974,232 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+use lumen::diff::visual_stem;
+
+#[cfg(test)]
+mod visual_stem_tests {
+    use std::collections::BTreeSet;
+
+    use super::{is_reserved_windows_name, unique_visual_stem, visual_stem};
+
+    #[test]
+    fn validate_diff_destinations_rejects_empty_paths() {
+        let empty = std::path::Path::new("");
+        let err = super::validate_diff_destinations(Some(empty), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("output path must not be empty"), "{err}");
+
+        let err = super::validate_diff_destinations(None, Some(empty))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("export visuals path must not be empty"), "{err}");
+    }
+
+    #[test]
+    fn output_handle_rejects_an_already_written_visual_before_truncation() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("lumen-output-handle-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let image = dir.join("image.png");
+        let report = dir.join("report.txt");
+        fs::write(&image, b"preserve").unwrap();
+        fs::hard_link(&image, &report).unwrap();
+        let result = super::open_output(
+            &report,
+            &[],
+            &[(super::path_identity(&image).unwrap(), image.clone())].into(),
+        );
+        assert!(result.unwrap_err().to_string().contains("conflicts with visual"));
+        assert_eq!(fs::read(&image).unwrap(), b"preserve");
+        fs::remove_file(report).unwrap();
+        fs::remove_file(image).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn uncommitted_staged_output_preserves_existing_content_and_cleans_temp() {
+        use std::fs;
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("lumen-staged-output-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("input.swf");
+        let report = dir.join("report.txt");
+        fs::write(&input, b"input").unwrap();
+        fs::write(&report, b"preserve").unwrap();
+        let input = super::Input::open(&input).unwrap();
+        {
+            let mut staged = super::open_output(&report, &[&input], &Default::default()).unwrap();
+            staged.write_all(b"partial").unwrap();
+            assert_eq!(fs::read(&report).unwrap(), b"preserve");
+        }
+        assert_eq!(fs::read(&report).unwrap(), b"preserve");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary output left behind: {leftovers:?}");
+        fs::remove_file(&report).unwrap();
+        fs::remove_file(&input.path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_commit_rechecks_destination_and_cleans_temp() {
+        use std::fs;
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("lumen-staged-commit-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let input_path = dir.join("input.swf");
+        let report = dir.join("report.txt");
+        fs::write(&input_path, b"original input").unwrap();
+        fs::write(&report, b"old report").unwrap();
+        let input = super::Input::open(&input_path).unwrap();
+        let mut staged = super::open_output(&report, &[&input], &Default::default()).unwrap();
+        staged.write_all(b"replacement").unwrap();
+        // Swap the destination to an input hard link while the staged bytes are buffered.
+        fs::remove_file(&report).unwrap();
+        let linked = fs::hard_link(&input_path, &report);
+        match linked {
+            Ok(()) => {
+                let err = super::commit_output(staged, &[&input], &Default::default()).unwrap_err();
+                assert!(err.to_string().contains("same file"), "{err}");
+                assert_eq!(fs::read(&input_path).unwrap(), b"original input");
+                assert_eq!(fs::read(&report).unwrap(), b"original input");
+            }
+            Err(err) => {
+                drop(staged);
+                eprintln!("skipped hard-link commit check: {err}");
+            }
+        }
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary output left behind: {leftovers:?}");
+        let _ = fs::remove_file(&report);
+        fs::remove_file(&input_path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn reserved_characters_fold_to_one_shape() {
+        assert_eq!(visual_stem("Assets_0"), "Assets_0");
+        assert_eq!(visual_stem("images:149"), "images_149");
+        assert_eq!(visual_stem(r#"a/b\c*d?e<f>g|h"i"#), "a_b_c_d_e_f_g_h_i");
+    }
+
+    #[test]
+    fn control_characters_and_dot_names_never_form_an_unusable_stem() {
+        assert_eq!(visual_stem("a\u{0}b\u{7f}c"), "a_b_c");
+        assert_eq!(visual_stem(""), "_");
+        assert_eq!(visual_stem("."), "_.");
+        assert_eq!(visual_stem(".."), "_..");
+        // A real key named `_` stays itself; the reserved names are the only special ones.
+        assert_eq!(visual_stem("_"), "_");
+        assert_eq!(visual_stem("normal"), "normal");
+    }
+
+    #[test]
+    fn colliding_keys_get_deterministic_distinct_stems() {
+        let mut used = BTreeSet::new();
+        // `images:2` and `images_2` sanitize to the same base; the second one gets a tail.
+        let first = unique_visual_stem("images:2", &mut used);
+        let second = unique_visual_stem("images_2", &mut used);
+        assert_eq!(first, "images_2");
+        assert_eq!(second, "images_2_2");
+        // A third collision keeps counting, and a genuinely different key is untouched.
+        assert_eq!(unique_visual_stem("images:2", &mut used), "images_2_3");
+        assert_eq!(unique_visual_stem("images:3", &mut used), "images_3");
+
+        // Repeating the walk over a fresh set yields the same assignment.
+        let mut again = BTreeSet::new();
+        assert_eq!(unique_visual_stem("images:2", &mut again), "images_2");
+        assert_eq!(unique_visual_stem("images_2", &mut again), "images_2_2");
+        assert_eq!(unique_visual_stem("images:2", &mut again), "images_2_3");
+    }
+
+    #[test]
+    fn stems_are_unique_under_case_folding() {
+        let mut used = BTreeSet::new();
+        // `Foo` and `foo` are distinct keys but one file on Windows and macOS; the second must
+        // not reuse the first's stem, and each keeps the casing it was given.
+        let upper = unique_visual_stem("Foo", &mut used);
+        let lower = unique_visual_stem("foo", &mut used);
+        assert_eq!(upper, "Foo");
+        assert_eq!(lower, "foo_2");
+        assert_ne!(upper.to_ascii_lowercase(), lower.to_ascii_lowercase());
+
+        // The same holds when the pair collides only after sanitizing, in either order.
+        let mut other = BTreeSet::new();
+        assert_eq!(unique_visual_stem("Images_2", &mut other), "Images_2");
+        assert_eq!(unique_visual_stem("images:2", &mut other), "images_2_2");
+        assert_eq!(unique_visual_stem("IMAGES_2", &mut other), "IMAGES_2_3");
+    }
+
+    #[test]
+    fn windows_device_names_are_escaped_case_insensitively() {
+        for key in ["CON", "con", "Nul", "nul", "PRN", "aux", "COM1", "com1", "LPT9", "CON.txt", "CON ", "nul."] {
+            let stem = visual_stem(key);
+            assert!(stem.starts_with('_'), "{key} -> {stem} was not escaped");
+            assert!(!is_reserved_windows_name(&stem.to_ascii_uppercase()), "{key} -> {stem} still collides with a reserved name");
+        }
+        assert_eq!(visual_stem("CON"), "_CON");
+        assert_eq!(visual_stem("con"), "_con");
+        assert_eq!(visual_stem("com1"), "_com1");
+        // A name that merely contains a device name is not reserved and stays untouched.
+        assert_eq!(visual_stem("CONSOLE"), "CONSOLE");
+    }
+
+    #[test]
+    fn a_tail_that_would_collide_keeps_taking_the_next_free_slot() {
+        let mut used = BTreeSet::new();
+        // A key literally named `images_2_2` must not let the collision tail reuse its name.
+        let taken = unique_visual_stem("images_2_2", &mut used);
+        used.insert(taken);
+        assert_eq!(unique_visual_stem("images:2", &mut used), "images_2");
+        assert_eq!(unique_visual_stem("images_2", &mut used), "images_2_3");
+    }
+
+    #[test]
+    fn unicode_case_folding_detects_visual_collisions_and_allocates_distinct_stems() {
+        let mut used = BTreeSet::new();
+        let mut folded_used = BTreeSet::new();
+        let upper = super::allocate_cli_visual_stem("Ä", &mut used, &mut folded_used);
+        let lower = super::allocate_cli_visual_stem("ä", &mut used, &mut folded_used);
+        assert_eq!(upper, "_u00c4_");
+        assert_eq!(lower, "_u00e4_");
+        assert_ne!(upper.to_lowercase(), lower.to_lowercase());
+
+        let a = std::path::Path::new("vis/Ä.old.png");
+        let b = std::path::Path::new("vis/ä.old.png");
+        assert!(super::same_visual_name_for_platform(a, b, true, true));
+        assert!(super::same_visual_name_for_platform(a, b, true, false));
+        assert!(!super::same_visual_name_for_platform(a, b, false, false));
+    }
+
+    #[test]
+    fn validate_diff_destinations_rejects_non_utf8_export_visuals() {
+        #[cfg(unix)]
+        let bad = {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            std::path::PathBuf::from(OsStr::from_bytes(b"vis_\xff"))
+        };
+        #[cfg(windows)]
+        let bad = {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::OsStringExt;
+            std::path::PathBuf::from(OsString::from_wide(&[b'v' as u16, 0xD800]))
+        };
+        let err = super::validate_diff_destinations(None, Some(&bad))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not valid UTF-8"), "{err}");
+    }
 }

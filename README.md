@@ -93,6 +93,7 @@ Grab the MSI from [Releases](https://github.com/AallynReed/Lumen-SWF/releases). 
 
 ```
 lumen-swf-cli info movie.swf
+lumen-swf-cli diff old.swf new.swf --format git --out report.diff
 lumen-swf-cli tags movie.swf [--raw]
 lumen-swf-cli tag movie.swf 12
 lumen-swf-cli tag movie.swf 12/3
@@ -136,6 +137,22 @@ lumen-swf-cli compress in.swf out.swf --format zlib --encrypt
 ```
 
 `mxmlc` takes mxmlc.jar's own arguments and builds the same SWF, with mxmlc's error output and exit code. A tag path is the tag's index in the root timeline, then its index inside each nested sprite. `replace` takes a character id, a script name, or with `--raw` a tag path, and several target and file pairs replace several things in one run. `--select-class` exports only the AS3 classes it names: a full name, `pkg.+` for a package, `pkg.++` for a package and its subpackages. An AS1/2 script is assembled from `.pcode` and compiled from anything else; an AS3 class is compiled whole, or one method's p-code is assembled with `--method`.
+
+The `diff` command accepts `--format unified|stat|json|git`, `--kinds <comma-separated kinds>`, `--mode auto|as|pcode`, `--filter <prefix-or-glob>`, `-U, --context <lines>`, `--summary-limit <n>`, `--out <file>`, `--export-visuals <dir>`, `--threads <n>`, and `--exit-code`. The global `--deobfuscate` flag also applies to diffing:
+
+```
+lumen-swf-cli --deobfuscate diff old.swf new.swf --kinds scripts,images --mode auto --filter "com.example.*"
+lumen-swf-cli diff old.swf new.swf --format stat --summary-limit 10
+lumen-swf-cli diff old.swf new.swf --format json --out report.json
+```
+
+`--kinds` defaults to all categories and takes the names shown by `diff --help`; empty entries such as a trailing comma are rejected. `--filter` matches fully qualified script names or asset keys: a pattern without wildcards is a prefix, `*` matches any run of characters, and `?` matches one character (use quotes in shells: `--filter 'com.example.*'`, `--filter 'com.example.ui.?elp'`, `--filter 'images/Logo*'`). An unreadable ABC container can contain matching scripts, so the report still marks the comparison as incomplete.
+
+`--mode` controls how script bodies are compared. `auto` decompiles healthy ActionScript and falls back to normalized p-code when needed. `as` disables the fallback. `pcode` compares raw p-code verbatim. All three modes use the same asset pairing and symbol binding rules.
+
+`--format stat` prints counts and the semantic overview without line hunks. `json` emits the complete machine-readable report. `--summary-limit 0` shows all representative entries. The `git` format ignores this limit. `--out` writes the report to a regular file in an existing directory.
+
+`--format git` projects SWF metadata, assets and script changes into virtual `.diff` files for review in a diff viewer. The report cannot be applied with `git apply`. Add `--export-visuals visuals` to write changed-image pairs as sanitized `<stem>.old.png` and `<stem>.new.png` filenames. Only the `git` format includes their paths in the report, and only pairs actually written are named. The option is skipped with a warning when `--kinds` excludes images. `--threads <n>` sets the number of large-stack worker threads (default: the machine's core count, capped at 8; 0 is rejected). `--exit-code` returns 0 for no differences, 1 for differences, and 2 for an error or an incomplete comparison (including corrupt ABC containers whose contents could not be confirmed, regardless of `--filter`). Without `--exit-code`, diff runtime errors use status 1. A closed downstream stdout pipe ends the command cleanly.
 
 ## Building
 
