@@ -193,6 +193,75 @@ pub(super) fn raw_tag_digest(tag: &Tag) -> [u8; 32] {
     digest::content(&bytes)
 }
 
+/// Tags that another part of the diff handles (or the framing `End` tag). Any tag outside this
+/// predicate is reported by `diff/swf_meta/swf.rs` as `unknown_tag.<code>` and folded into
+/// sprite timeline hashes, even when `tags::tag_name` gives it a display name.
+pub(super) fn has_diff_handler(code: u16) -> bool {
+    use crate::tags::code::*;
+    code == END
+        || crate::export::Kind::of(code).is_some()
+        || matches!(
+            code,
+            // Explicit GFx asset handlers in `diff/index.rs`.
+            GFX_DEFINE_EXTERNAL_IMAGE
+                | GFX_DEFINE_EXTERNAL_IMAGE2
+                | GFX_DEFINE_SUB_IMAGE
+                | GFX_DEFINE_EXTERNAL_SOUND
+                | GFX_DEFINE_EXTERNAL_STREAM_SOUND
+                | GFX_DEFINE_COMPACTED_FONT
+                // Timeline / display / sound placement.
+                | SHOW_FRAME
+                | FREE_CHARACTER
+                | PLACE_OBJECT
+                | PLACE_OBJECT2
+                | PLACE_OBJECT3
+                | PLACE_OBJECT4
+                | REMOVE_OBJECT
+                | REMOVE_OBJECT2
+                | START_SOUND
+                | START_SOUND2
+                | VIDEO_FRAME
+                | NAME_CHARACTER
+                | FRAME_LABEL
+                | SET_BACKGROUND_COLOR
+                | DEFINE_SCENE_AND_FRAME_LABEL_DATA
+                | SET_TAB_INDEX
+                // Root SWF metadata and control tags.
+                | FILE_ATTRIBUTES
+                | SCRIPT_LIMITS
+                | METADATA
+                | PROTECT
+                | ENABLE_DEBUGGER
+                | ENABLE_DEBUGGER2
+                | ENABLE_TELEMETRY
+                | PRODUCT_INFO
+                | DEBUG_ID
+                | IMPORT_ASSETS
+                | IMPORT_ASSETS2
+                // Bindings and AS2 script tags handled by other diff modules.
+                | EXPORT_ASSETS
+                | SYMBOL_CLASS
+                | DO_ACTION
+                | DO_INIT_ACTION
+                // Companion tags, stream blocks, and global JPEG tables.
+                | DEFINE_FONT_INFO
+                | DEFINE_FONT_INFO2
+                | DEFINE_FONT_ALIGN_ZONES
+                | DEFINE_FONT_NAME
+                | CSM_SETTINGS
+                | DEFINE_SCALING_GRID
+                | DEFINE_BUTTON_SOUND
+                | DEFINE_BUTTON_CXFORM
+                | SOUND_STREAM_BLOCK
+                | JPEG_TABLES
+        )
+}
+
+/// Whether no other diff module covers this tag code, so it must be reported directly.
+pub(super) fn is_uncovered_tag(code: u16) -> bool {
+    !has_diff_handler(code)
+}
+
 /// Structured fields of a DefineEditText with the fixed `HasFontClass` layout (FontHeight is
 /// read whenever either HasFont or HasFontClass is set). Mirrors the shared `info` field names
 /// so asset metadata details stay correct without changing the shared `info` renderer.
@@ -316,9 +385,9 @@ pub(super) fn edit_text_raw(tag: &Tag) -> crate::Result<(String, bool)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{edit_text, meta, raw_tag_digest};
+    use super::{edit_text, has_diff_handler, is_uncovered_tag, meta, raw_tag_digest};
     use crate::io::{Reader, Writer};
-    use crate::tags::{code, Tag};
+    use crate::tags::{code, tag_name, Tag};
     use crate::types::Rect;
 
     #[test]
@@ -414,5 +483,88 @@ mod tests {
         let (scenes, labels) = meta::scene_and_frame_labels(&mut r).unwrap();
         assert_eq!(u64::from(scenes[0].0) + 1, 4_294_967_296);
         assert_eq!(u64::from(labels[0].0) + 1, 4_294_967_296);
+    }
+
+    #[test]
+    fn unhandled_tag_predicate_covers_named_and_unnamed_gaps() {
+        // Every named tag must either have a diff handler or be in the explicit unhandled set.
+        let expected_unhandled = [
+            25u16,  // PathsArePostScript
+            29,     // SyncFrame
+            31,     // FreeAll
+            38,     // DefineVideo
+            42,     // DefineTextFormat
+            49,     // GenCommand
+            51,     // CharacterSet
+            52,     // FontRef
+            85,     // PlaceImagePrivate
+            code::GFX_EXPORTER_INFO,
+            code::GFX_FONT_TEXTURE_INFO,
+            code::GFX_DEFINE_EXTERNAL_GRADIENT,
+            code::GFX_DEFINE_GRADIENT_MAP,
+        ];
+        let named: Vec<u16> = (0..=1009).filter(|&c| tag_name(c).is_some()).collect();
+        for code in named {
+            assert_eq!(
+                is_uncovered_tag(code),
+                expected_unhandled.contains(&code),
+                "tag {code} ({:?})",
+                tag_name(code)
+            );
+        }
+
+        // Representative covered tags from every handler family.
+        for covered in [
+            code::END,
+            code::SHOW_FRAME,
+            code::DEFINE_SHAPE,
+            code::DEFINE_BITS,
+            code::DEFINE_SOUND,
+            code::SOUND_STREAM_HEAD,
+            code::SOUND_STREAM_HEAD2,
+            code::SOUND_STREAM_BLOCK,
+            code::JPEG_TABLES,
+            code::DEFINE_FONT_INFO,
+            code::DEFINE_BUTTON_SOUND,
+            code::FILE_ATTRIBUTES,
+            code::IMPORT_ASSETS2,
+            code::EXPORT_ASSETS,
+            code::SYMBOL_CLASS,
+            code::DO_ACTION,
+            code::DO_INIT_ACTION,
+            code::DO_ABC,
+            code::DO_ABC2,
+            code::GFX_DEFINE_EXTERNAL_IMAGE,
+            code::GFX_DEFINE_EXTERNAL_IMAGE2,
+            code::GFX_DEFINE_SUB_IMAGE,
+            code::GFX_DEFINE_EXTERNAL_SOUND,
+            code::GFX_DEFINE_EXTERNAL_STREAM_SOUND,
+            code::GFX_DEFINE_COMPACTED_FONT,
+            code::SET_BACKGROUND_COLOR,
+            code::DEFINE_SCENE_AND_FRAME_LABEL_DATA,
+        ] {
+            assert!(has_diff_handler(covered), "covered tag {covered}");
+            assert!(!is_uncovered_tag(covered), "covered tag {covered}");
+        }
+
+        // The specifically reported GFx gaps and unnamed codes are uncovered.
+        for uncovered in [
+            code::GFX_EXPORTER_INFO,
+            code::GFX_FONT_TEXTURE_INFO,
+            code::GFX_DEFINE_EXTERNAL_GRADIENT,
+            code::GFX_DEFINE_GRADIENT_MAP,
+            25,
+            38,
+            85,
+            16,
+            27,
+            30,
+            44,
+            47,
+            50,
+            777,
+        ] {
+            assert!(is_uncovered_tag(uncovered), "uncovered tag {uncovered}");
+        }
     }
 }

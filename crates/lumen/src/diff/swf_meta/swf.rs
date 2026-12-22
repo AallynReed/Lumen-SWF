@@ -408,7 +408,7 @@ fn collect_swf_meta_fields(swf: &Swf, show_non_semantic: bool) -> BTreeMap<Strin
                 parse_import_assets(&mut out, &mut r, tag, show_non_semantic)
             }
             code::DEFINE_SCENE_AND_FRAME_LABEL_DATA => parse_scene_and_frame_labels(&mut out, &mut r, tag),
-            _ if crate::tags::tag_name(tag.code).is_none() => {
+            _ if super::super::tag_meta::is_uncovered_tag(tag.code) => {
                 let prefix = out.next_prefix(&format!("unknown_tag.{}", tag.code));
                 out.set(prefix, format_trailing(&tag.body));
             }
@@ -765,7 +765,8 @@ fn parse_scene_and_frame_labels(out: &mut TagFields, r: &mut Reader, tag: &Tag) 
 #[cfg(test)]
 mod tests {
     use super::compile_date;
-    use crate::diff::{diff_swfs, DiffKind, DiffOptions, DiffReport};
+    use crate::diff::{diff_swfs, AssetChange, DiffKind, DiffOptions, DiffReport};
+    use crate::export::Kind;
     use crate::tags::{code, Tag};
     use crate::types::Rect;
     use crate::{Compression, SaveOptions, Swf};
@@ -1360,5 +1361,163 @@ mod tests {
             let rep = diff_swfs(l, r, &DiffOptions::default()).unwrap();
             assert!(rep.has_differences(), "sprite unknown tag must differ: {rep:#?}");
         }
+    }
+
+    fn sprite_with_extra_tag(id: u16, extra: Option<Tag>) -> Swf {
+        let mut inner = Vec::new();
+        if let Some(t) = extra {
+            inner.push(t);
+        }
+        inner.push(Tag::new(code::SHOW_FRAME, vec![]));
+        inner.push(Tag::new(code::END, vec![]));
+        let mut body = id.to_le_bytes().to_vec();
+        body.extend_from_slice(&1u16.to_le_bytes());
+        for t in inner {
+            let hdr = (t.code << 6) | (t.body.len() as u16);
+            body.extend_from_slice(&hdr.to_le_bytes());
+            body.extend_from_slice(&t.body);
+        }
+        make_swf(vec![Tag::new(code::DEFINE_SPRITE, body)])
+    }
+
+    #[test]
+    fn named_unhandled_root_tags_report_add_modify_remove_duplicates_and_empty() {
+        let unhandled = [
+            1000u16, 1002, 1003, 1004, 25, 29, 31, 38, 42, 49, 51, 52, 85,
+        ];
+        let base = make_swf(vec![]);
+        for tag_code in unhandled {
+            let added = make_swf(vec![Tag::new(tag_code, vec![1, 2, 3, 4])]);
+            let changed = make_swf(vec![Tag::new(tag_code, vec![1, 2, 3, 5])]);
+            let empty = make_swf(vec![Tag::new(tag_code, vec![])]);
+            let field = format!("unknown_tag.{tag_code}");
+            for opts in [DiffOptions::default(), swf_only()] {
+                for (label, l, r) in [
+                    ("added", &base, &added),
+                    ("removed", &added, &base),
+                    ("modified", &added, &changed),
+                    ("modified reversed", &changed, &added),
+                    ("empty added", &base, &empty),
+                    ("empty removed", &empty, &base),
+                ] {
+                    let rep = diff_swfs(l, r, &opts).unwrap();
+                    assert!(rep.has_differences(), "{tag_code} {label}: {rep:#?}");
+                    assert!(
+                        rep.swf.iter().any(|f| f.field.starts_with(&field)),
+                        "{tag_code} {label} must report {field}: {rep:#?}"
+                    );
+                }
+                let same = diff_swfs(&added, &added, &opts).unwrap();
+                assert!(!same.has_differences(), "{tag_code} same: {same:#?}");
+            }
+        }
+
+        // Changing the content of tag 1000 and a second duplicate must both be visible.
+        let dup_a = make_swf(vec![
+            Tag::new(code::GFX_EXPORTER_INFO, vec![1, 2, 3, 4]),
+            Tag::new(code::GFX_EXPORTER_INFO, vec![9, 8]),
+        ]);
+        let dup_b = make_swf(vec![
+            Tag::new(code::GFX_EXPORTER_INFO, vec![1, 2, 3, 4]),
+            Tag::new(code::GFX_EXPORTER_INFO, vec![9, 7]),
+        ]);
+        for (l, r) in [(&dup_a, &dup_b), (&dup_b, &dup_a)] {
+            let rep = diff_swfs(l, r, &swf_only()).unwrap();
+            assert!(rep.has_differences(), "{rep:#?}");
+            assert!(
+                rep.swf
+                    .iter()
+                    .any(|f| f.field.starts_with("unknown_tag.1000 #2")),
+                "{rep:#?}"
+            );
+        }
+        let gfx_only = make_swf(vec![Tag::new(code::GFX_EXPORTER_INFO, vec![1, 2, 3, 4])]);
+        let gfx_changed = make_swf(vec![Tag::new(code::GFX_EXPORTER_INFO, vec![1, 2, 3, 5])]);
+        let rep = diff_swfs(&gfx_only, &gfx_changed, &swf_only()).unwrap();
+        assert!(rep.swf.iter().any(|f| f.field == "unknown_tag.1000" && f.old != f.new), "{rep:#?}");
+    }
+
+    #[test]
+    fn named_unhandled_tags_inside_define_sprite_change_sprite_asset() {
+        for tag_code in [1000u16, 1002, 1003, 1004, 42, 85] {
+            let plain = sprite_with_extra_tag(1, None);
+            let added = sprite_with_extra_tag(1, Some(Tag::new(tag_code, vec![1, 2])));
+            let changed = sprite_with_extra_tag(1, Some(Tag::new(tag_code, vec![1, 3])));
+            for (label, l, r) in [
+                ("added", &plain, &added),
+                ("removed", &added, &plain),
+                ("modified", &added, &changed),
+                ("modified reversed", &changed, &added),
+            ] {
+                let rep = diff_swfs(l, r, &DiffOptions::default()).unwrap();
+                assert!(rep.has_differences(), "{tag_code} {label}: {rep:#?}");
+                assert!(
+                    rep.assets.iter().any(|asset| asset.kind == Kind::Sprites
+                        && matches!(asset.change, AssetChange::Modified { .. })),
+                    "{tag_code} {label} must mark sprite modified: {rep:#?}"
+                );
+            }
+            let same = diff_swfs(&added, &added, &DiffOptions::default()).unwrap();
+            assert!(!same.has_differences(), "{tag_code} same: {same:#?}");
+        }
+    }
+
+    #[test]
+    fn covered_tags_never_emit_unknown_tag_fields() {
+        let file_attrs_a = make_swf(vec![Tag::new(code::FILE_ATTRIBUTES, vec![0, 0, 0, 0])]);
+        let file_attrs_b = make_swf(vec![Tag::new(code::FILE_ATTRIBUTES, vec![0x40, 0, 0, 0])]);
+        let rep = diff_swfs(&file_attrs_a, &file_attrs_b, &DiffOptions::default()).unwrap();
+        assert!(rep.has_differences(), "{rep:#?}");
+        assert!(
+            rep.swf.iter().all(|f| !f.field.starts_with("unknown_tag.")),
+            "covered FileAttributes reported as unknown: {rep:#?}"
+        );
+
+        let binary_a = make_swf(vec![Tag::new(
+            code::DEFINE_BINARY_DATA,
+            vec![3, 0, 0, 0, 0, 0, 1],
+        )]);
+        let binary_b = make_swf(vec![Tag::new(
+            code::DEFINE_BINARY_DATA,
+            vec![3, 0, 0, 0, 0, 0, 2],
+        )]);
+        let rep = diff_swfs(&binary_a, &binary_b, &DiffOptions::default()).unwrap();
+        assert!(rep.has_differences(), "{rep:#?}");
+        assert!(
+            rep.swf.iter().all(|f| !f.field.starts_with("unknown_tag.")),
+            "covered DefineBinaryData reported as unknown: {rep:#?}"
+        );
+
+        for tag_code in [
+            code::GFX_DEFINE_EXTERNAL_IMAGE,
+            code::GFX_DEFINE_EXTERNAL_IMAGE2,
+            code::GFX_DEFINE_SUB_IMAGE,
+            code::GFX_DEFINE_EXTERNAL_SOUND,
+            code::GFX_DEFINE_EXTERNAL_STREAM_SOUND,
+            code::GFX_DEFINE_COMPACTED_FONT,
+        ] {
+            let body = |last: u8| {
+                let mut bytes = 1u16.to_le_bytes().to_vec();
+                bytes.extend_from_slice(&[2, 0, 0, 0, 0, 0, last]);
+                bytes
+            };
+            let old = make_swf(vec![Tag::new(tag_code, body(1))]);
+            let new = make_swf(vec![Tag::new(tag_code, body(2))]);
+            let rep = diff_swfs(&old, &new, &DiffOptions::default()).unwrap();
+            assert!(rep.has_differences(), "{tag_code}: {rep:#?}");
+            assert!(
+                rep.swf.iter().all(|f| !f.field.starts_with("unknown_tag.")),
+                "covered GFx tag {tag_code} reported as unknown: {rep:#?}"
+            );
+            assert!(
+                rep.assets.iter().any(|asset| matches!(asset.change, AssetChange::Modified { .. })),
+                "covered GFx tag {tag_code} must be compared as an asset: {rep:#?}"
+            );
+        }
+
+        // END is framing, never reported as unknown_tag.0.
+        let plain = make_swf(vec![]);
+        let rep = diff_swfs(&plain, &plain, &DiffOptions::default()).unwrap();
+        assert!(rep.swf.iter().all(|f| !f.field.starts_with("unknown_tag.0")), "{rep:#?}");
     }
 }

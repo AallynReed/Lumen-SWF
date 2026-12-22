@@ -644,7 +644,7 @@ pub(super) fn emit_root_frames(
 }
 
 pub(super) fn timeline_relevant(tag_code: u16) -> bool {
-    crate::tags::tag_name(tag_code).is_none()
+    crate::diff::tag_meta::is_uncovered_tag(tag_code)
         || matches!(
             tag_code,
             code::SHOW_FRAME
