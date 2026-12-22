@@ -1,4 +1,4 @@
-﻿//! Compare SWF headers, assets, and scripts and render deterministic plain-text diffs.
+//! Compare SWF headers, assets, and scripts and render deterministic plain-text diffs.
 
 mod align;
 mod as2_layout;
@@ -259,6 +259,17 @@ pub fn write_stat(
     opts: &RenderOptions,
 ) -> std::io::Result<()> {
     render::format_stat(report, out, opts)
+}
+
+/// Deterministic plain-text `git diff`-style virtual projection. The output is a
+/// human/viewer-readable projection over an imaginary tree of `.diff` files, NOT a standard
+/// `git apply`-compatible diff; the banner says so on every run.
+pub fn write_git(
+    report: &DiffReport,
+    out: &mut dyn Write,
+    opts: &RenderOptions,
+) -> std::io::Result<()> {
+    render::format_git(report, out, opts)
 }
 
 /// Schema version of the `--format json` envelope. A change here is a breaking change for
