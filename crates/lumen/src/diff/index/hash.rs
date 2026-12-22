@@ -295,7 +295,10 @@ pub(super) fn sprite_hash(tag: &Tag, version: u8, references: Option<(Side, &IdM
     let mut bytes = header_len;
     match &tag.sprite {
         Some(timeline) => {
-            bytes += hash_records(&mut hasher, timeline_records(timeline, version, references))
+            bytes += hash_records(
+                &mut hasher,
+                timeline_records(timeline, version, references, true),
+            )
         }
         None => {
             let rest = &tag.body[header_len..];
@@ -545,11 +548,15 @@ pub(super) fn timeline_records<'a>(
     timeline: &'a Timeline,
     version: u8,
     references: Option<(Side, &'a IdMap)>,
+    include_uncovered: bool,
 ) -> impl Iterator<Item = TimelineRecord> + 'a {
     timeline
         .tags
         .iter()
-        .filter(|tag| timeline_relevant(tag.code))
+        .filter(move |tag| {
+            timeline_relevant(tag.code)
+                && (include_uncovered || crate::diff::tag_meta::has_diff_handler(tag.code))
+        })
         .map(move |tag| {
             let mut body = timeline_tag_body(tag, version);
             let rewrite =
@@ -612,10 +619,20 @@ pub(super) fn emit_root_frames(
     if !includes(opts, DiffKind::Export(Kind::Frames)) || !matches_filter(opts, key) {
         return;
     }
-    let old_records: Vec<_> =
-        timeline_records(&old.timeline, old.header.version, Some((Side::Old, id_map))).collect();
-    let new_records: Vec<_> =
-        timeline_records(&new.timeline, new.header.version, Some((Side::New, id_map))).collect();
+    let old_records: Vec<_> = timeline_records(
+        &old.timeline,
+        old.header.version,
+        Some((Side::Old, id_map)),
+        false,
+    )
+    .collect();
+    let new_records: Vec<_> = timeline_records(
+        &new.timeline,
+        new.header.version,
+        Some((Side::New, id_map)),
+        false,
+    )
+    .collect();
     if old_records == new_records {
         return;
     }

@@ -1331,6 +1331,24 @@ mod tests {
             );
         }
 
+        // A root unknown tag is reported once through swf metadata, not again as frames:root.
+        for (l, r) in [(&with_unknown, &changed_unknown), (&changed_unknown, &with_unknown)] {
+            let rep = diff_swfs(l, r, &DiffOptions::default()).unwrap();
+            let unknown: Vec<_> = rep
+                .swf
+                .iter()
+                .filter(|f| f.field.starts_with("unknown_tag.777"))
+                .collect();
+            assert_eq!(unknown.len(), 1, "{rep:#?}");
+            assert_eq!(rep.summary.modified, 1, "{rep:#?}");
+            assert!(
+                rep.assets
+                    .iter()
+                    .all(|a| !(a.kind == Kind::Frames && a.key == "frames:root")),
+                "{rep:#?}"
+            );
+        }
+
         // Unknown tag inside a DefineSprite marks that sprite modified.
         let sprite_with = |extra: Option<Tag>| {
             let mut inner = Vec::new();
@@ -1360,6 +1378,10 @@ mod tests {
         ] {
             let rep = diff_swfs(l, r, &DiffOptions::default()).unwrap();
             assert!(rep.has_differences(), "sprite unknown tag must differ: {rep:#?}");
+            assert!(
+                rep.assets.iter().any(|asset| asset.kind == Kind::Sprites),
+                "sprite unknown tag must still affect the sprite timeline: {rep:#?}"
+            );
         }
     }
 
