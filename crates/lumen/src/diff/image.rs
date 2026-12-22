@@ -405,7 +405,7 @@ mod tests {
     use image::{ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 
     use super::{open_iggy_swf, read_for_diff_with_companion, CompanionSource};
-    use crate::diff::{diff_swfs, write_unified};
+    use crate::diff::{diff_swfs, render_visual_diffs, write_unified};
     use crate::diff::{AssetChange, DiffOptions, DiffReport, RenderOptions};
     use crate::export::Kind;
     use crate::io::Writer;
@@ -664,6 +664,11 @@ mod tests {
         assert_eq!(image.changed_pixels, Some(1), "{report:#?}");
         assert_eq!(image.total_pixels, Some(2), "{report:#?}");
         assert_eq!(image.changed_ratio_bps, Some(5_000), "{report:#?}");
+        assert_eq!(
+            render_visual_diffs(&old, &new, &report).len(),
+            1,
+            "{report:#?}"
+        );
 
         let mut text = Vec::new();
         write_unified(&report, &mut text, &RenderOptions::default()).unwrap();
@@ -686,6 +691,10 @@ mod tests {
         assert!(image.pixel_equal, "{report:#?}");
         assert_eq!(image.changed_pixels, Some(0), "{report:#?}");
         assert_eq!(image.changed_ratio_bps, Some(0), "{report:#?}");
+        assert!(
+            render_visual_diffs(&old, &new, &report).is_empty(),
+            "{report:#?}"
+        );
         let mut text = Vec::new();
         write_unified(&report, &mut text, &RenderOptions::default()).unwrap();
         let text = String::from_utf8(text).unwrap();
@@ -712,6 +721,7 @@ mod tests {
                 "{report:#?}"
             );
             assert!(matches!(&report.assets[0].change, AssetChange::Modified { image: None, .. }));
+            assert!(render_visual_diffs(old, new, &report).is_empty());
         }
     }
 
@@ -724,6 +734,13 @@ mod tests {
         assert_eq!(image.old_dimensions, (1, 1), "{report:#?}");
         assert_eq!(image.new_dimensions, (2, 1), "{report:#?}");
         assert_eq!(image.changed_pixels, None, "{report:#?}");
+        let mut text = Vec::new();
+        write_unified(&report, &mut text, &RenderOptions::default()).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.contains("image: 1x1 -> 2x1 (dimensions changed)"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -740,6 +757,7 @@ mod tests {
         let report = run(&old, &new);
         assert!(report.warnings.iter().any(|w| w.contains("iggytex")), "{report:#?}");
         assert!(matches!(report.assets[0].change, AssetChange::Modified { image: None, .. }));
+        assert!(render_visual_diffs(&old, &new, &report).is_empty());
     }
 
     #[test]
@@ -764,6 +782,13 @@ mod tests {
         assert_eq!(image.changed_pixels, Some(1));
         assert_eq!(image.total_pixels, Some(1));
 
+        let visuals = render_visual_diffs(&old, &new, &report);
+        assert_eq!(visuals.len(), 1);
+        let old_px = image::load_from_memory(&visuals[0].old_png).unwrap().to_rgba8();
+        let new_px = image::load_from_memory(&visuals[0].new_png).unwrap().to_rgba8();
+        assert_eq!(old_px.get_pixel(0, 0).0, [10, 20, 30, 255]);
+        assert_eq!(new_px.get_pixel(0, 0).0, [90, 80, 70, 255]);
+
         // If the new side is missing its companion, it must NOT silently reuse the old side's
         // or global companion.
         crate::iggy::texture::register_companion("shared_hud.raw.iggytex", vec![10, 20, 30, 255]);
@@ -771,6 +796,7 @@ mod tests {
         let missing_report = run(&old, &missing_new);
         assert!(missing_report.warnings.iter().any(|w| w.contains("iggytex")), "{missing_report:#?}");
         assert!(matches!(missing_report.assets[0].change, AssetChange::Modified { image: None, .. }));
+        assert!(render_visual_diffs(&old, &missing_new, &missing_report).is_empty());
     }
 
     #[test]
@@ -811,6 +837,12 @@ mod tests {
         let image = image_of(&report);
         assert!(!image.pixel_equal);
         assert_eq!(image.changed_pixels, Some(1));
+        let visuals = render_visual_diffs(&old, &new, &report);
+        assert_eq!(visuals.len(), 1);
+        let old_px = image::load_from_memory(&visuals[0].old_png).unwrap().to_rgba8();
+        let new_px = image::load_from_memory(&visuals[0].new_png).unwrap().to_rgba8();
+        assert_eq!(old_px.get_pixel(0, 0).0, [10, 20, 30, 255]);
+        assert_eq!(new_px.get_pixel(0, 0).0, [90, 80, 70, 255]);
 
         // A registered global texture must not satisfy a missing sidecar.
         crate::iggy::texture::register_companion("movie.raw.iggytex", vec![10, 20, 30, 255]);
@@ -820,6 +852,7 @@ mod tests {
         let missing_report = run(&old, &missing);
         assert!(missing_report.warnings.iter().any(|w| w.contains("iggytex")), "{missing_report:#?}");
         assert!(matches!(missing_report.assets[0].change, AssetChange::Modified { image: None, .. }));
+        assert!(render_visual_diffs(&old, &missing, &missing_report).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -855,6 +888,7 @@ mod tests {
                 matches!(report.assets[0].change, AssetChange::Modified { image: None, .. }),
                 "code {tag_code}: {report:#?}"
             );
+            assert!(render_visual_diffs(&old, &new, &report).is_empty());
         }
     }
 

@@ -21,6 +21,7 @@ mod script;
 mod swf_meta;
 mod tag_meta;
 mod util;
+mod visual;
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -32,6 +33,11 @@ use crate::export::Kind;
 use crate::{Result, Swf};
 
 pub use report::*;
+
+pub use visual::{
+    is_reserved_windows_name, render_visual_diffs, render_visual_diffs_with_threads,
+    try_for_each_visual_diff, unique_visual_stem, visual_stem,
+};
 
 /// Top-level categories that can be included or filtered in a diff run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
