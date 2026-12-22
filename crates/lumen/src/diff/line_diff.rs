@@ -1614,4 +1614,111 @@ mod tests {
         );
         assert!(applies_ids(&old, &new, &edits));
     }
+
+    #[test]
+    fn prefix_warms_up_stateful_masker_for_comments_and_object_literals() {
+        use crate::diff::script::mask::local_register_mask;
+
+        // 1) A multiline block comment opened in the common prefix must stay open in the middle,
+        //    so comment text mentioning `local1` -> `local2` is never folded as a register shift
+        //    even alongside a real +1 register cascade below it.
+        let mut old = vec![
+            "/* header".to_owned(),
+            "   mentions local1 in comment".to_owned(),
+            "*/".to_owned(),
+        ];
+        let mut new = vec![
+            "/* header".to_owned(),
+            "   mentions local2 in comment".to_owned(),
+            "*/".to_owned(),
+            "var local0:int = 99;".to_owned(),
+        ];
+        let mut old_keys = old.clone();
+        let mut new_keys = vec![
+            "/* header".to_owned(),
+            "   mentions local2 in comment".to_owned(),
+            "*/".to_owned(),
+            "var \u{2}local0:int = 99;".to_owned(),
+        ];
+        for i in 0..5 {
+            old.push(format!("use(local{i});"));
+            new.push(format!("use(local{});", i + 1));
+            old_keys.push(format!("use(\u{2}local{i});"));
+            new_keys.push(format!("use(\u{2}local{});", i + 1));
+        }
+        let hunks = diff_lines_by_key(
+            &old,
+            &new,
+            &old_keys,
+            &new_keys,
+            0,
+            None,
+            Some(MaskStrategy::always(local_register_mask)),
+        );
+        let changed: Vec<&DiffLine> = hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .filter(|l| !matches!(l, DiffLine::Context(_)))
+            .collect();
+        assert!(
+            changed.iter().any(|l| matches!(l, DiffLine::Delete(t) if t.contains("mentions local1")))
+                && changed.iter().any(|l| matches!(l, DiffLine::Insert(t) if t.contains("mentions local2"))),
+            "comment change inside prefix-opened block comment must stay visible: {hunks:?}"
+        );
+
+        // 2) An object literal opened in the common prefix keeps brace_stack = [true] into the
+        //    middle, so `{ local1: 1 }` -> `{ local2: 1 }` stays an object key edit and is not
+        //    masked as a register shift, while `}` followed by `/ localN` stays division.
+        let mut obj_old = vec![
+            "return [".to_owned(),
+            "  {".to_owned(),
+            "    local1: 1".to_owned(),
+            "  } / local1, \"/ local2\"];".to_owned(),
+        ];
+        let mut obj_new = vec![
+            "return [".to_owned(),
+            "  {".to_owned(),
+            "    local2: 1".to_owned(),
+            "  } / local2, \"/ local2\"];".to_owned(),
+            "var local0:int = 99;".to_owned(),
+        ];
+        let mut obj_old_keys = obj_old.clone();
+        obj_old_keys[3] = "  } / \u{2}local1, \"/ local2\"];".to_owned();
+        let mut obj_new_keys = vec![
+            "return [".to_owned(),
+            "  {".to_owned(),
+            "    local2: 1".to_owned(),
+            "  } / \u{2}local2, \"/ local2\"];".to_owned(),
+            "var \u{2}local0:int = 99;".to_owned(),
+        ];
+        for i in 2..7 {
+            obj_old.push(format!("use(local{i});"));
+            obj_new.push(format!("use(local{});", i + 1));
+            obj_old_keys.push(format!("use(\u{2}local{i});"));
+            obj_new_keys.push(format!("use(\u{2}local{});", i + 1));
+        }
+        let obj_hunks = diff_lines_by_key(
+            &obj_old,
+            &obj_new,
+            &obj_old_keys,
+            &obj_new_keys,
+            0,
+            None,
+            Some(MaskStrategy::always(local_register_mask)),
+        );
+        let obj_changed: Vec<&DiffLine> = obj_hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .filter(|l| !matches!(l, DiffLine::Context(_)))
+            .collect();
+        assert!(
+            obj_changed.iter().any(|l| matches!(l, DiffLine::Delete(t) if t.contains("local1: 1")))
+                && obj_changed.iter().any(|l| matches!(l, DiffLine::Insert(t) if t.contains("local2: 1"))),
+            "object key rename inside prefix-opened object literal must stay visible: {obj_hunks:?}"
+        );
+        assert!(
+            !obj_changed.iter().any(|l| matches!(l, DiffLine::Delete(t) | DiffLine::Insert(t) if t.contains("} / local"))),
+            "division after prefix-opened object literal should still fold with the +1 shift: {obj_hunks:?}"
+        );
+    }
 }

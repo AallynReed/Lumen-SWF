@@ -1,0 +1,1776 @@
+//! Display and structure normalization: which rendered differences do not change program
+//! behaviour.
+//!
+//! Every heuristic here answers one question for a single rendered line or declaration:
+//! would this difference survive a re-compile of the same source? The implicit `this`
+//! receiver, standalone `++`/`--` spellings, exact numeric default equivalence, instance slot
+//! renumbering, and compiler position metadata are all rebuild noise; everything else is
+//! semantic. The predicates and the canonical forms are pure and symmetric, so a swapped pair
+//! normalizes the same way. This is the AS3 counterpart of `pcode_norm`, which normalizes the
+//! p-code views.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::*;
+use crate::diff::lex::{
+    identifier_prefix, is_identifier_start, quoted_parameter_names, Cursor, CursorState, Token,
+};
+
+/// Whether a one-sided-matched structure pair is layout noise: compiler position metadata
+/// drift, an instance slot id that merely moved with the declaration order, or the same
+/// exact integer default spelled in another number domain.
+pub(super) fn is_non_semantic_structure_change(
+    key: &str,
+    old: &str,
+    new: &str,
+    a: Option<&PackEntry>,
+    b: Option<&PackEntry>,
+) -> bool {
+    if key.ends_with(" metadata") {
+        let semantic = |pack: Option<&PackEntry>| {
+            pack.and_then(|pack| pack.structure_drift_key.get(key))
+                .cloned()
+                .unwrap_or_default()
+        };
+        // A one-sided entry never reaches here (`old.zip(new)` is required), so both packs
+        // carry the same field. Equal semantic halves mean only position markers moved.
+        if semantic(a) == semantic(b) {
+            return true;
+        }
+    }
+    let is_instance_slot = a.is_some_and(|pack| pack.instance_slot_keys.contains(key))
+        && b.is_some_and(|pack| pack.instance_slot_keys.contains(key));
+    if is_instance_slot && is_slot_renumber_only(old, new) {
+        return true;
+    }
+    is_numeric_default_equiv(old, new, is_instance_slot)
+}
+
+/// Two rendered slot/const diagnostics whose initializer is the same integer value written
+/// in two number domains (`double(<bits>)` vs `Integer(...)`/`UInteger(...)`), with an
+/// identical declared type. A non-integral, negative zero, NaN, or inexact `double` never
+/// matches, so a real default change still surfaces. `allow_slot_renumber` lets an instance
+/// field whose automatic id moved in the same edit still fold; a missing id on either side,
+/// or a static/script slot (where the id is part of the layout contract), never does.
+pub(super) fn is_numeric_default_equiv(old: &str, new: &str, allow_slot_renumber: bool) -> bool {
+    let (Some((old_prefix, old_value)), Some((new_prefix, new_value))) =
+        (old.rsplit_once(" = "), new.rsplit_once(" = "))
+    else {
+        return false;
+    };
+    if old_prefix != new_prefix {
+        return false;
+    }
+    let (old_token, old_slot) = split_slot_suffix(old_value);
+    let (new_token, new_slot) = split_slot_suffix(new_value);
+    if old_slot != new_slot {
+        let both_carry_ids = old_slot.is_some() && new_slot.is_some();
+        if !(allow_slot_renumber && both_carry_ids) {
+            return false;
+        }
+    }
+    match (integer_value(old_token), integer_value(new_token)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+pub(super) fn split_slot_suffix(value: &str) -> (&str, Option<&str>) {
+    match value.rsplit_once(" [slot ") {
+        Some((head, tail))
+            if tail.strip_suffix(']').is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            }) =>
+        {
+            (head, Some(tail))
+        }
+        _ => (value, None),
+    }
+}
+
+/// The exact integer a rendered default token denotes, when it denotes one: integer-pool
+/// literals directly, and finite integral `double` bit patterns that round-trip through f64.
+pub(super) fn integer_value(token: &str) -> Option<i128> {
+    if let Some(inner) = token
+        .strip_prefix("Integer(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return inner.parse::<i64>().ok().map(i128::from);
+    }
+    if let Some(inner) = token
+        .strip_prefix("UInteger(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return inner.parse::<u64>().ok().map(i128::from);
+    }
+    let inner = token.strip_prefix("double(")?.strip_suffix(')')?;
+    let bits = u64::from_str_radix(inner, 16).ok()?;
+    let value = f64::from_bits(bits);
+    if !value.is_finite() || value.fract() != 0.0 || (value == 0.0 && value.is_sign_negative()) {
+        return None;
+    }
+    if value < i64::MIN as f64 || value > i64::MAX as f64 {
+        return None;
+    }
+    let exact = value as i128;
+    ((exact as f64) == value).then_some(exact)
+}
+
+/// Two rendered slot diagnostics that differ only by their trailing ` [slot N]` id: the
+/// surrounding type/default text is identical and both sides carry an id, but the ids
+/// differ. A missing id (one side has no `[slot ...]` suffix) is a real layout difference.
+pub(super) fn is_slot_renumber_only(old: &str, new: &str) -> bool {
+    let (old_prefix, Some(old_id)) = split_slot_suffix(old) else {
+        return false;
+    };
+    let (new_prefix, Some(new_id)) = split_slot_suffix(new) else {
+        return false;
+    };
+    old_prefix == new_prefix && old_id != new_id
+}
+
+pub(super) fn equivalent(
+    a: &Unit<'_>,
+    b: &Unit<'_>,
+    ast_healthy: bool,
+    normalized: Option<bool>,
+) -> bool {
+    if normalized == Some(false) || (normalized.is_none() && a.code.normalized == b.code.normalized)
+    {
+        return true;
+    }
+    if !ast_healthy {
+        return false;
+    }
+    let a_cmp = a.compare_source();
+    let b_cmp = b.compare_source();
+    if a_cmp != b_cmp
+        && !as_lines_eq_with_options(
+            a.signature,
+            b.signature,
+            a_cmp,
+            b_cmp,
+            a.implicit_shadowed(),
+            b.implicit_shadowed(),
+            a.allow_this_fold && b.allow_this_fold,
+        )
+    {
+        return false;
+    }
+    structural_eq(&a.code.normalized, &b.code.normalized)
+}
+
+/// Parses the trailing `[flags XX]` hex byte from a rendered method signature, if present.
+fn signature_method_flags(signature: &str) -> u8 {
+    let Some(rest) = signature.rsplit_once("[flags ").map(|(_, tail)| tail) else {
+        return 0;
+    };
+    let Some(hex) = rest.strip_suffix(']') else {
+        return 0;
+    };
+    u8::from_str_radix(hex.trim(), 16).unwrap_or(0)
+}
+
+/// The scope marker for an implicit binding that shadows only inside one function body: the
+/// root method is scope 0, and nested function literals receive consecutive scopes in printed
+/// `Token::FunctionBody` order. The set passed around through `AstBody::implicit_shadowed` is
+/// a flat `BTreeSet<String>`, so scoped entries carry their scope id behind control characters
+/// that cannot occur in an ActionScript identifier.
+const SCOPED_SHADOW_MARKER: char = '\u{3}';
+const SCOPED_SHADOW_SEPARATOR: char = '\u{4}';
+
+pub(in crate::diff) fn scoped_shadow_entry(scope: usize, name: &str) -> String {
+    format!("{SCOPED_SHADOW_MARKER}{scope}{SCOPED_SHADOW_SEPARATOR}{name}")
+}
+
+fn split_scoped_shadow_entry(entry: &str) -> Option<(usize, &str)> {
+    let rest = entry.strip_prefix(SCOPED_SHADOW_MARKER)?;
+    let (scope, name) = rest.split_once(SCOPED_SHADOW_SEPARATOR)?;
+    Some((scope.parse().ok()?, name))
+}
+
+/// Identifiers a method body declares locally: every quoted parameter name of the rendered
+/// signature (`("a": QName(...), "state": QName(...))`), implicit `arguments`/`rest` bindings
+/// implied by method flags, `var`/`const` bindings (including the second and later declarators
+/// of `var a, b`), typed and untyped `catch` bindings, and the parameters of nested `function`
+/// literals.
+pub(super) fn declared_identifiers(signature: &str, lines: &[String]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    // Parameter names are every `"<ident>":` in the signature (after the first one, the
+    // following parameters are preceded by `, ` rather than `(`, so the scan is quote-based).
+    names.extend(quoted_parameter_names(signature).map(str::to_owned));
+    let flags = signature_method_flags(signature);
+    if flags & crate::abc::method_flags::NEED_ARGUMENTS != 0 {
+        names.insert(scoped_shadow_entry(0, "arguments"));
+    }
+    if flags & crate::abc::method_flags::NEED_REST != 0 {
+        names.insert(scoped_shadow_entry(0, "rest"));
+    }
+    let mut state = CursorState::line_start();
+    for line in lines {
+        scan_declarations(line, &mut state, &mut names);
+    }
+    names
+}
+
+/// Adds the local bindings one rendered line introduces. Only keywords at a token boundary
+/// count, so `myvar(...)` and a `var` inside a string are not declarations. Lexical state is
+/// carried across lines, so a declaration inside a `/* ... */` span is not counted.
+fn scan_declarations(line: &str, state: &mut CursorState, names: &mut BTreeSet<String>) {
+    let mut cursor = Cursor::continuing_with_state(line, std::mem::take(state));
+    while let Some(token) = cursor.next() {
+        match token {
+            Token::Identifier("var" | "const") if cursor.previous() != Some('.') => {
+                collect_declarators(&mut cursor, names)
+            }
+            Token::Identifier("catch") if cursor.previous() != Some('.') => {
+                collect_catch_binding(&mut cursor, names)
+            }
+            Token::Identifier("function") if cursor.previous() != Some('.') => {
+                collect_function_params(&mut cursor, names)
+            }
+            _ => {}
+        }
+    }
+    *state = cursor.state();
+}
+
+fn peek_after_trivia<'a>(cursor: &Cursor<'a>) -> Cursor<'a> {
+    let mut probe = cursor.clone();
+    probe.skip_trivia();
+    probe
+}
+
+/// A declaration starts at a token boundary and with a name character (a digit-led run is
+/// not a declared name).
+fn is_declaration_start(text: &str) -> bool {
+    text.chars().next().is_some_and(is_identifier_start)
+}
+
+/// Collects the declarators of a `var`/`const` statement: a name, then an initializer/type up
+/// to the next top-level comma. The declaration ends at a top-level `;`, at the `)`/`}` of the
+/// construct the declaration sits in (a `for (var i = 0; ...)` header), or at the line end.
+fn collect_declarators(cursor: &mut Cursor<'_>, names: &mut BTreeSet<String>) {
+    loop {
+        let mut probe = peek_after_trivia(cursor);
+        let tagged = matches!(probe.rest().chars().next(), Some('\u{2}'));
+        if tagged {
+            probe.next();
+        }
+        let Some(Token::Identifier(ident)) = probe.next() else {
+            *cursor = probe;
+            return;
+        };
+        if !is_declaration_start(ident) {
+            *cursor = probe;
+            return;
+        }
+        *cursor = probe;
+        if !tagged {
+            names.insert(ident.to_owned());
+        }
+        skip_initializer(cursor, names);
+        if cursor.previous() != Some(',') {
+            return;
+        }
+    }
+}
+
+/// Skips a declarator's type and initializer, honouring nested calls, literals, and comments,
+/// and stops at a top-level `,` or at the `;`/`)`/`}` that ends the declaration. A `function`
+/// literal inside the initializer (the common `var cb = function (state:String) {...}` form)
+/// still declares its parameters, so its list is collected while the rest is skipped. Whether
+/// an identifier is a keyword is decided by the token stream (a keyword followed by `(` is a
+/// declaration head, while a property access after `.` is not), never by the previous character.
+fn skip_initializer(cursor: &mut Cursor<'_>, names: &mut BTreeSet<String>) {
+    let mut depth = 0usize;
+    let mut previous_was_dot = false;
+    loop {
+        let Some(token) = cursor.next() else {
+            return;
+        };
+        match token {
+            Token::Identifier("function") if !previous_was_dot => {
+                collect_function_params(cursor, names);
+                previous_was_dot = false;
+            }
+            Token::FunctionBody | Token::Open('(' | '[' | '{') => {
+                depth += 1;
+                previous_was_dot = false;
+            }
+            Token::Close(')' | ']' | '}') => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return;
+                };
+                depth = next;
+                previous_was_dot = false;
+            }
+            Token::Comma | Token::Symbol(';') if depth == 0 => return,
+            Token::LineComment(_) => return,
+            Token::Symbol('.') => previous_was_dot = true,
+            Token::Whitespace(_) | Token::BlockComment(_) => {}
+            _ => previous_was_dot = false,
+        }
+    }
+}
+
+/// Collects the binding of a `catch (` clause: typed AS3 `catch (e:Type)` and untyped AS2
+/// `catch (e) {` / `catch (e)` at end-of-line both declare `e` (a call like `catch(e);` does
+/// not).
+fn collect_catch_binding(cursor: &mut Cursor<'_>, names: &mut BTreeSet<String>) {
+    let mut probe = peek_after_trivia(cursor);
+    if !matches!(probe.next(), Some(Token::Open('('))) {
+        return;
+    }
+    probe.skip_trivia();
+    let Some(Token::Identifier(binding)) = probe.next() else {
+        return;
+    };
+    if is_declaration_start(binding) {
+        let mut after = peek_after_trivia(&probe);
+        match after.next() {
+            Some(Token::Symbol(':')) => {
+                names.insert(binding.to_owned());
+            }
+            Some(Token::Close(')')) => {
+                let mut after_close = peek_after_trivia(&after);
+                if matches!(
+                    after_close.next(),
+                    Some(Token::Open('{')) | Some(Token::LineComment(_)) | None
+                ) {
+                    names.insert(binding.to_owned());
+                }
+            }
+            _ => {}
+        }
+        *cursor = probe;
+    }
+}
+
+/// Collects a nested `function` literal's declared name and parameter names. The header is
+/// parsed as a small token state machine: an optional `get`/`set` accessor keyword, an optional
+/// identifier or quoted/escaped name, then the parenthesized parameter list. `get`/`set` is
+/// only an accessor keyword when a name or `(` follows it; `function get(...)` keeps `get` as
+/// the function name.
+fn collect_function_params(cursor: &mut Cursor<'_>, names: &mut BTreeSet<String>) {
+    let mut probe = peek_after_trivia(cursor);
+    let tagged = matches!(probe.rest().chars().next(), Some('\u{2}'));
+    if tagged {
+        probe.next();
+        probe.skip_trivia();
+    }
+    let first = probe.clone();
+    let Some(token) = first_token_after_trivia(&first) else {
+        return;
+    };
+    match token {
+        NameToken::Identifier(word) if matches!(word, "get" | "set") => {
+            let mut after_keyword = first.clone();
+            after_keyword.next();
+            let mut look = peek_after_trivia(&after_keyword);
+            let next = look.next();
+            match next {
+                Some(Token::Open('(')) => {
+                    // `function get(...)`: the accessor keyword is the function name.
+                    if !tagged {
+                        names.insert(word.to_owned());
+                    }
+                    *cursor = after_keyword;
+                }
+                Some(Token::Identifier(_)) | Some(Token::Quoted(_)) => {
+                    // Accessor header: `function get foo(...)`.
+                    let mut header = after_keyword.clone();
+                    header.skip_trivia();
+                    let mut name_probe = header;
+                    if let Some(Token::Identifier(ident)) = name_probe.next() {
+                        if is_declaration_start(ident) && !tagged {
+                            names.insert(ident.to_owned());
+                        }
+                        *cursor = name_probe;
+                    } else if let Some(Token::Quoted(text)) = name_probe.next() {
+                        if let Some(name) = quoted_identifier_name(text) {
+                            if !tagged {
+                                names.insert(name);
+                            }
+                        }
+                        *cursor = name_probe;
+                    } else {
+                        *cursor = after_keyword;
+                    }
+                }
+                _ => {
+                    *cursor = after_keyword;
+                }
+            }
+        }
+        NameToken::Identifier(word) => {
+            if is_declaration_start(word) && !tagged {
+                names.insert(word.to_owned());
+            }
+            probe.next();
+            *cursor = probe;
+        }
+        NameToken::Quoted(text) => {
+            if let Some(name) = quoted_identifier_name(text) {
+                if !tagged {
+                    names.insert(name);
+                }
+            }
+            probe.next();
+            *cursor = probe;
+        }
+        NameToken::Other => {}
+    }
+    let mut open = peek_after_trivia(cursor);
+    if matches!(open.next(), Some(Token::Open('('))) {
+        *cursor = open;
+        collect_parameter_list(cursor, names);
+    }
+}
+
+enum NameToken<'a> {
+    Identifier(&'a str),
+    Quoted(&'a str),
+    Other,
+}
+
+fn first_token_after_trivia<'a>(cursor: &Cursor<'a>) -> Option<NameToken<'a>> {
+    let mut probe = cursor.clone();
+    probe.skip_trivia();
+    Some(match probe.next()? {
+        Token::Identifier(word) => NameToken::Identifier(word),
+        Token::Quoted(text) => NameToken::Quoted(text),
+        _ => NameToken::Other,
+    })
+}
+
+/// Decodes a quoted or escaped (`§...§`) identifier spelling to its declared name. A plain
+/// quoted string (AS2 dynamic function/parameter name) contributes its inner text; `§...§`
+/// follows the decompiler's `escape_oidentifier` escapes.
+fn quoted_identifier_name(text: &str) -> Option<String> {
+    let first = text.chars().next()?;
+    let last = text.chars().last()?;
+    if text.len() < 2 || first != last || !matches!(first, '"' | '\'' | '\u{a7}') {
+        return None;
+    }
+    let inner = &text[first.len_utf8()..text.len() - first.len_utf8()];
+    if first != '\u{a7}' {
+        return Some(inner.to_owned());
+    }
+    let mut out = String::new();
+    let mut chars = inner.chars().peekable();
+    let mut repeat = 1usize;
+    let mut decoded_chars = 0usize;
+    while let Some(c) = chars.next() {
+        let decoded = if c != '\\' {
+            c
+        } else {
+            match chars.next() {
+                None => '\\',
+                Some(escaped) => match escaped {
+                    'b' => '\u{8}',
+                    't' => '\t',
+                    'n' => '\n',
+                    'f' => '\u{c}',
+                    'r' => '\r',
+                    '\u{a7}' => '\u{a7}',
+                    '\\' => '\\',
+                    'x' | 'u' => {
+                        let digits: String = chars
+                            .by_ref()
+                            .take(if escaped == 'x' { 2 } else { 4 })
+                            .collect();
+                        match u32::from_str_radix(&digits, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                        {
+                            Some(ch) => ch,
+                            None => {
+                                repeat = 1;
+                                continue;
+                            }
+                        }
+                    }
+                    '{' => {
+                        // `\{n}` sets the repetition count for the next decoded character.
+                        let mut count = 0usize;
+                        while let Some(digit) = chars.next_if(char::is_ascii_digit) {
+                            count = count * 10 + (digit as usize - '0' as usize);
+                            if count > QUOTED_IDENTIFIER_MAX_CHARS {
+                                return None;
+                            }
+                        }
+                        if count == 0 || chars.next() != Some('}') || chars.peek().is_none() {
+                            return None;
+                        }
+                        repeat = count;
+                        continue;
+                    }
+                    other => other,
+                },
+            }
+        };
+        if repeat > QUOTED_IDENTIFIER_MAX_CHARS - decoded_chars {
+            return None;
+        }
+        decoded_chars += repeat;
+        for _ in 0..repeat {
+            out.push(decoded);
+        }
+        repeat = 1;
+    }
+    Some(out)
+}
+
+/// Bound the total number of decoded characters across all `\{n}` runs in one identifier.
+const QUOTED_IDENTIFIER_MAX_CHARS: usize = 64 * 1024;
+
+/// Walks a parameter list up to its closing parenthesis and records the names that precede a
+/// declared type. Nested groups (a default value's call or object literal) are skipped so only
+/// depth-one names count; a `...` rest marker marks the following name as a parameter even
+/// though the decompiler prints it without a type.
+fn collect_parameter_list(cursor: &mut Cursor<'_>, names: &mut BTreeSet<String>) {
+    let mut depth = 1usize;
+    let mut at_start = true;
+    let mut tagged = false;
+    while let Some(token) = cursor.next() {
+        match token {
+            Token::Symbol('\u{2}') if depth == 1 && at_start => {
+                tagged = true;
+            }
+            Token::Identifier(ident) if depth == 1 && at_start && is_declaration_start(ident) => {
+                if !tagged {
+                    names.insert(ident.to_owned());
+                }
+                tagged = false;
+                at_start = false;
+            }
+            Token::Quoted(text) if depth == 1 && at_start => {
+                if let Some(name) = quoted_identifier_name(text) {
+                    if !tagged {
+                        names.insert(name);
+                    }
+                }
+                tagged = false;
+                at_start = false;
+            }
+            Token::FunctionBody | Token::Open('(' | '[' | '{') => {
+                depth += 1;
+                tagged = false;
+                at_start = false;
+            }
+            Token::Close(')' | ']' | '}') => {
+                depth = depth.saturating_sub(1);
+                tagged = false;
+                at_start = false;
+                if depth == 0 {
+                    return;
+                }
+            }
+            Token::Comma if depth == 1 => {
+                tagged = false;
+                at_start = true;
+            }
+            Token::DotDotDot if depth == 1 => {
+                tagged = false;
+                at_start = true;
+            }
+            Token::Whitespace(_) | Token::BlockComment(_) => {}
+            Token::LineComment(_) => return,
+            _ => {
+                tagged = false;
+                at_start = false;
+            }
+        }
+    }
+}
+
+/// Implicit-receiver folding: `this.<member>` becomes `<member>` when the member is not a
+/// declared local or parameter (a shadowed name would change meaning). String literals,
+/// comments, and `obj.this` are untouched, so the rewrite stays textual, symmetric, and blind
+/// to formatting.
+///
+/// The open block-comment state is carried from line to line. A rendered view is one text
+/// block, so a block comment opened on one line and closed on a later one must not be re-read
+/// as code in between: its text is documentation, and a `this.` inside it stays as written.
+/// Callers fold a whole view with one instance; a single line is just a one-line view.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BraceKind {
+    Function,
+    With,
+    Other,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WithPending {
+    None,
+    AwaitParen,
+    InParen(usize),
+    AwaitBody,
+}
+
+pub(super) struct LineStripper<'a> {
+    shadowed: &'a BTreeSet<String>,
+    allow_this_fold: bool,
+    state: CursorState,
+    /// Per-function implicit shadowed names keyed by the scope id assigned to each printed
+    /// function literal in `Token::FunctionBody` order (root method is scope 0).
+    scoped_shadowed: BTreeMap<usize, BTreeSet<String>>,
+    /// Active function scopes; index 0 is the root method.
+    scope_stack: Vec<usize>,
+    /// One entry per open `{` classifying whether it opened a function body, a `with` block,
+    /// or another block/literal.
+    brace_kinds: Vec<BraceKind>,
+    with_pending: WithPending,
+    with_brace_depth: usize,
+    with_single_stmt: usize,
+    single_stmt_paren_depth: usize,
+    next_scope: usize,
+    /// Whether the last `line` call contained any code token outside comments.
+    last_line_has_code: bool,
+}
+
+impl<'a> LineStripper<'a> {
+    #[cfg(test)]
+    pub(super) fn new(shadowed: &'a BTreeSet<String>) -> Self {
+        Self::new_with(shadowed, true)
+    }
+
+    pub(super) fn new_with(shadowed: &'a BTreeSet<String>, allow_this_fold: bool) -> Self {
+        let mut scoped_shadowed: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+        for entry in shadowed {
+            if let Some((scope, name)) = split_scoped_shadow_entry(entry) {
+                scoped_shadowed
+                    .entry(scope)
+                    .or_default()
+                    .insert(name.to_owned());
+            }
+        }
+        Self {
+            shadowed,
+            allow_this_fold,
+            state: CursorState::line_start(),
+            scoped_shadowed,
+            scope_stack: vec![0],
+            brace_kinds: Vec::new(),
+            with_pending: WithPending::None,
+            with_brace_depth: 0,
+            with_single_stmt: 0,
+            single_stmt_paren_depth: 0,
+            next_scope: 1,
+            last_line_has_code: false,
+        }
+    }
+
+    fn is_shadowed(&self, ident: &str) -> bool {
+        if self.shadowed.contains(ident) {
+            return true;
+        }
+        let current = self.scope_stack.last().copied().unwrap_or(0);
+        self.scoped_shadowed
+            .get(&current)
+            .is_some_and(|names| names.contains(ident))
+    }
+
+    fn can_fold_this(&self) -> bool {
+        self.allow_this_fold
+            && self.scope_stack.len() == 1
+            && self.with_brace_depth == 0
+            && self.with_single_stmt == 0
+    }
+
+    pub(super) fn line(&mut self, line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let mut cursor = Cursor::continuing_with_state(line, self.state.clone());
+        let mut has_code = false;
+        loop {
+            let previous = cursor.previous();
+            let Some(token) = cursor.next() else {
+                break;
+            };
+            let is_trivia = matches!(
+                token,
+                Token::LineComment(_) | Token::BlockComment(_) | Token::Whitespace(_)
+            );
+            if !is_trivia {
+                match self.with_pending {
+                    WithPending::None => {}
+                    WithPending::AwaitParen => {
+                        self.with_pending = if matches!(token, Token::Open('(')) {
+                            WithPending::InParen(1)
+                        } else {
+                            WithPending::None
+                        };
+                    }
+                    WithPending::InParen(depth) => match token {
+                        Token::Open('(') => self.with_pending = WithPending::InParen(depth + 1),
+                        Token::Close(')') => {
+                            self.with_pending = if depth == 1 {
+                                WithPending::AwaitBody
+                            } else {
+                                WithPending::InParen(depth - 1)
+                            };
+                        }
+                        _ => {}
+                    },
+                    WithPending::AwaitBody => {
+                        self.with_pending = WithPending::None;
+                        if matches!(token, Token::Open('{')) {
+                            self.brace_kinds.push(BraceKind::With);
+                            self.with_brace_depth += 1;
+                            has_code = true;
+                            out.push('{');
+                            continue;
+                        }
+                        if !matches!(token, Token::FunctionBody) {
+                            self.with_single_stmt += 1;
+                            self.single_stmt_paren_depth = 0;
+                        }
+                    }
+                }
+            }
+            match token {
+                Token::FunctionBody => {
+                    let scope = self.next_scope;
+                    self.next_scope += 1;
+                    self.scope_stack.push(scope);
+                    self.brace_kinds.push(BraceKind::Function);
+                    has_code = true;
+                    out.push('{');
+                }
+                Token::Open('{') => {
+                    self.brace_kinds.push(BraceKind::Other);
+                    has_code = true;
+                    out.push('{');
+                }
+                Token::Close('}') => {
+                    match self.brace_kinds.pop() {
+                        Some(BraceKind::Function) if self.scope_stack.len() > 1 => {
+                            self.scope_stack.pop();
+                        }
+                        Some(BraceKind::With) => {
+                            self.with_brace_depth = self.with_brace_depth.saturating_sub(1);
+                        }
+                        _ => {}
+                    }
+                    has_code = true;
+                    out.push('}');
+                }
+                Token::Identifier("with") if previous != Some('.') => {
+                    if self.with_pending == WithPending::None {
+                        self.with_pending = WithPending::AwaitParen;
+                    }
+                    has_code = true;
+                    out.push_str("with");
+                }
+                Token::Identifier("this") if previous != Some('.') => {
+                    has_code = true;
+                    if self.can_fold_this() {
+                        let rest = cursor.rest();
+                        if let Some(after_dot) = rest.strip_prefix('.') {
+                            let ident = identifier_prefix(after_dot);
+                            if !ident.is_empty() && !self.is_shadowed(ident) {
+                                out.push_str(ident);
+                                let len = 1 + ident.len();
+                                cursor.advance_after_identifier(len, ident.chars().last());
+                                continue;
+                            }
+                        }
+                    }
+                    out.push_str("this");
+                }
+                Token::LineComment(text)
+                | Token::BlockComment(text)
+                | Token::Whitespace(text) => out.push_str(text),
+                Token::Quoted(text) | Token::Regex(text) | Token::Identifier(text) => {
+                    has_code = true;
+                    out.push_str(text);
+                }
+                Token::DotDotDot => {
+                    has_code = true;
+                    out.push_str("...");
+                }
+                other => {
+                    has_code = true;
+                    let ch = other.char().expect("non-delimited token has one character");
+                    if self.with_single_stmt > 0 {
+                        match ch {
+                            '(' | '[' => self.single_stmt_paren_depth += 1,
+                            ')' | ']' => {
+                                self.single_stmt_paren_depth =
+                                    self.single_stmt_paren_depth.saturating_sub(1);
+                            }
+                            ';' if self.single_stmt_paren_depth == 0 => {
+                                self.with_single_stmt = 0;
+                            }
+                            _ => {}
+                        }
+                    }
+                    out.push(ch);
+                }
+            }
+        }
+        self.state = cursor.state();
+        self.last_line_has_code = has_code;
+        out
+    }
+
+    /// The stripped line with standalone update spellings canonicalized only when the line
+    /// carries real code outside comments. Text wholly inside a multi-line block comment is
+    /// documentation and must stay byte-for-byte distinct across versions.
+    pub(super) fn canonical_line(&mut self, line: &str) -> String {
+        let stripped = self.line(line);
+        if self.last_line_has_code {
+            canonicalize_update(&stripped)
+        } else {
+            stripped
+        }
+    }
+}
+
+/// The comparison keys of one rendered view: the implicit receiver folded (when enabled and
+/// outside closures/`with` blocks) and every standalone update spelled as its canonical marker.
+/// Used only as alignment keys, never as output text.
+pub(super) fn canonical_lines_with(
+    lines: &[String],
+    shadowed: &BTreeSet<String>,
+    allow_this_fold: bool,
+) -> Vec<String> {
+    let mut stripper = LineStripper::new_with(shadowed, allow_this_fold);
+    lines
+        .iter()
+        .map(|line| stripper.canonical_line(line))
+        .collect()
+}
+
+#[cfg(test)]
+pub(super) fn canonical_lines(lines: &[String], shadowed: &BTreeSet<String>) -> Vec<String> {
+    canonical_lines_with(lines, shadowed, true)
+}
+
+/// Symmetric AST-text equality modulo the implicit receiver (when `allow_this_fold` is enabled,
+/// outside closures and `with` blocks). Declared locals/parameters are collected from both
+/// signatures and both bodies, so a name that is shadowed anywhere is never stripped.
+///
+/// Standalone `++x`/`x++`/`--x`/`x--`/`x += 1`/`x = x + 1` statements are canonicalized so
+/// their prefix/postfix/compound spellings compare equal **at the same position**. The
+/// comparison stays positional: that is what proves the bytecode order is unchanged (a
+/// statement moved across a branch is a real difference, not non-semantic noise).
+pub(super) fn as_lines_eq_with_options(
+    a_signature: &str,
+    b_signature: &str,
+    a: &[String],
+    b: &[String],
+    a_implicit_shadowed: Option<&BTreeSet<String>>,
+    b_implicit_shadowed: Option<&BTreeSet<String>>,
+    allow_this_fold: bool,
+) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let shadowed = shared_shadowed_with_implicit(
+        a_signature,
+        a,
+        b_signature,
+        b,
+        a_implicit_shadowed,
+        b_implicit_shadowed,
+    );
+    let mut a_stripper = LineStripper::new_with(&shadowed, allow_this_fold);
+    let mut b_stripper = LineStripper::new_with(&shadowed, allow_this_fold);
+    a.iter().zip(b).all(|(left, right)| {
+        a_stripper.canonical_line(left) == b_stripper.canonical_line(right)
+    })
+}
+
+#[cfg(test)]
+pub(super) fn as_lines_eq_ignoring_this(
+    a_signature: &str,
+    b_signature: &str,
+    a: &[String],
+    b: &[String],
+) -> bool {
+    as_lines_eq_with_options(a_signature, b_signature, a, b, None, None, true)
+}
+
+/// The shadowed-identifier set two rendered units share: the declared locals/parameters of
+/// both signatures and both bodies, plus any AST-provided implicit bindings (such as unnamed
+/// `param<N>` parameters). Equivalence and hunk alignment fold the same spellings, so both
+/// passes take this set from one computation.
+pub(super) fn shared_shadowed_with_implicit(
+    a_signature: &str,
+    a: &[String],
+    b_signature: &str,
+    b: &[String],
+    a_implicit_shadowed: Option<&BTreeSet<String>>,
+    b_implicit_shadowed: Option<&BTreeSet<String>>,
+) -> BTreeSet<String> {
+    let mut shadowed = declared_identifiers(a_signature, a);
+    shadowed.extend(declared_identifiers(b_signature, b));
+    if let Some(extra) = a_implicit_shadowed {
+        shadowed.extend(extra.iter().cloned());
+    }
+    if let Some(extra) = b_implicit_shadowed {
+        shadowed.extend(extra.iter().cloned());
+    }
+    shadowed
+}
+
+/// Rewrites a standalone update statement on a simple l-value (`x`, `\u{2}local0`, or `this.x`)
+/// to a semantics-preserving canonical marker:
+/// - `++x;` and `x++;` -> `inc(x)` (always `ToNumber(x) + 1`)
+/// - `x += 1;` and `x = x + 1;` -> `add1(x)` (dynamic `+ 1`, kept distinct from `inc(x)` so
+///   `"10" + 1 == "101"` never folds with `"10"++ == 11`)
+/// - `--x;`, `x--;`, `x -= 1;`, `x = x - 1;` -> `dec(x)` (all always `ToNumber(x) - 1`)
+/// Multi-segment member chains (`a.b`, `a.b.c`) are never folded because their receiver/getter
+/// evaluation count can differ across spellings.
+pub(super) fn canonicalize_update(line: &str) -> String {
+    const MARK: char = '\u{1}';
+    let indent_len = line.len() - line.trim_start().len();
+    let indent = &line[..indent_len];
+    let Some(inner) = line.trim_start().strip_suffix(';') else {
+        return line.to_owned();
+    };
+    let inner = inner.trim();
+    let marker = |kind: &str, lhs: &str| format!("{indent}{MARK}{kind}({lhs});");
+    let inc = |lhs: &str| pure_lvalue(lhs).then(|| marker("inc", lhs));
+    let add1 = |lhs: &str| pure_lvalue(lhs).then(|| marker("add1", lhs));
+    let dec = |lhs: &str| pure_lvalue(lhs).then(|| marker("dec", lhs));
+    if let Some(lhs) = inner.strip_prefix("--").map(str::trim) {
+        if let Some(canonical) = dec(lhs) {
+            return canonical;
+        }
+    }
+    if let Some(lhs) = inner.strip_suffix("--").map(str::trim) {
+        if let Some(canonical) = dec(lhs) {
+            return canonical;
+        }
+    }
+    if let Some(lhs) = inner.strip_prefix("++").map(str::trim) {
+        if let Some(canonical) = inc(lhs) {
+            return canonical;
+        }
+    }
+    if let Some(lhs) = inner.strip_suffix("++").map(str::trim) {
+        if let Some(canonical) = inc(lhs) {
+            return canonical;
+        }
+    }
+    if let Some(lhs) = inner.strip_suffix("-= 1").map(str::trim) {
+        if let Some(canonical) = dec(lhs) {
+            return canonical;
+        }
+    }
+    if let Some(lhs) = inner.strip_suffix("+= 1").map(str::trim) {
+        if let Some(canonical) = add1(lhs) {
+            return canonical;
+        }
+    }
+    if let Some((left, right)) = inner.split_once(" = ") {
+        let left = left.trim();
+        if !pure_lvalue(left) {
+            return line.to_owned();
+        }
+        let right = right.trim();
+        if right.strip_suffix(" - 1").map(str::trim) == Some(left) {
+            return marker("dec", left);
+        }
+        if right.strip_suffix(" + 1").map(str::trim) == Some(left) {
+            return marker("add1", left);
+        }
+    }
+    line.to_owned()
+}
+
+/// A single identifier (`x`, `\u{2}local0`) or an explicit `this.<ident>` access: the only
+/// shapes whose standalone update spellings do not re-evaluate intermediate receivers or getters.
+pub(super) fn pure_lvalue(text: &str) -> bool {
+    let ident = text
+        .strip_prefix("this.")
+        .or_else(|| text.strip_prefix('\u{2}'))
+        .unwrap_or(text);
+    if ident.is_empty() || ident.contains('.') {
+        return false;
+    }
+    let mut chars = ident.chars();
+    let starts = chars
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$'));
+    starts && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+}
+
+pub(super) fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
+    fn is_non_catch_structural(line: &str) -> bool {
+        line.starts_with("scope ")
+            || line.starts_with("activation ")
+            || line.starts_with("referenced method ")
+            || line.starts_with("callstatic ")
+            || line.starts_with("getslot ")
+            || line.starts_with("setslot ")
+            || line.starts_with("getglobalslot ")
+            || line.starts_with("setglobalslot ")
+            || line.starts_with("callmethod ")
+            || line.starts_with("ConstantPool ")
+            || line.starts_with("Unknown(")
+            || line.starts_with("; undecoded bytecode")
+            || line.contains("UnknownString(")
+            || line.starts_with("Jump invalid-")
+            || line.starts_with("If invalid-")
+    }
+
+    if !a_lines
+        .iter()
+        .filter(|l| is_non_catch_structural(l))
+        .eq(b_lines.iter().filter(|l| is_non_catch_structural(l)))
+    {
+        return false;
+    }
+
+    /// Observable arithmetic/constant-domain markers that can differ behind identical AS text:
+    /// - AVM2 integer (`*_i`) vs Number/dynamic arithmetic ops (`add` vs `add_i`, `subtract`/
+    ///   `decrement`/`declocal` vs `*_i`, `increment`/`inclocal` vs `*_i`, `multiply` vs
+    ///   `multiply_i`, `negate` vs `negate_i`)
+    /// - AVM1 `Add` (numeric) vs `Add2` (ECMA dynamic)
+    /// - Signed zero (`-0.0` / `-0.0f`) vs positive zero (`0` / `0f`)
+    /// Non-observable coercions like `coerce_a` are deliberately excluded so they still fold.
+    fn semantic_op_tokens(lines: &[String]) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for line in lines {
+            match line.as_str() {
+                "add" => out.push("op:add"),
+                "add_i" => out.push("op:add_i"),
+                "subtract" | "decrement" => out.push("op:sub_num"),
+                "subtract_i" | "decrement_i" => out.push("op:sub_i"),
+                "increment" => out.push("op:inc_num"),
+                "increment_i" => out.push("op:inc_i"),
+                "multiply" => out.push("op:mul_num"),
+                "multiply_i" => out.push("op:mul_i"),
+                "negate" => out.push("op:neg_num"),
+                "negate_i" => out.push("op:neg_i"),
+                "Add" => out.push("as2:add"),
+                "Add2" => out.push("as2:add2"),
+                "pushdouble -0.0" => out.push("zero:neg_f64"),
+                "pushfloat -0.0f" => out.push("zero:neg_f32"),
+                "pushdouble 0" | "pushfloat 0f" | "pushint 0" | "pushuint 0" => {
+                    out.push("zero:pos_num")
+                }
+                other if other.starts_with("declocal ") => out.push("op:sub_num"),
+                other if other.starts_with("declocal_i ") => out.push("op:sub_i"),
+                other if other.starts_with("inclocal ") => out.push("op:inc_num"),
+                other if other.starts_with("inclocal_i ") => out.push("op:inc_i"),
+                other if other.starts_with("Push ") => {
+                    // Inspect unquoted Push items for signed vs unsigned zero constants.
+                    let rest = &other["Push ".len()..];
+                    let mut in_quote = false;
+                    let mut escaped = false;
+                    let mut item_start = 0usize;
+                    let bytes = rest.as_bytes();
+                    for i in 0..=bytes.len() {
+                        let at_end = i == bytes.len();
+                        let b = if at_end { b',' } else { bytes[i] };
+                        if !at_end && in_quote {
+                            if escaped {
+                                escaped = false;
+                            } else if b == b'\\' {
+                                escaped = true;
+                            } else if b == b'"' {
+                                in_quote = false;
+                            }
+                            continue;
+                        }
+                        if !at_end && b == b'"' {
+                            in_quote = true;
+                            continue;
+                        }
+                        if at_end || b == b',' {
+                            match rest[item_start..i].trim() {
+                                "-0.0" => out.push("zero:neg_f64"),
+                                "-0.0f" => out.push("zero:neg_f32"),
+                                "0" | "0.0" | "0f" => out.push("zero:pos_num"),
+                                _ => {}
+                            }
+                            item_start = i + 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    if semantic_op_tokens(a_lines) != semantic_op_tokens(b_lines) {
+        return false;
+    }
+
+    // Gap 3.8: canonicalize `L<id>` tokens across `catch` lines so pure label renumbering
+    // (`L0 -> L1`) does not break AST equivalence, while semantic changes to catch count,
+    // type, var, or relative label topology are still caught.
+    fn canonical_catches(lines: &[String]) -> Vec<String> {
+        let mut label_map: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        let mut out = Vec::new();
+        for line in lines {
+            if !line.starts_with("catch ") {
+                continue;
+            }
+            let mut canon = String::with_capacity(line.len());
+            for (i, tok) in line.split(' ').enumerate() {
+                if i > 0 {
+                    canon.push(' ');
+                }
+                if let Some(rest) = tok.strip_prefix('L') {
+                    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                        let next = label_map.len();
+                        let id = *label_map.entry(tok).or_insert(next);
+                        canon.push('C');
+                        canon.push_str(&id.to_string());
+                        continue;
+                    }
+                }
+                canon.push_str(tok);
+            }
+            out.push(canon);
+        }
+        out
+    }
+
+    canonical_catches(a_lines) == canonical_catches(b_lines)
+}
+
+#[cfg(test)]
+mod non_semantic_tests {
+    use std::collections::BTreeSet;
+
+    use super::{
+        as_lines_eq_ignoring_this, canonical_lines, diff_lines_by_key, is_slot_renumber_only,
+    };
+    use crate::diff::DiffLine;
+
+    fn lines(values: &[&str]) -> Vec<String> {
+        values.iter().copied().map(str::to_owned).collect()
+    }
+
+    fn eq(one: &[&str], two: &[&str]) -> bool {
+        as_lines_eq_ignoring_this("", "", &lines(one), &lines(two))
+    }
+
+    fn eq_sig(signature: &str, one: &[&str], two: &[&str]) -> bool {
+        as_lines_eq_ignoring_this(signature, signature, &lines(one), &lines(two))
+    }
+
+    #[test]
+    fn implicit_and_explicit_receivers_compare_equal() {
+        assert!(eq(&["return audioPlayer;"], &["return this.audioPlayer;"]));
+        assert!(eq(
+            &["this._state = CombatStates.WAITING_CALL;"],
+            &["_state = CombatStates.WAITING_CALL;"],
+        ));
+        assert!(eq(
+            &["this._openCombatData.handler.call(this.resultInfo.finished);"],
+            &["_openCombatData.handler.call(resultInfo.finished);"],
+        ));
+    }
+
+    #[test]
+    fn receiver_rewrite_is_symmetric() {
+        let explicit = ["this.cache.put(this.key, this.value);"];
+        let implicit = ["cache.put(key, value);"];
+        assert!(eq(&explicit, &implicit));
+        assert!(eq(&implicit, &explicit));
+        assert!(!eq(&explicit, &["cache.put(otherKey, value);"]));
+    }
+
+    #[test]
+    fn shadowed_or_generated_names_keep_the_receiver() {
+        // A parameter named like the field: `this.state` means the field and `state` the
+        // parameter, so the receiver must not be stripped.
+        let single =
+            "method [attributes 0] \"demo:Demo/run\" (\"state\": QName(PackageNamespace(\"\"),\"String\")) -> * [flags 08]";
+        assert!(
+            !eq_sig(single, &["return this.state;"], &["return state;"]),
+            "a shadowed field name cannot be folded"
+        );
+
+        // Every parameter in a multi-parameter signature shadows, not just the first.
+        let multi = "method [attributes 0] \"demo:Demo/run\" (\"a\": QName(PackageNamespace(\"\"),\"int\"), \"state\": QName(PackageNamespace(\"\"),\"String\")) -> * [flags 08]";
+        assert!(
+            !eq_sig(multi, &["return this.state;"], &["return state;"]),
+            "the second parameter must shadow too"
+        );
+        // A member no parameter names still folds.
+        assert!(eq_sig(multi, &["return this.alpha;"], &["return alpha;"]));
+
+        // A real field literally named `local0` folds `this.local0` <-> `local0`, while a
+        // generated register (tagged `\u{2}local0`) never collides with `this.local0` or `local0`.
+        assert!(eq(&["return this.local0;"], &["return local0;"]));
+        assert!(!eq(&["return this.local0;"], &["return \u{2}local0;"]));
+        assert!(!eq(&["return local0;"], &["return \u{2}local0;"]));
+
+        // Method flags NEED_ARGUMENTS (0x01) and NEED_REST (0x04) shadow `arguments` and `rest`.
+        let with_args = "method [attributes 0] \"demo:Demo/run\" () -> * [flags 01]";
+        let with_rest = "method [attributes 0] \"demo:Demo/run\" () -> * [flags 04]";
+        let plain = "method [attributes 0] \"demo:Demo/run\" () -> * [flags 00]";
+        assert!(!eq_sig(with_args, &["return this.arguments;"], &["return arguments;"]));
+        assert!(eq_sig(plain, &["return this.arguments;"], &["return arguments;"]));
+        assert!(!eq_sig(with_rest, &["return this.rest;"], &["return rest;"]));
+        assert!(eq_sig(plain, &["return this.rest;"], &["return rest;"]));
+    }
+
+    #[test]
+    fn strings_comments_and_member_chains_are_untouched() {
+        assert!(!eq(&["trace(\"this.value\");"], &["trace(\"value\");"]));
+        assert!(!eq(&["return /this.value/g;"], &["return /value/g;"]));
+        assert!(!eq(&["// this.value stays"], &["// value stays"]));
+        assert!(!eq(&["obj.this.value;"], &["obj.value;"]));
+        assert!(eq(&["f(... this.value);"], &["f(... value);"]));
+    }
+
+    #[test]
+    fn wrapped_object_literal_keeps_division_after_its_closing_brace() {
+        // Line 1 ends in `[`, where an expression starts. That state must survive the line
+        // break, so the wrapped `{}` is still an object literal and the `}` closing it ends a
+        // value: `/ x,"/ this.y"]` is a division followed by a quoted string, not a regex
+        // literal that swallows the string's opening quote.
+        assert!(
+            !eq(
+                &["return [", "    {} / x,\"/ this.y\"];"],
+                &["return [", "    {} / x,\"/ y\"];"],
+            ),
+            "a wrapped object literal must not swallow the following string"
+        );
+
+        // Control: a `}` that closes a real statement block still starts a regex literal, so the
+        // `this.` inside `/this.b/` stays opaque on both sides.
+        assert!(
+            eq(
+                &["{", "  this.a();", "} /this.b/.test(s);"],
+                &["{", "  a();", "} /this.b/.test(s);"],
+            ),
+            "a block-closing brace must still start a regex literal"
+        );
+    }
+
+    #[test]
+    fn object_literal_division_keeps_string_bounds_on_one_line() {
+        // On one line the `}` closes an object literal, so `/ x,"/ this.y"` is a division and a
+        // quoted string. Reading it as a regex would swallow the opening quote and let the
+        // `this.` fold rewrite the string's contents, hiding this difference.
+        assert!(!eq(
+            &[r#"return [{} / x,"/ this.y"];"#],
+            &[r#"return [{} / x,"/ y"];"#],
+        ));
+        // Chained division after the object literal still folds the implicit receiver.
+        assert!(eq(
+            &["return [{} / x / this.y];"],
+            &["return [{} / x / y];"]
+        ));
+    }
+
+    #[test]
+    fn default_label_block_closing_brace_still_starts_a_regex() {
+        // `default: { ... }` opens a statement block exactly as `case N: { ... }` does, so the
+        // `}` that closes it ends a statement and the following `/this.b/` stays a regex whose
+        // text must be compared verbatim.
+        assert!(eq(
+            &["default: { this.a(); } /this.b/.test(s);"],
+            &["default: { a(); } /this.b/.test(s);"]
+        ));
+        assert!(!eq(
+            &["default: { this.a(); } /this.b/.test(s);"],
+            &["default: { this.a(); } /b/.test(s);"]
+        ));
+    }
+
+    #[test]
+    fn wrapped_object_literal_keeps_declarations_after_its_closing_brace() {
+        // A multi-line object literal closing in front of code: without the carried brace state
+        // the scanner reads `/x; var state = "/ y";` as a regex literal, misses the `var state`
+        // declaration, and then folds `this.state` into a different spelling.
+        assert!(!eq(
+            &[
+                "return [",
+                "  {",
+                "    a: 1",
+                "  } / x; var state = \"/ y\";",
+                "return this.state;",
+            ],
+            &[
+                "return [",
+                "  {",
+                "    a: 1",
+                "  } / x; var state = \"/ y\";",
+                "return state;",
+            ],
+        ));
+    }
+
+    #[test]
+    fn var_declarations_shadow_members_with_token_boundaries() {
+        assert!(!eq(
+            &["var state:String;", "return this.state;"],
+            &["var state:String;", "return state;"],
+        ));
+        // `myvar` is not a `var` declaration; it must not shadow the field.
+        assert!(eq(
+            &["myvar(state);", "return this.state;"],
+            &["myvar(state);", "return state;"]
+        ));
+        // A `var` inside a string is not a declaration either.
+        assert!(eq(
+            &["trace(\"var state\");", "return this.state;"],
+            &["trace(\"var state\");", "return state;"],
+        ));
+    }
+
+    #[test]
+    fn different_line_counts_are_not_equivalent() {
+        assert!(!eq(&["return this.a;"], &["return a;", "return b;"]));
+        assert!(!eq(&[], &[]));
+    }
+
+    #[test]
+    fn every_local_binding_form_shadows_members() {
+        assert!(!eq(
+            &["var cb = function named(x:int):int { return this.x; };"],
+            &["var cb = function named(x:int):int { return x; };"],
+        ));
+        // `const` declares a local exactly as `var` does.
+        assert!(!eq(
+            &["const state:String = \"a\";", "return this.state;"],
+            &["const state:String = \"a\";", "return state;"],
+        ));
+        // A `catch (`e:Type)` binding shadows.
+        assert!(!eq(
+            &[
+                "try {",
+                "} catch(error:Error) {",
+                "   return this.error;",
+                "}"
+            ],
+            &["try {", "} catch(error:Error) {", "   return error;", "}"],
+        ));
+        // AS2 untyped `catch(e) {` also shadows `e`, while a plain statement `catch(e);` does not.
+        assert!(!eq(
+            &["try {", "} catch(e) {", "   return this.e;", "}"],
+            &["try {", "} catch(e) {", "   return e;", "}"],
+        ));
+        assert!(eq(
+            &["try {", "} catch(e) {", "   return this.other;", "}"],
+            &["try {", "} catch(e) {", "   return other;", "}"],
+        ));
+        assert!(eq(&["catch(e);", "return this.e;"], &["catch(e);", "return e;"]));
+        // The second declarator of `var a, b` shadows too.
+        assert!(!eq(
+            &["var first:int, state:String;", "return this.state;"],
+            &["var first:int, state:String;", "return state;"],
+        ));
+        // An initializer containing a comma or a call does not hide the next declarator.
+        assert!(!eq(
+            &[
+                "var a:int = f(1, 2), state:String = g(3);",
+                "return this.state;"
+            ],
+            &["var a:int = f(1, 2), state:String = g(3);", "return state;"],
+        ));
+        // A nested function literal's parameter shadows inside its own body (and anywhere in
+        // the unit, which is the conservative direction).
+        assert!(!eq(
+            &[
+                "var cb = function (state:String):void {",
+                "   return this.state;",
+                "};"
+            ],
+            &[
+                "var cb = function (state:String):void {",
+                "   return state;",
+                "};"
+            ],
+        ));
+        // A `for (var i = 0; ...)` header declares `i`.
+        assert!(!eq(
+            &[
+                "for (var index:int = 0; index < 3; index++) {",
+                "   return this.index;",
+                "}"
+            ],
+            &[
+                "for (var index:int = 0; index < 3; index++) {",
+                "   return index;",
+                "}"
+            ],
+        ));
+    }
+
+    #[test]
+    fn block_comments_keep_their_state_across_lines() {
+        // Comment text is documentation and stays verbatim: a `this.` inside a multi-line
+        // block comment is not an implicit receiver to fold, so a comment that differs from
+        // the other side stays a real difference.
+        assert!(eq(
+            &["/* explain", "this.value;", "*/"],
+            &["/* explain", "this.value;", "*/"],
+        ));
+        assert!(!eq(
+            &["/* explain", "this.value;", "*/"],
+            &["/* explain", "value;", "*/"],
+        ));
+        // A closed comment resumes normal scanning, so code after `*/` still folds.
+        assert!(eq(
+            &["/* note */ return this.audioPlayer;"],
+            &["/* note */ return audioPlayer;"],
+        ));
+
+        // The same holds for the line-by-line key view used by alignment.
+        let old = lines(&["/* note", "this.value;", "*/", "return this.audioPlayer;"]);
+        let new = lines(&["/* note", "value;", "*/", "return audioPlayer;"]);
+        let keys_old = super::canonical_lines(&old, &BTreeSet::new());
+        let keys_new = super::canonical_lines(&new, &BTreeSet::new());
+        assert_ne!(keys_old, keys_new, "{keys_old:?} vs {keys_new:?}");
+    }
+
+    #[test]
+    fn slot_renumbering_is_layout_noise_only() {
+        assert!(is_slot_renumber_only(
+            "QName(PrivateNamespace(null,\"4\"),\"_combatData\") slot [attributes 0] QName(...CombatData) [slot 10]",
+            "QName(PrivateNamespace(null,\"4\"),\"_combatData\") slot [attributes 0] QName(...CombatData) [slot 13]",
+        ));
+        // Same id is not a renumbering (and would have compared equal already).
+        assert!(!is_slot_renumber_only(
+            "QName(Pkg,\"Object\") [slot 10]",
+            "QName(Pkg,\"Object\") [slot 10]"
+        ));
+        // Different payload text is a real change, even if both carry ids.
+        assert!(!is_slot_renumber_only(
+            "QName(PackageNamespace(\"\"),\"Object\") [slot 7]",
+            "QName(PackageNamespace(\"\"),\"String\") [slot 9]",
+        ));
+        // A missing id on either side is a real layout difference.
+        assert!(!is_slot_renumber_only("no layout", "[slot 9]"));
+        assert!(!is_slot_renumber_only("[slot 7]", "no layout"));
+    }
+
+    #[test]
+    fn canonical_keys_fold_in_hunk_noise_but_keep_real_edits() {
+        let old = lines(&[
+            "  if (x.id == _data.id) {",
+            "    effectnm = effectnm - 1;",
+            "  }",
+        ]);
+        let new = lines(&[
+            "  if (x.id == this._data.id) {",
+            "    --this.effectnm;",
+            "    trace(1);",
+            "  }",
+        ]);
+        let shadowed = BTreeSet::new();
+        let old_keys = canonical_lines(&old, &shadowed);
+        let new_keys = canonical_lines(&new, &shadowed);
+        let hunks = diff_lines_by_key(
+            &old,
+            &new,
+            &old_keys,
+            &new_keys,
+            0,
+            None,
+            Some(crate::diff::line_diff::MaskStrategy::always(
+                crate::diff::script::mask::local_register_mask,
+            )),
+        );
+        let shown: Vec<_> = hunks.iter().flat_map(|hunk| &hunk.lines).collect();
+        // Only the inserted statement survives; the receiver and update spellings are context.
+        assert_eq!(shown.len(), 1, "{hunks:?}");
+        assert!(
+            matches!(shown[0], DiffLine::Insert(text) if text.contains("trace(1)")),
+            "{hunks:?}"
+        );
+    }
+
+    #[test]
+    fn escaped_repeat_identifier_round_trips_real_encoder() {
+        use super::quoted_identifier_name;
+        use crate::abc::decomp::names::escape_oidentifier;
+
+        let mut raw_prefix = String::from("a");
+        raw_prefix.push_str(&"b".repeat(25));
+        let cases = [
+            "x".repeat(21),
+            raw_prefix,
+            format!("pre{}tail", "é".repeat(22)),
+        ];
+        for raw in cases {
+            let encoded = format!("\u{a7}{}\u{a7}", escape_oidentifier(&raw));
+            assert_eq!(
+                quoted_identifier_name(&encoded).as_deref(),
+                Some(raw.as_str()),
+                "{encoded}"
+            );
+        }
+        // A repeat marker applies to the next character, including an escaped one.
+        assert_eq!(
+            quoted_identifier_name("\u{a7}a\\{3}\\tb\u{a7}").as_deref(),
+            Some("a\t\t\tb")
+        );
+        assert_eq!(
+            quoted_identifier_name("\u{a7}\\{2}\\\\b\u{a7}").as_deref(),
+            Some("\\\\b")
+        );
+    }
+
+    #[test]
+    fn escaped_repeat_identifier_shadows_this_receiver() {
+        use crate::abc::decomp::names::escape_oidentifier;
+
+        let name = format!("state{}", "x".repeat(25));
+        let escaped = format!("\u{a7}{}\u{a7}", escape_oidentifier(&name));
+        let declaration = format!("var cb = function ({escaped}:int):void {{");
+        let explicit = format!("   return this.{name};");
+        let implicit = format!("   return {name};");
+        let one = [declaration.as_str(), explicit.as_str(), "};"];
+        let two = [declaration.as_str(), implicit.as_str(), "};"];
+        assert!(
+            !eq(&one, &two),
+            "a parameter declared with an escaped run must shadow this.{name}"
+        );
+    }
+
+    #[test]
+    fn escaped_repeat_identifier_bounds_expansion() {
+        use super::quoted_identifier_name;
+
+        // A huge repeat after a prefix would otherwise allocate on the order of `n` characters.
+        assert_eq!(
+            quoted_identifier_name("\u{a7}a\\{100000}x\u{a7}"),
+            None,
+            "expansion past the bound must be rejected"
+        );
+        // A count that does not fit in usize is not a valid repeat escape.
+        assert_eq!(
+            quoted_identifier_name("\u{a7}\\{99999999999999999999}x\u{a7}"),
+            None
+        );
+    }
+
+    #[test]
+    fn closure_with_block_and_as2_preserve_this_receiver() {
+        // Inside an AS3 closure, `this` is bound dynamically while unqualified `x()` walks the
+        // lexical scope chain, so `this.x()` and `x()` are semantically distinct.
+        assert!(!eq(
+            &["var f = function():int {", "  return this.x();", "};"],
+            &["var f = function():int {", "  return x();", "};"],
+        ));
+        // Nested closure inside a closure also preserves `this.`.
+        assert!(!eq(
+            &[
+                "var f = function():Function {",
+                "  return function():int {",
+                "    return this.x();",
+                "  };",
+                "};",
+            ],
+            &[
+                "var f = function():Function {",
+                "  return function():int {",
+                "    return x();",
+                "  };",
+                "};",
+            ],
+        ));
+        // After the closure ends, unshadowed top-level `this.y()` in the AS3 method still folds.
+        assert!(eq(
+            &["var f = function():void {};", "return this.y();"],
+            &["var f = function():void {};", "return y();"],
+        ));
+        // Inside a `with (...) { ... }` block or single-statement `with`, `this.x()` bypasses
+        // the `with` scope object while `x()` resolves on it.
+        assert!(!eq(
+            &["with (obj) {", "  this.x();", "}"],
+            &["with (obj) {", "  x();", "}"],
+        ));
+        assert!(!eq(
+            &["with (obj) this.x();"],
+            &["with (obj) x();"],
+        ));
+        // After the `with` block ends, unshadowed `this.y()` folds again.
+        assert!(eq(
+            &["with (obj) {", "  z();", "}", "this.y();"],
+            &["with (obj) {", "  z();", "}", "y();"],
+        ));
+        // When `allow_this_fold` is false (AS2), `this.x()` and `x()` never fold.
+        assert!(!super::as_lines_eq_with_options(
+            "",
+            "",
+            &lines(&["this.x();"]),
+            &lines(&["x();"]),
+            None,
+            None,
+            false,
+        ));
+    }
+}
+
+#[cfg(test)]
+mod numeric_and_update_tests {
+    use super::{as_lines_eq_ignoring_this, canonicalize_update, is_numeric_default_equiv};
+
+    fn lines(values: &[&str]) -> Vec<String> {
+        values.iter().copied().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn standalone_updates_fold_at_the_same_position_and_reject_reordering() {
+        let eq = |one: &[&str], two: &[&str]| {
+            as_lines_eq_ignoring_this("", "", &lines(one), &lines(two))
+        };
+        // Same statement position, different update spelling: the bytecode order is unchanged.
+        assert!(eq(
+            &["effectnm = effectnm - 1;", "if(this.effectnm <= 0)"],
+            &["--this.effectnm;", "if(this.effectnm <= 0)"],
+        ));
+        assert!(eq(
+            &[
+                "   this.totalCount = this.totalCount - 1;",
+                "if(this.totalCount == 0)"
+            ],
+            &["   --this.totalCount;", "if(this.totalCount == 0)"],
+        ));
+        // A moved update changes execution order: it stays a real difference.
+        assert!(!eq(&["--x;", "if(x <= 0)"], &["if(x <= 0)", "--x;"]));
+        // A different target, a different magnitude, or an added update stays real.
+        assert!(!eq(&["x = x - 1;"], &["--y;"]));
+        assert!(!eq(&["x = x - 2;"], &["--x;"]));
+        assert!(!eq(&["--x;", "return;"], &["return;"]));
+        // Value-consuming updates are not standalone statements.
+        assert!(!eq(&["if(--x <= 0)"], &["if(x-- <= 0)"]));
+        assert!(!eq(&["y = x++;"], &["y = ++x;"]));
+        assert!(!eq(&["arr[i]++;", "return;"], &["--arr[i];", "return;"]));
+    }
+
+    #[test]
+    fn update_spellings_canonicalize_to_the_same_marker() {
+        for spelling in [
+            "--this.effectnm;",
+            "this.effectnm--;",
+            "this.effectnm -= 1;",
+            "this.effectnm = this.effectnm - 1;",
+        ] {
+            assert_eq!(
+                canonicalize_update(&super::LineStripper::new(&Default::default()).line(spelling)),
+                "\u{1}dec(effectnm);",
+                "{spelling}"
+            );
+        }
+        for spelling in ["++this.totalCount;", "this.totalCount++;"] {
+            assert_eq!(
+                canonicalize_update(&super::LineStripper::new(&Default::default()).line(spelling)),
+                "\u{1}inc(totalCount);",
+                "{spelling}"
+            );
+        }
+        for spelling in ["this.totalCount += 1;", "this.totalCount = this.totalCount + 1;"] {
+            assert_eq!(
+                canonicalize_update(&super::LineStripper::new(&Default::default()).line(spelling)),
+                "\u{1}add1(totalCount);",
+                "{spelling}"
+            );
+        }
+        // `x++` (ToNumber + 1) and `x += 1` / `x = x + 1` (dynamic + 1, e.g. `"10" + 1 == "101"`)
+        // must NOT fold into the same marker.
+        assert_ne!(canonicalize_update("x++;"), canonicalize_update("x += 1;"));
+        assert_ne!(
+            canonicalize_update("++x;"),
+            canonicalize_update("x = x + 1;")
+        );
+        // Multi-segment member chains may invoke getters on intermediate segments and must never
+        // fold across spellings.
+        assert_eq!(canonicalize_update("a.b.c += 1;"), "a.b.c += 1;");
+        assert_eq!(canonicalize_update("a.b.c = a.b.c + 1;"), "a.b.c = a.b.c + 1;");
+        assert_eq!(canonicalize_update("a.b++;"), "a.b++;");
+        assert_eq!(canonicalize_update("++a.b;"), "++a.b;");
+        assert_ne!(
+            canonicalize_update("a.b.c += 1;"),
+            canonicalize_update("a.b.c = a.b.c + 1;")
+        );
+        assert_ne!(canonicalize_update("a.b++;"), canonicalize_update("++a.b;"));
+        assert_eq!(canonicalize_update("x = y - 1;"), "x = y - 1;");
+        assert_eq!(canonicalize_update("x = x - 1"), "x = x - 1");
+    }
+
+    #[test]
+    fn structural_eq_catches_int_arithmetic_and_signed_zero_while_folding_coerce_a() {
+        use super::structural_eq;
+
+        assert!(!structural_eq(
+            &lines(&["scope init=0 max=2", "getlocal p1", "getlocal p2", "add", "returnvalue"]),
+            &lines(&["scope init=0 max=2", "getlocal p1", "getlocal p2", "add_i", "returnvalue"]),
+        ));
+        assert!(!structural_eq(
+            &lines(&["scope init=0 max=2", "subtract"]),
+            &lines(&["scope init=0 max=2", "subtract_i"]),
+        ));
+        assert!(!structural_eq(
+            &lines(&["scope init=0 max=2", "multiply"]),
+            &lines(&["scope init=0 max=2", "multiply_i"]),
+        ));
+        assert!(!structural_eq(
+            &lines(&["scope init=0 max=2", "increment"]),
+            &lines(&["scope init=0 max=2", "increment_i"]),
+        ));
+        assert!(!structural_eq(
+            &lines(&["scope init=0 max=2", "decrement"]),
+            &lines(&["scope init=0 max=2", "decrement_i"]),
+        ));
+        assert!(!structural_eq(
+            &lines(&["scope init=0 max=2", "negate"]),
+            &lines(&["scope init=0 max=2", "negate_i"]),
+        ));
+        assert!(!structural_eq(
+            &lines(&["scope init=0 max=2", "pushdouble 0", "returnvalue"]),
+            &lines(&["scope init=0 max=2", "pushdouble -0.0", "returnvalue"]),
+        ));
+        assert!(!structural_eq(
+            &lines(&["scope init=0 max=2", "pushfloat 0f", "returnvalue"]),
+            &lines(&["scope init=0 max=2", "pushfloat -0.0f", "returnvalue"]),
+        ));
+        // `coerce_a` remains foldable when AST matches.
+        assert!(structural_eq(
+            &lines(&["scope init=0 max=2", "pushint 7", "returnvalue"]),
+            &lines(&["scope init=0 max=2", "pushint 7", "coerce_a", "returnvalue"]),
+        ));
+    }
+
+    #[test]
+    fn exact_integral_double_matches_the_integer_pool() {
+        let prefix = "QName(PrivateNamespace(null,\"4\"),\"ballId\") slot [attributes 0] QName(PackageNamespace(\"\"),\"int\")";
+        let as_double = format!(
+            "{prefix} = double({:016x}) [slot 5]",
+            17039362.0f64.to_bits()
+        );
+        let as_int = format!("{prefix} = Integer(17039362) [slot 5]");
+        assert!(is_numeric_default_equiv(&as_double, &as_int, false));
+        assert!(is_numeric_default_equiv(&as_int, &as_double, false));
+
+        let non_integral = format!("{prefix} = double({:016x}) [slot 5]", 1.5f64.to_bits());
+        assert!(!is_numeric_default_equiv(&non_integral, &as_int, false));
+        let negative_zero = format!("{prefix} = double({:016x}) [slot 5]", (-0.0f64).to_bits());
+        let zero = format!("{prefix} = Integer(0) [slot 5]");
+        assert!(!is_numeric_default_equiv(&negative_zero, &zero, false));
+        // A different declared type (even with the same value) is a real layout change.
+        let other_type = "QName(PrivateNamespace(null,\"4\"),\"ballId\") slot [attributes 0] QName(PackageNamespace(\"\"),\"Number\")";
+        let as_number = format!("{other_type} = Integer(17039362) [slot 5]");
+        assert!(!is_numeric_default_equiv(&as_number, &as_int, false));
+        // Different slot ids alone are not folded unless the caller allows an instance renumber.
+        let other_slot = format!("{prefix} = Integer(17039362) [slot 6]");
+        assert!(!is_numeric_default_equiv(&other_slot, &as_int, false));
+        assert!(
+            is_numeric_default_equiv(&other_slot, &as_int, true),
+            "combined instance renumber"
+        );
+        // A missing id on either side is a real layout difference, even for an instance slot.
+        let no_slot = format!("{prefix} = Integer(17039362)");
+        assert!(!is_numeric_default_equiv(&no_slot, &as_int, true));
+        // Different values stay real.
+        let other_value = format!("{prefix} = Integer(17039363) [slot 5]");
+        assert!(!is_numeric_default_equiv(&other_value, &as_int, false));
+    }
+}

@@ -15,9 +15,10 @@ use crate::Swf;
 use super::super::tag_meta::raw_tag_digest;
 use super::super::util::{diff_field_maps, finalize_hex, hash_hex, matches_filter};
 use super::super::{
-    AbcMetaChange, AbcMetaDiff, DiffOptions, DiffReport, FieldChange,
+    includes, AbcMetaChange, AbcMetaDiff, DiffKind, DiffOptions, DiffReport, FieldChange,
     ScriptIncomplete,
 };
+use crate::export::Kind;
 
 #[derive(Clone, PartialEq, Eq)]
 enum AbcPlacement {
@@ -58,10 +59,9 @@ pub(super) fn diff(
     opts: &DiffOptions,
     report: &mut DiffReport,
 ) {
-    // Script diffing is not wired into this PR; record incomplete ABC containers here so
-    // corrupt or unconfirmable payloads always surface. When scripts are added, gate this on
-    // `!includes(opts, DiffKind::Export(Kind::Scripts))` so full runs do not duplicate entries.
-    let record_incomplete = true;
+    // Full runs record incomplete ABC containers through script diffing; ABC-only runs still
+    // surface corrupt or unconfirmable payloads here.
+    let record_incomplete = !includes(opts, DiffKind::Export(Kind::Scripts));
     let mut old_incomplete = Vec::new();
     let mut new_incomplete = Vec::new();
 
@@ -755,7 +755,7 @@ fn entry_point_label(abc: &Abc) -> String {
     script
         .traits
         .iter()
-        .map(|t| format!("{} {}", t.kind_name(), abc.multiname_pcode(t.name)))
+        .map(|t| format!("{} {}", t.kind_name(), crate::diff::names::multiname_pcode(abc, t.name)))
         .collect::<Vec<_>>()
         .join(", ")
 }

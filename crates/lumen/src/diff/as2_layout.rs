@@ -14,7 +14,7 @@ fn key_part(key: u32, file: bool) -> String {
     if file {
         format!("keyPress {}", crate::names::make_file_name(&k.replace(['<', '>'], "")))
     } else {
-        format!("keyPress \"{}\"", crate::abc::names::escape_as(&k))
+        format!("keyPress \"{}\"", crate::diff::names::escape_as(&k))
     }
 }
 
