@@ -1657,4 +1657,13 @@ mod tests {
             "string literal must stay verbatim: {norm:?}"
         );
     }
+
+    #[test]
+    fn local_frame_rate_8_8_tracks_on_disk_bits_and_in_memory_edits() {
+        let old = parsed(vec![]);
+        assert_eq!(super::frame_rate_8_8(&old), 24 * 256);
+        let mut edited = old.clone();
+        edited.frame_rate = 25.0;
+        assert_eq!(super::frame_rate_8_8(&edited), 25 * 256);
+    }
 }

@@ -59,6 +59,7 @@ fn def_ref_in(code: u8, dialect: Dialect) -> Option<&'static OpDef> {
     base_op_defs()[code as usize].as_ref()
 }
 
+#[cfg(test)]
 pub(in crate::diff) fn def_in(code: u8, dialect: Dialect) -> Option<OpDef> {
     def_ref_in(code, dialect).map(|d| OpDef {
         code: d.code,
@@ -97,7 +98,6 @@ impl DisasmItem {
         }
     }
 
-    #[allow(dead_code)]
     pub(in crate::diff) fn is_raw(&self) -> bool {
         matches!(self, DisasmItem::RawByte { .. })
     }
@@ -127,6 +127,7 @@ pub(in crate::diff) fn target_i64(ins: &Instruction, operand_index: usize) -> Op
 }
 
 /// Zero-allocation decoder for a single instruction at `offset` using `Dialect::default()`.
+#[cfg(test)]
 pub(in crate::diff) fn decode_instruction_at(
     code: &[u8],
     offset: usize,

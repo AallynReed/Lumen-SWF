@@ -426,7 +426,6 @@ impl External {
 static COMPANIONS: Mutex<Vec<(String, Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
 
 /// Looks up the most recently registered global companion texture matching `file_name`.
-#[allow(dead_code)]
 pub(crate) fn lookup_companion(file_name: &str) -> Option<Arc<Vec<u8>>> {
     let key = file_name.to_ascii_lowercase();
     COMPANIONS.lock().unwrap().iter().rev().find(|c| c.0 == key).map(|c| c.1.clone())

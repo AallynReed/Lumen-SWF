@@ -18,26 +18,9 @@ pub(super) mod meta {
         Ok((r.u16()?, r.u16()?))
     }
 
-    /// `METADATA`: the raw XML string. Line endings stay as stored; folding CRLF to LF is a
-    /// presentation choice of the differ.
-    pub(crate) fn metadata(r: &mut Reader) -> Result<String> {
-        r.string()
-    }
-
     /// `SET_BACKGROUND_COLOR` as RGB.
     pub(crate) fn background_color(r: &mut Reader) -> Result<Rgba> {
         Rgba::read_rgb(r)
-    }
-
-    /// `PROTECT` / `ENABLE_DEBUGGER`: optional password hash.
-    pub(crate) fn protect_hash(r: &mut Reader) -> Result<Option<String>> {
-        Ok(if r.is_empty() { None } else { Some(r.string()?) })
-    }
-
-    /// `ENABLE_DEBUGGER2`: two reserved bytes, then the optional password hash.
-    pub(crate) fn debugger2_hash(r: &mut Reader) -> Result<Option<String>> {
-        r.skip(2)?;
-        protect_hash(r)
     }
 
     /// `ENABLE_TELEMETRY`: two reserved bytes, then an optional fixed 32-byte digest.
@@ -127,10 +110,12 @@ pub(super) mod meta {
     }
 
     /// One named scene or frame label: its zero-based offset or frame number, plus the name.
+    #[cfg(test)]
     pub(crate) type SceneLabel = (u32, String);
 
     /// `DEFINE_SCENE_AND_FRAME_LABEL_DATA`: zero-based scene offsets and frame numbers with
     /// their names. Display code adds one; that stays the caller's choice.
+    #[cfg(test)]
     pub(crate) fn scene_and_frame_labels(
         r: &mut Reader,
     ) -> Result<(Vec<SceneLabel>, Vec<SceneLabel>)> {

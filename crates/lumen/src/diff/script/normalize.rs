@@ -1032,6 +1032,8 @@ pub(super) fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
     ///   `multiply_i`, `negate` vs `negate_i`)
     /// - AVM1 `Add` (numeric) vs `Add2` (ECMA dynamic)
     /// - Signed zero (`-0.0` / `-0.0f`) vs positive zero (`0` / `0f`)
+    /// - AVM2 `pushstring null` (index 0) vs a string literal: the shared decompiler prints
+    ///   both as `""`, so p-code keeps the null sentinel distinguishable
     /// Non-observable coercions like `coerce_a` are deliberately excluded so they still fold.
     fn semantic_op_tokens(lines: &[String]) -> Vec<&'static str> {
         let mut out = Vec::new();
@@ -1058,6 +1060,13 @@ pub(super) fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
                 other if other.starts_with("declocal_i ") => out.push("op:sub_i"),
                 other if other.starts_with("inclocal ") => out.push("op:inc_num"),
                 other if other.starts_with("inclocal_i ") => out.push("op:inc_i"),
+                other if other.starts_with("pushstring ") => {
+                    out.push(if other == "pushstring null" {
+                        "string:null"
+                    } else {
+                        "string:literal"
+                    });
+                }
                 other if other.starts_with("Push ") => {
                     // Inspect unquoted Push items for signed vs unsigned zero constants.
                     let rest = &other["Push ".len()..];

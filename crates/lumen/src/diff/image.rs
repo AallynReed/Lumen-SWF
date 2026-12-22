@@ -5,6 +5,7 @@
 //! presentation PR.
 
 use std::io::Cursor;
+#[cfg(test)]
 use std::path::Path;
 
 use image::{ImageFormat, RgbaImage};
@@ -370,6 +371,7 @@ pub(super) fn compare_images(
 }
 
 /// A companion filename is only accepted as a single normal component, never a path.
+#[cfg(test)]
 fn is_plain_file_name(name: &str) -> bool {
     let mut parts = Path::new(name).components();
     matches!(parts.next(), Some(std::path::Component::Normal(_))) && parts.next().is_none()
@@ -379,6 +381,7 @@ fn is_plain_file_name(name: &str) -> bool {
 /// Unlike `bundle::open`, the companion is never registered in the process-global table; a
 /// missing, unreadable or unsafe sidecar name marks the SWF isolated so diff and later
 /// visual export cannot fall back to an unrelated global texture.
+#[cfg(test)]
 pub(super) fn open_iggy_swf(path: &Path, data: &[u8]) -> Result<Swf> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
     let file = crate::iggy::file::IggyFile::read(data, name.as_deref())?;
@@ -402,8 +405,8 @@ mod tests {
     use image::{ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 
     use super::{open_iggy_swf, read_for_diff_with_companion, CompanionSource};
-    use crate::diff::diff_swfs;
-    use crate::diff::{AssetChange, DiffOptions, DiffReport};
+    use crate::diff::{diff_swfs, write_unified};
+    use crate::diff::{AssetChange, DiffOptions, DiffReport, RenderOptions};
     use crate::export::Kind;
     use crate::io::Writer;
     use crate::tags::code::{
@@ -661,6 +664,14 @@ mod tests {
         assert_eq!(image.changed_pixels, Some(1), "{report:#?}");
         assert_eq!(image.total_pixels, Some(2), "{report:#?}");
         assert_eq!(image.changed_ratio_bps, Some(5_000), "{report:#?}");
+
+        let mut text = Vec::new();
+        write_unified(&report, &mut text, &RenderOptions::default()).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.contains("image: 2x1 (1/2 pixels changed, 50.00%)"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -675,6 +686,10 @@ mod tests {
         assert!(image.pixel_equal, "{report:#?}");
         assert_eq!(image.changed_pixels, Some(0), "{report:#?}");
         assert_eq!(image.changed_ratio_bps, Some(0), "{report:#?}");
+        let mut text = Vec::new();
+        write_unified(&report, &mut text, &RenderOptions::default()).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("image: 2x1 (pixels identical)"), "{text}");
     }
 
     #[test]

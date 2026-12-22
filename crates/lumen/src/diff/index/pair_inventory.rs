@@ -5,8 +5,6 @@
 //! identical raw DoABC payloads across them, parses each unique payload once, and keeps
 //! raw-container forensics for corrupt containers and untraversable sprites.
 
-#![allow(dead_code)]
-
 use std::sync::Arc;
 
 use rayon::prelude::*;
@@ -212,19 +210,6 @@ pub(super) struct PairInventory<'a, 'b> {
     pub dedup: PairRawDedup,
     pub old_untraversable_sprites: Vec<(Vec<usize>, [u8; 32])>,
     pub new_untraversable_sprites: Vec<(Vec<usize>, [u8; 32])>,
-}
-
-impl<'a, 'b> PairInventory<'a, 'b> {
-    /// Fills `report.incomplete` with uncomparable ABC scripts and untraversable deep sprites.
-    pub(super) fn record_incomplete(&self, report: &mut DiffReport) {
-        record_incomplete_views(
-            &self.old,
-            &self.new,
-            &self.old_untraversable_sprites,
-            &self.new_untraversable_sprites,
-            report,
-        );
-    }
 }
 
 struct ScannedAbcTag<'a> {
@@ -862,7 +847,7 @@ mod tests {
     fn compare_incomplete(old: &Swf, new: &Swf) -> DiffReport {
         let pair = collect_pair(InputId(0), old, InputId(1), new, false);
         let mut report = DiffReport::default();
-        pair.record_incomplete(&mut report);
+        record_incomplete_views(&pair.old, &pair.new, &pair.old_untraversable_sprites, &pair.new_untraversable_sprites, &mut report);
         report
     }
 

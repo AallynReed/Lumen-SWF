@@ -108,7 +108,6 @@ impl Swf {
     }
 
     /// The raw RECT/rate/count header bytes as read from the file.
-    #[allow(dead_code)]
     pub(crate) fn movie_header_raw(&self) -> &[u8] {
         &self.movie_header_raw
     }
@@ -123,7 +122,7 @@ impl Swf {
 
     /// Marks this SWF as authoritatively resolved for Iggy companions even when no
     /// sidecar was found, so comparisons never fall back to the process-global table.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn isolate_iggy_companions(&mut self) {
         self.iggy_companions_isolated = true;
     }

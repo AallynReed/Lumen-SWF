@@ -1,5 +1,4 @@
-#![allow(dead_code)]
-//! Compare SWF headers, assets, and scripts and render deterministic plain-text diffs.
+﻿//! Compare SWF headers, assets, and scripts and render deterministic plain-text diffs.
 
 mod align;
 mod as2_layout;
@@ -16,6 +15,7 @@ mod line_diff;
 mod metadata;
 mod names;
 mod pcode_norm;
+mod render;
 mod report;
 mod script;
 mod swf_meta;
@@ -23,6 +23,7 @@ mod tag_meta;
 mod util;
 
 use std::collections::BTreeSet;
+use std::io::Write;
 
 use serde::Serialize;
 
@@ -35,7 +36,6 @@ pub use report::*;
 /// Top-level categories that can be included or filtered in a diff run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
 pub enum DiffKind {
     Header,
     Swf,
@@ -44,7 +44,6 @@ pub enum DiffKind {
     Export(Kind),
 }
 
-#[allow(dead_code)]
 impl DiffKind {
     /// Canonical names of every diff category, in display order. This is the single source of
     /// truth for valid `--kinds` values: each name is the only spelling [`Self::parse`]
@@ -85,7 +84,6 @@ impl DiffKind {
 /// pairing and symbol/export binding identity are computed independently of it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-#[allow(dead_code)]
 pub enum ScriptMode {
     /// Semantic. AST-gated `.as` when both bodies are healthy; automatic normalized p-code
     /// fallback when either decompiles degraded or only the normalized p-code disagrees.
@@ -103,7 +101,6 @@ pub enum ScriptMode {
 /// consumer knows whether script verdicts are semantic (AST-gated) or raw p-code verbatim.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-#[allow(dead_code)]
 pub enum ReportMode {
     #[default]
     Semantic,
@@ -176,7 +173,10 @@ fn compare(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool) -> Result<D
     }
     let normalized;
     let opts = if opts.filter.as_deref().is_some_and(str::is_empty) {
-        normalized = DiffOptions { filter: None, ..opts.clone() };
+        normalized = DiffOptions {
+            filter: None,
+            ..opts.clone()
+        };
         &normalized
     } else {
         opts
@@ -199,9 +199,75 @@ fn compare(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool) -> Result<D
     Ok(report)
 }
 
-#[allow(dead_code)]
 pub fn includes(opts: &DiffOptions, kind: DiffKind) -> bool {
     opts.kinds.is_empty() || opts.kinds.contains(&kind)
+}
+
+/// Default cap on representative entries per semantic summary group (`0` shows all).
+pub use report::DEFAULT_SUMMARY_LIMIT;
+
+/// Presentation options for the unified text renderer.
+///
+/// The labels only name the inputs in copy-pasteable hints, and the summary limit is the same
+/// knob `--summary-limit` exposes. Output is always plain text: color never reaches any
+/// format, so a pipe, a file, or a diff tool reading this command gets exactly the same bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderOptions {
+    pub summary_limit: usize,
+    /// How the old/new inputs are named in copy-pasteable hints.
+    pub old_label: Option<String>,
+    pub new_label: Option<String>,
+    /// The `--export-visuals` directory: when set, the git format's changed-image blocks
+    /// name the `<stem>.old.png` / `<stem>.new.png` pair the CLI writes there.
+    pub visuals_dir: Option<String>,
+    /// Actual PNG stems written by the caller, keyed by diff asset key. Only these assets get
+    /// `visual_diff` paths; exporters return this mapping after both files reach the disk.
+    pub visual_stems: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            summary_limit: DEFAULT_SUMMARY_LIMIT,
+            old_label: None,
+            new_label: None,
+            visuals_dir: None,
+            visual_stems: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+/// Deterministic plain-text unified `+ / -` formatter.
+pub fn write_unified(
+    report: &DiffReport,
+    out: &mut dyn Write,
+    opts: &RenderOptions,
+) -> std::io::Result<()> {
+    render::format_unified(report, out, opts)
+}
+
+/// Deterministic plain-text summary/stat formatter.
+pub fn write_stat(
+    report: &DiffReport,
+    out: &mut dyn Write,
+    opts: &RenderOptions,
+) -> std::io::Result<()> {
+    render::format_stat(report, out, opts)
+}
+
+/// Schema version of the `--format json` envelope. A change here is a breaking change for
+/// consumers; additive fields within the same version are not.
+pub const JSON_SCHEMA_VERSION: u32 = 1;
+
+/// Machine-readable report: the whole [`DiffReport`], the semantic summary, and the
+/// envelope version. The report data is always complete; only the summary entries obey
+/// `summary_limit`, exactly like the text formats.
+pub fn write_json(
+    report: &DiffReport,
+    out: &mut dyn Write,
+    opts: &RenderOptions,
+) -> std::io::Result<()> {
+    render::format_json(report, out, opts)
 }
 
 #[cfg(test)]
@@ -214,13 +280,21 @@ mod tests {
     fn minimal_swf(frame_rate: f32, tags: Vec<Tag>) -> Swf {
         let swf = Swf::new(
             10,
-            Rect { x_min: 0, x_max: 2000, y_min: 0, y_max: 2000 },
+            Rect {
+                x_min: 0,
+                x_max: 2000,
+                y_min: 0,
+                y_max: 2000,
+            },
             frame_rate,
             1,
             tags,
         );
         let bytes = swf
-            .save(&crate::SaveOptions { compression: crate::Compression::None, encrypt: false })
+            .save(&crate::SaveOptions {
+                compression: crate::Compression::None,
+                encrypt: false,
+            })
             .unwrap();
         Swf::parse(&bytes).unwrap()
     }
@@ -237,7 +311,10 @@ mod tests {
         let empty_filter = diff_swfs(
             &old,
             &new,
-            &DiffOptions { filter: Some(String::new()), ..DiffOptions::default() },
+            &DiffOptions {
+                filter: Some(String::new()),
+                ..DiffOptions::default()
+            },
         )
         .unwrap();
 

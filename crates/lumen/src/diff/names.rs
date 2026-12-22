@@ -396,13 +396,6 @@ pub(crate) fn private_file_namespaces(abc: &Abc) -> HashMap<String, String> {
         }
     }
 
-    /// `package.Name`, or just `Name` in the top-level package.
-    pub fn full_name(abc: &Abc, index: usize) -> String {
-        let pkg = package_of(abc, index);
-        let name = local_name(abc, index);
-        if pkg.is_empty() { name } else { format!("{pkg}.{name}") }
-    }
-
 
 impl Abc {
     /// Precomputes namespace strings and lazily caches shared namespace sets.
