@@ -1715,7 +1715,7 @@ fn pack_ctx<'a>(abc: &'a Abc, shard: &'a ShardCtx, index: &'a Arc<crate::abc::de
 /// The check is conservative: unused pooled strings may make it fail even when the printed
 /// subset is order-independent. It also gates selective export before its predicate: skipping
 /// packs would otherwise change that shared identifier pool.
-pub(super) fn abc_shard_safe(abc: &Abc, custom_ns: &HashMap<String, Dotted>) -> bool {
+pub(crate) fn abc_shard_safe(abc: &Abc, custom_ns: &HashMap<String, Dotted>) -> bool {
     fn add_names<'a>(name: &'a str, raw: &mut rustc_hash::FxHashSet<&'a str>, stems: &mut rustc_hash::FxHashSet<String>) -> bool {
         [name, strip_api_mark(name)].into_iter().flat_map(|name| name.split('.')).all(|part| {
             if !allocates_ident(part) || !raw.insert(part) {

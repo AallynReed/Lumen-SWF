@@ -8,6 +8,7 @@
 //! records and pass tokens behind it are crate-internal.
 
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use super::report::{Coverage, Diagnostic, DiagnosticKind, Location, Stage};
 use crate::abc::decomp::script::{self, Pack};
@@ -176,6 +177,35 @@ pub(crate) struct PackRecord {
     pub path: Option<String>,
 }
 
+/// Storage of parsed ABCs inside [`InputView`].
+#[derive(Debug)]
+pub(crate) enum ParsedStore {
+    /// Standalone single-input path (`InputView::with_input_id`): ABCs live directly in this
+    /// vec so `into_parsed_abc_tags` moves them without changing element addresses.
+    Owned(Vec<(Vec<usize>, Abc)>),
+    /// Shared cross-side dedup path (`from_shared_parts`): identical raw DoABC payloads
+    /// across `old` and `new` share a single `Arc<Abc>`.
+    Shared(Vec<(Vec<usize>, Arc<Abc>)>),
+}
+
+impl ParsedStore {
+    fn get(&self, slot: usize) -> Option<&Abc> {
+        match self {
+            Self::Owned(v) => Some(&v.get(slot)?.1),
+            Self::Shared(v) => Some(v.get(slot)?.1.as_ref()),
+        }
+    }
+
+    fn into_owned(self) -> Vec<(Vec<usize>, Abc)> {
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared(_) => panic!(
+                "into_parsed_abc_tags requires an Owned InputView; shared views cannot transfer ownership without breaking Abc address stability"
+            ),
+        }
+    }
+}
+
 /// The public view of one ABC tag: identity, raw bytes from the `Swf`, the parsed model, and
 /// what the instrumented parse recorded.
 #[derive(Debug, Clone)]
@@ -183,9 +213,8 @@ pub struct AbcView<'a> {
     id: AbcId,
     tag: &'a Tag,
     record: &'a AbcRecord,
-    /// The inventory's parsed storage, borrowed for as long as the record: the `Abc`
-    /// addresses in here are the ones the AST index is keyed by.
-    parsed: &'a [(Vec<usize>, Abc)],
+    /// The inventory's parsed storage, borrowed for as long as the record.
+    parsed: &'a ParsedStore,
     /// Whether the input's container/decompression was short of its declared size — the one
     /// input-level condition that untrusts a tag's own clean parse (the bytes behind the
     /// declared end never existed). Cloned into every view from [`InputView`].
@@ -277,7 +306,7 @@ impl<'a> AbcView<'a> {
     /// The parsed ABC; `None` when the payload did not parse (see [`AbcView::parse_error`]).
     /// Method bodies are read through it directly (`abc.bodies`, `abc.body_of`).
     pub fn abc(&self) -> Option<&'a Abc> {
-        Some(&self.parsed.get(self.record.parsed_slot?)?.1)
+        self.parsed.get(self.record.parsed_slot?)
     }
 
     pub fn parse_error(&self) -> Option<&'a str> {
@@ -378,11 +407,8 @@ pub struct InputView<'a> {
     swf: &'a Swf,
     pass: PassToken,
     abcs: Vec<AbcRecord>,
-    /// The parsed ABCs, in tag order (one slot per record with `parsed_slot = Some`); filled
-    /// once during [`InputView::collect`] and never repacked, so the `Abc` addresses planning
-    /// hands out (the AST index is keyed by them) stay valid until
-    /// [`InputView::into_parsed_abc_tags`] moves the whole vec out at once.
-    parsed: Vec<(Vec<usize>, Abc)>,
+    /// The parsed ABCs, in tag order (one slot per record with `parsed_slot = Some`).
+    parsed: ParsedStore,
     diagnostics: Vec<Diagnostic>,
     /// Whether the container/decompression came up short of its declared size (any
     /// `Swf::warnings` entry that says bytes were missing). Drives the input's coverage and
@@ -409,9 +435,35 @@ impl<'a> InputView<'a> {
                 || w.starts_with("decompressed ")
                 || w.starts_with("file is ")
         });
-        let mut inv = InputView { id, key: key.into(), swf, pass: PassToken::next_pass(), abcs: Vec::new(), parsed: Vec::new(), diagnostics: Vec::new(), short_container };
+        let mut inv = InputView { id, key: key.into(), swf, pass: PassToken::next_pass(), abcs: Vec::new(), parsed: ParsedStore::Owned(Vec::new()), diagnostics: Vec::new(), short_container };
         inv.collect();
         inv
+    }
+
+    /// Builds an inventory from already-collected records and shared parsed ABC storage.
+    /// Used by cross-side diff collection, where identical raw DoABC payloads share one
+    /// `Arc<Abc>`; such a view is for borrowed inspection only and cannot be consumed by
+    /// [`InputView::into_parsed_abc_tags`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_shared_parts(
+        id: InputId,
+        key: impl Into<String>,
+        swf: &'a Swf,
+        abcs: Vec<AbcRecord>,
+        parsed: Vec<(Vec<usize>, Arc<Abc>)>,
+        diagnostics: Vec<Diagnostic>,
+        short_container: bool,
+    ) -> InputView<'a> {
+        InputView {
+            id,
+            key: key.into(),
+            swf,
+            pass: PassToken::next_pass(),
+            abcs,
+            parsed: ParsedStore::Shared(parsed),
+            diagnostics,
+            short_container,
+        }
     }
 
     pub fn identity(&self) -> InputIdentity<'_> {
@@ -458,7 +510,7 @@ impl<'a> InputView<'a> {
     /// The parsed ABC of a record, borrowed from the inventory's own storage — the addresses
     /// here are the ones the AST index is keyed by.
     fn abc_of(&self, rec: &AbcRecord) -> Option<&Abc> {
-        Some(&self.parsed.get(rec.parsed_slot?)?.1)
+        self.parsed.get(rec.parsed_slot?)
     }
 
     /// Attaches the output path planning computed for a pack, after its safety proof. Returns
@@ -506,7 +558,7 @@ impl<'a> InputView<'a> {
     /// addresses, so the inventory's own vec is handed over by value — no per-ABC move ever
     /// happens between the index build and this handover.
     pub(crate) fn into_parsed_abc_tags(self) -> (Vec<(Vec<usize>, Abc)>, Vec<Diagnostic>) {
-        (self.parsed, self.diagnostics)
+        (self.parsed.into_owned(), self.diagnostics)
     }
 
     fn pack_view_of<'v>(&'v self, pr: &'v PackRecord, abc: &'v Abc, rec: &'v AbcRecord) -> PackView<'v> {
@@ -570,12 +622,20 @@ impl<'a> InputView<'a> {
                     // path later takes by value, so the address planning and the AST index
                     // see is final from here on.
                     let parsed_slot = parsed.map(|abc| {
-                        let slot = self.parsed.len();
-                        self.parsed.push((path.to_vec(), abc));
+                        let ParsedStore::Owned(vec) = &mut self.parsed else {
+                            unreachable!("InputView::collect only runs on Owned storage");
+                        };
+                        let slot = vec.len();
+                        vec.push((path.to_vec(), abc));
                         slot
                     });
                     let (packs, ref_damaged, enumeration_blocked) = match parsed_slot {
-                        Some(slot) => build_packs(&self.parsed[slot].1, &id, self.pass, &mut self.diagnostics),
+                        Some(slot) => {
+                            let ParsedStore::Owned(vec) = &self.parsed else {
+                                unreachable!("InputView::collect only runs on Owned storage");
+                            };
+                            build_packs(&vec[slot].1, &id, self.pass, &mut self.diagnostics)
+                        }
                         None => (Vec::new(), false, false),
                     };
                     let record = AbcRecord { id, name, name_raw_range, parsed_slot, notes, parse_error, ref_damaged, enumeration_blocked, packs };
@@ -619,7 +679,7 @@ impl<'a> InputView<'a> {
     }
 
     /// Diagnostics for what one ABC's parse recorded.
-    fn push_record_diagnostics(&mut self, record: &AbcRecord) {
+    pub(crate) fn push_record_diagnostics(&mut self, record: &AbcRecord) {
         let loc_abc = Location::abc(record.id.input, record.id.tag_path.clone(), record.id.ordinal);
         if let Some(e) = &record.parse_error {
             self.diagnostics.push(Diagnostic::new(Stage::Abc, DiagnosticKind::AbcParseFailed, loc_abc.clone(), e.clone()));
@@ -668,7 +728,7 @@ fn record_damaged(r: &AbcRecord) -> bool {
 /// exists to report. On a preflight failure the packs are not enumerated (pack ids and paths
 /// need the `Ctx` traversal); the ABC stays parsed and listed, the dangling references are
 /// diagnosed, both `ref_damaged` and `enumeration_blocked` are set, and coverage reads Partial.
-fn build_packs(abc: &Abc, id: &AbcId, pass: PassToken, diags: &mut Vec<Diagnostic>) -> (Vec<PackRecord>, bool, bool) {
+pub(crate) fn build_packs(abc: &Abc, id: &AbcId, pass: PassToken, diags: &mut Vec<Diagnostic>) -> (Vec<PackRecord>, bool, bool) {
     let mut out = Vec::new();
     // Inspection-only preflight, before any `Ctx` exists: every `TraitData::Class` trait the
     // decompiler's own traversal reaches — script, instance and class trait vectors, and the

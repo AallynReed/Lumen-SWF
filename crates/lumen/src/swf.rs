@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use crate::container::{self, Compression, EncodeOptions, Header};
 use crate::error::Result;
 use crate::io::{Reader, Writer};
@@ -17,6 +20,14 @@ pub struct Swf {
     pub file_trailer: Vec<u8>,
     pub warnings: Vec<String>,
     original_body_len: usize,
+    /// Companion `.raw.iggytex` textures bound specifically to this SWF (keyed by
+    /// ASCII-lowercased filename) so old/new comparisons never cross-contaminate via the
+    /// process-global registry.
+    iggy_companions: BTreeMap<String, Arc<Vec<u8>>>,
+    /// Set when this SWF came from an Iggy file whose companion lookup was resolved
+    /// locally (even if the sidecar was absent). Prevents global fallback for missing
+    /// companions.
+    iggy_companions_isolated: bool,
 }
 
 pub struct SaveOptions {
@@ -54,6 +65,8 @@ impl Swf {
             file_trailer: decoded.trailer,
             warnings,
             original_body_len: body.len(),
+            iggy_companions: BTreeMap::new(),
+            iggy_companions_isolated: false,
         })
     }
 
@@ -78,6 +91,8 @@ impl Swf {
             file_trailer: Vec::new(),
             warnings: Vec::new(),
             original_body_len: usize::MAX,
+            iggy_companions: BTreeMap::new(),
+            iggy_companions_isolated: false,
         }
     }
 
@@ -90,6 +105,39 @@ impl Swf {
     pub fn file_attributes(&self) -> Option<u32> {
         let t = self.timeline.tags.iter().find(|t| t.code == code::FILE_ATTRIBUTES)?;
         Reader::new(&t.body).u32().ok()
+    }
+
+    /// The raw RECT/rate/count header bytes as read from the file.
+    #[allow(dead_code)]
+    pub(crate) fn movie_header_raw(&self) -> &[u8] {
+        &self.movie_header_raw
+    }
+
+    /// Binds a companion `.raw.iggytex` texture directly to this SWF instance without
+    /// modifying the process-global companion registry.
+    pub fn attach_iggy_companion(&mut self, file_name: &str, data: Vec<u8>) {
+        self.iggy_companions
+            .insert(file_name.to_ascii_lowercase(), Arc::new(data));
+        self.iggy_companions_isolated = true;
+    }
+
+    /// Marks this SWF as authoritatively resolved for Iggy companions even when no
+    /// sidecar was found, so comparisons never fall back to the process-global table.
+    #[allow(dead_code)]
+    pub(crate) fn isolate_iggy_companions(&mut self) {
+        self.iggy_companions_isolated = true;
+    }
+
+    /// Looks up a companion `.raw.iggytex` texture bound directly to this SWF instance.
+    pub fn iggy_companion(&self, file_name: &str) -> Option<&[u8]> {
+        self.iggy_companions
+            .get(&file_name.to_ascii_lowercase())
+            .map(|data| data.as_slice())
+    }
+
+    /// Whether this SWF carries explicit per-SWF companion bindings.
+    pub fn has_iggy_companions(&self) -> bool {
+        self.iggy_companions_isolated || !self.iggy_companions.is_empty()
     }
 
     pub fn body_bytes(&self) -> Vec<u8> {
