@@ -346,7 +346,10 @@ impl<'a> UsageScanner<'a> {
                 shapes.push(self.trait_shape(t));
             }
             shapes.sort_unstable();
-            let scope = format!("script:init={init};traits=[{}]", shapes.join(","));
+            // Do not fold sibling trait shapes into the scope: inserting an unrelated private
+            // trait on the same script must not perturb another namespace's footprint tokens.
+            let _ = shapes;
+            let scope = format!("script:init={init}");
             for t in &abc.scripts[si].traits {
                 self.scan_trait(t, &scope, false);
             }
@@ -455,10 +458,33 @@ impl<'a> UsageScanner<'a> {
     }
 }
 
+fn null_private_footprint_digest(mut tokens: Vec<String>) -> [u8; 32] {
+    tokens.sort_unstable();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(tokens.len() as u64).to_le_bytes());
+    for token in &tokens {
+        hasher.update(&(token.len() as u64).to_le_bytes());
+        hasher.update(token.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+fn hex_prefix(digest: &[u8; 32], bytes: usize) -> String {
+    let mut out = String::with_capacity(bytes * 2);
+    for b in &digest[..bytes] {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Content-addressed labels for unowned unnamed private namespaces. A namespace's label
+/// depends on its own usage-token multiset, never on its pool ordinal, so inserting a new
+/// referenced namespace in the middle of the pool cannot renumber existing ones. Only
+/// namespaces whose footprints are byte-for-byte identical (indistinguishable by content)
+/// share a digest group and receive a pool-order `t<k>` suffix to stay distinct.
 #[derive(Default)]
 struct StablePrivateNames {
-    ns_map: FxHashMap<usize, String>,
-    raw_map: FxHashMap<String, String>,
+    labels: Vec<(usize, String)>,
 }
 
 impl StablePrivateNames {
@@ -477,23 +503,38 @@ impl StablePrivateNames {
         }
         let mut scanner = UsageScanner::new(abc, norm, &candidates);
         scanner.scan();
-        // Rank only namespaces that are actually referenced, in raw constant-pool order.
-        // Unreferenced null entries inserted around them must not shift identities, while
-        // swapping which raw namespace an instruction uses changes the rendered marker.
-        // Traversal order (trait/body scanning) never affects this order.
-        let mut referenced: Vec<usize> = scanner
-            .tokens
-            .into_iter()
-            .filter_map(|(idx, tokens)| (!tokens.is_empty()).then_some(idx))
-            .collect();
-        referenced.sort_unstable();
-        let mut stable = Self::default();
-        for (rank, idx) in referenced.into_iter().enumerate() {
-            let text = format!("PrivateNamespace(null,\"#{rank}\")");
-            stable.ns_map.insert(idx, text.clone());
-            stable.raw_map.insert(norm.ns(idx).to_owned(), text);
+        let mut groups: std::collections::BTreeMap<[u8; 32], Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (idx, tokens) in scanner.tokens {
+            if !tokens.is_empty() {
+                groups
+                    .entry(null_private_footprint_digest(tokens))
+                    .or_default()
+                    .push(idx);
+            }
         }
-        stable
+        let digests: Vec<[u8; 32]> = groups.keys().copied().collect();
+        let mut prefix_bytes = 8usize;
+        for pair in digests.windows(2) {
+            while prefix_bytes < 32 && pair[0][..prefix_bytes] == pair[1][..prefix_bytes] {
+                prefix_bytes += 1;
+            }
+        }
+        let mut labels = Vec::new();
+        for (digest, mut indices) in groups {
+            indices.sort_unstable();
+            let prefix = hex_prefix(&digest, prefix_bytes);
+            let group_len = indices.len();
+            for (k, idx) in indices.into_iter().enumerate() {
+                let text = if group_len == 1 {
+                    format!("PrivateNamespace(null,\"#h{prefix}\")")
+                } else {
+                    format!("PrivateNamespace(null,\"#h{prefix}t{k}\")")
+                };
+                labels.push((idx, text));
+            }
+        }
+        Self { labels }
     }
 }
 
@@ -502,19 +543,15 @@ impl StablePrivateNames {
 /// Raw mode and raw-name parameter paths can still coerce to the inner cache through [`Deref`].
 pub(in crate::diff) struct AbcNames {
     inner: NameCache,
-    stable: StablePrivateNames,
 }
 
 impl AbcNames {
     fn raw(inner: NameCache) -> Self {
-        Self {
-            inner,
-            stable: StablePrivateNames::default(),
-        }
+        Self { inner }
     }
 
-    fn normalized(inner: NameCache, stable: StablePrivateNames) -> Self {
-        Self { inner, stable }
+    fn normalized(inner: NameCache) -> Self {
+        Self { inner }
     }
 
     fn inner(&self) -> &NameCache {
@@ -522,19 +559,11 @@ impl AbcNames {
     }
 
     pub(in crate::diff) fn multiname(&self, abc: &Abc, idx: usize, sort_set: bool) -> String {
-        let text = self.inner.multiname(abc, idx, sort_set);
-        if self.stable.raw_map.is_empty() {
-            return text;
-        }
-        events::rewrite_namespace_tokens(&text, |raw| self.stable.raw_map.get(raw).cloned())
-            .into_owned()
+        self.inner.multiname(abc, idx, sort_set)
     }
 
     pub(in crate::diff) fn ns(&self, idx: usize) -> &str {
-        self.stable
-            .ns_map
-            .get(&idx)
-            .map_or_else(|| self.inner.ns(idx), String::as_str)
+        self.inner.ns(idx)
     }
 }
 
@@ -559,9 +588,10 @@ pub(super) struct AbcFastPools {
 impl AbcFastPools {
     pub(super) fn new(abc: &Abc) -> Self {
         let raw_names = AbcNames::raw(abc.build_name_cache(false));
-        let norm_inner = abc.build_name_cache(true);
+        let mut norm_inner = abc.build_name_cache(true);
         let stable = StablePrivateNames::compute(abc, &norm_inner);
-        let norm_names = AbcNames::normalized(norm_inner, stable);
+        norm_inner.set_ns_labels(&stable.labels);
+        let norm_names = AbcNames::normalized(norm_inner);
         let norm_resolver = SlotDispResolver::new(abc, norm_names.inner(), true);
         let multinames = std::array::from_fn(|_| {
             (0..abc.constants.multinames.len())
@@ -1313,7 +1343,7 @@ mod tests {
         assert!(
             old_norm
                 .iter()
-                .any(|line| line.contains("PrivateNamespace(null,\"#0\")")),
+                .any(|line| line.contains("PrivateNamespace(null,\"#")),
             "{old_norm:?}"
         );
         assert!(
@@ -1336,17 +1366,36 @@ mod tests {
             old_norm, changed_norm,
             "moving a member to another unnamed private namespace must be reported"
         );
-        assert!(
-            old_norm
+        let marker_of = |lines: &[String], local: &str| -> String {
+            let line = lines
                 .iter()
-                .any(|line| line.contains("PrivateNamespace(null,\"#0\"") && line.contains("\"shared\"")),
-            "{old_norm:?}"
+                .find(|l| {
+                    l.contains(&format!("\"{local}\"")) && l.contains("PrivateNamespace(null,\"#")
+                })
+                .unwrap_or_else(|| panic!("missing {local} line in {lines:?}"));
+            let start = line.find("PrivateNamespace(null,\"#").unwrap();
+            let end = line[start..].find(')').unwrap() + start;
+            line[start..=end].to_owned()
+        };
+        let a_old = marker_of(&old_norm, "a");
+        let b_old = marker_of(&old_norm, "b");
+        let shared_old = marker_of(&old_norm, "shared");
+        let shared_new = marker_of(&changed_norm, "shared");
+        assert_eq!(shared_old, a_old);
+        assert_ne!(a_old, b_old);
+        assert_eq!(
+            shared_new,
+            marker_of(&changed_norm, "b"),
+            "in changed, `shared` must carry the same namespace marker as sibling `b`"
         );
-        assert!(
-            changed_norm
-                .iter()
-                .any(|line| line.contains("PrivateNamespace(null,\"#1\"") && line.contains("\"shared\"")),
-            "{changed_norm:?}"
+        assert_ne!(
+            shared_new,
+            marker_of(&changed_norm, "a"),
+            "in changed, `shared` must differ from ns1's `a` marker"
+        );
+        assert_ne!(
+            shared_old, shared_new,
+            "moving `shared` to a different namespace must change its rendered marker"
         );
     }
 
@@ -1685,6 +1734,305 @@ mod tests {
             bytes
         };
         assert_eq!(encode(&abc), encode(&changed));
+    }
+
+    fn insert_middle_fixture(mid_kind: u8, merge_into_first: bool) -> (Abc, usize, usize) {
+        use crate::abc::{
+            Class, Instance, MethodBody, MethodInfo, Namespace, Script, Trait, TraitData,
+        };
+        let mut abc = Abc::empty();
+        abc.constants.namespaces = vec![
+            Namespace { kind: 0, name: 0 },
+            Namespace {
+                kind: crate::abc::ns_kind::PACKAGE,
+                name: 0,
+            },
+        ];
+        let ns1 = abc.constants.namespaces.len();
+        abc.constants.namespaces.push(Namespace {
+            kind: crate::abc::ns_kind::PRIVATE,
+            name: 0,
+        });
+        let ns_mid = if mid_kind == 1 {
+            let id = abc.constants.namespaces.len();
+            abc.constants.namespaces.push(Namespace {
+                kind: crate::abc::ns_kind::PRIVATE,
+                name: 0,
+            });
+            Some(id)
+        } else {
+            for _ in 0..(if mid_kind == 2 { 4 } else { 0 }) {
+                abc.constants.namespaces.push(Namespace {
+                    kind: crate::abc::ns_kind::PRIVATE,
+                    name: 0,
+                });
+            }
+            None
+        };
+        let ns2 = abc.constants.namespaces.len();
+        abc.constants.namespaces.push(Namespace {
+            kind: crate::abc::ns_kind::PRIVATE,
+            name: 0,
+        });
+        let ns2_actual = if merge_into_first { ns1 } else { ns2 };
+
+        let mn_alpha = crate::abc::pool::qname(&mut abc, ns1, "alpha");
+        let mn_beta = crate::abc::pool::qname(&mut abc, ns2_actual, "beta");
+        let mn_mid = ns_mid.map(|id| crate::abc::pool::qname(&mut abc, id, "gamma"));
+        let cls1_mn = crate::abc::pool::qname(&mut abc, 1, "C1");
+        let cls2_mn = crate::abc::pool::qname(&mut abc, 1, "C2");
+        let name_mid = crate::abc::pool::qname(&mut abc, 1, "gamma");
+        let name_a = crate::abc::pool::qname(&mut abc, 1, "method_a");
+        let name_b = crate::abc::pool::qname(&mut abc, 1, "method_b");
+
+        let push_method = |abc: &mut Abc, code: Vec<u8>| {
+            let idx = abc.methods.len();
+            abc.methods.push(MethodInfo {
+                param_types: vec![],
+                return_type: 0,
+                name: 0,
+                flags: 0,
+                optional: vec![],
+                param_names: vec![],
+            });
+            abc.body_of.push(Some(abc.bodies.len()));
+            abc.bodies.push(MethodBody {
+                method: idx,
+                max_stack: 4,
+                max_regs: 4,
+                init_scope_depth: 0,
+                max_scope_depth: 1,
+                code,
+                exceptions: vec![],
+                traits: vec![],
+            });
+            idx
+        };
+        let slot_trait = |name: usize, slot_id: usize| Trait {
+            name,
+            attrs: 0,
+            data: TraitData::Slot {
+                slot_id,
+                type_name: 0,
+                value: None,
+            },
+            metadata: vec![],
+        };
+        let method_trait = |name: usize, method: usize| Trait {
+            name,
+            attrs: 0,
+            data: TraitData::Method { disp_id: 0, method },
+            metadata: vec![],
+        };
+        let init = push_method(&mut abc, vec![0x47]);
+        let cinit1 = push_method(&mut abc, vec![0x47]);
+        let iinit1 = push_method(&mut abc, vec![0x47]);
+        let cinit2 = push_method(&mut abc, vec![0x47]);
+        let iinit2 = push_method(&mut abc, vec![0x47]);
+        let run_a = push_method(&mut abc, vec![0x60, mn_alpha as u8, 0x29, 0x47]);
+        let body_a = abc.body_of[run_a].unwrap();
+        abc.bodies[body_a].traits.push(slot_trait(mn_alpha, 1));
+        let mut mid_method = None;
+        if let Some(mn_mid) = mn_mid {
+            let run_mid = push_method(&mut abc, vec![0x60, mn_mid as u8, 0x29, 0x47]);
+            mid_method = Some(run_mid);
+            let body_mid = abc.body_of[run_mid].unwrap();
+            abc.bodies[body_mid].traits.push(slot_trait(mn_mid, 1));
+        }
+        let run_b = push_method(&mut abc, vec![0x60, mn_beta as u8, 0x29, 0x47]);
+        let body_b = abc.body_of[run_b].unwrap();
+        abc.bodies[body_b].traits.push(slot_trait(mn_beta, 1));
+
+        abc.instances.push(Instance {
+            name: cls1_mn,
+            super_name: 0,
+            flags: 0,
+            protected_ns: 0,
+            interfaces: vec![],
+            iinit: iinit1,
+            traits: vec![],
+        });
+        abc.classes.push(Class {
+            cinit: cinit1,
+            traits: vec![method_trait(name_a, run_a)],
+        });
+        let mut cls2_static_traits = vec![method_trait(name_b, run_b)];
+        if let Some(method) = mid_method {
+            cls2_static_traits.push(method_trait(name_mid, method));
+        }
+        abc.instances.push(Instance {
+            name: cls2_mn,
+            super_name: 0,
+            flags: 0,
+            protected_ns: 0,
+            interfaces: vec![],
+            iinit: iinit2,
+            traits: vec![],
+        });
+        abc.classes.push(Class {
+            cinit: cinit2,
+            traits: cls2_static_traits,
+        });
+        abc.scripts.push(Script {
+            init,
+            traits: vec![
+                Trait {
+                    name: cls1_mn,
+                    attrs: 0,
+                    data: TraitData::Class {
+                        slot_id: 1,
+                        class: 0,
+                    },
+                    metadata: vec![],
+                },
+                Trait {
+                    name: cls2_mn,
+                    attrs: 0,
+                    data: TraitData::Class {
+                        slot_id: 2,
+                        class: 1,
+                    },
+                    metadata: vec![],
+                },
+            ],
+        });
+        (abc, run_a, run_b)
+    }
+
+    fn abc_to_test_swf(abc: &Abc) -> crate::Swf {
+        let mut bytes = vec![0; 5];
+        bytes.extend(abc.to_bytes());
+        let swf = crate::Swf::new(
+            10,
+            crate::types::Rect {
+                x_min: 0,
+                x_max: 800,
+                y_min: 0,
+                y_max: 600,
+            },
+            24.0,
+            1,
+            vec![
+                crate::Tag::new(crate::tags::code::DO_ABC2, bytes),
+                crate::Tag::new(crate::tags::code::SHOW_FRAME, vec![]),
+                crate::Tag::new(crate::tags::code::END, vec![]),
+            ],
+        );
+        let bytes = swf
+            .save(&crate::SaveOptions {
+                compression: crate::Compression::None,
+                encrypt: false,
+            })
+            .unwrap();
+        crate::Swf::parse(&bytes).unwrap()
+    }
+
+    fn norm_graph_bytes_for(abc: &Abc, method: usize) -> Vec<u8> {
+        let pools = AbcFastPools::new(abc);
+        let graph = crate::diff::index::scripts::method_graph(abc, &pools, method);
+        let mut out = Vec::new();
+        crate::diff::index::as3_format::encode_graph(abc, &pools, &graph, false, &mut out);
+        out
+    }
+
+    fn test_script_opts(mode: crate::diff::ScriptMode) -> crate::diff::DiffOptions {
+        crate::diff::DiffOptions {
+            kinds: [crate::diff::DiffKind::Export(crate::export::Kind::Scripts)].into(),
+            script_mode: mode,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn inserted_private_namespace_does_not_shift_existing_labels() {
+        let (old, old_a, old_b) = insert_middle_fixture(0, false);
+        let a_swf = abc_to_test_swf(&old);
+        for (label, kind) in [("middle inserted referenced ns", 1), ("unreferenced null pool pads", 2)] {
+            let (other, new_a, new_b) = insert_middle_fixture(kind, false);
+            for (name, m_old, m_new) in [("method_a", old_a, new_a), ("method_b", old_b, new_b)] {
+                let old_lines = norm_lines_for(&old, m_old);
+                let new_lines = norm_lines_for(&other, m_new);
+                assert!(old_lines.iter().any(|line| line.contains("PrivateNamespace(null,\"#h")), "{old_lines:?}");
+                assert_eq!(
+                    old_lines, new_lines,
+                    "{label}: {name} normalized p-code must stay identical"
+                );
+                assert_eq!(
+                    norm_graph_bytes_for(&old, m_old),
+                    norm_graph_bytes_for(&other, m_new),
+                    "{label}: {name} graph encoding must stay identical"
+                );
+            }
+            let b_swf = abc_to_test_swf(&other);
+            for mode in [crate::diff::ScriptMode::Auto, crate::diff::ScriptMode::As] {
+                for (forward, lhs, rhs) in [(true, &a_swf, &b_swf), (false, &b_swf, &a_swf)] {
+                    let report = crate::diff::diff_swfs(lhs, rhs, &test_script_opts(mode)).unwrap();
+                    if kind == 2 {
+                        assert!(!report.has_differences(), "{mode:?} {label}: {report:#?}");
+                        continue;
+                    }
+                    assert_eq!(report.scripts.len(), 1, "{mode:?} {label}: {report:#?}");
+                    for script in &report.scripts {
+                        let crate::diff::ScriptChange::Modified {
+                            structure, units, ..
+                        } = &script.change
+                        else {
+                            panic!("{mode:?} {label}: unexpected non-modified script: {report:#?}");
+                        };
+                        assert_eq!(units.len(), 1, "{mode:?} {label}: {report:#?}");
+                        for u in units {
+                            let ok_verdict = if forward {
+                                u.verdict == crate::diff::SemanticVerdict::Added
+                            } else {
+                                u.verdict == crate::diff::SemanticVerdict::Removed
+                            };
+                            assert!(
+                                ok_verdict && u.name.contains("gamma"),
+                                "{mode:?} {label}: existing unit must not be modified/removed: {report:#?}"
+                            );
+                        }
+                        for field in structure {
+                            assert!(
+                                field.field.contains("gamma"),
+                                "{mode:?} {label}: existing structure field must not drift: {field:#?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+    }
+
+    #[test]
+    fn private_namespace_merge_and_split_are_reported_without_other_edits() {
+        for class_owned in [false, true] {
+            let make = |merge| {
+                let (mut abc, a, b) = insert_middle_fixture(1, merge);
+                if class_owned {
+                    for (i, method) in [a, b].into_iter().enumerate() {
+                        abc.instances[i].traits = abc.body(method).unwrap().traits.clone();
+                    }
+                }
+                (abc, b)
+            };
+            let (separate, before) = make(false);
+            let (merged, after) = make(true);
+            assert_ne!(norm_graph_bytes_for(&separate, before), norm_graph_bytes_for(&merged, after));
+            let old = abc_to_test_swf(&separate);
+            let new = abc_to_test_swf(&merged);
+            for mode in [crate::diff::ScriptMode::Auto, crate::diff::ScriptMode::As, crate::diff::ScriptMode::Pcode] {
+                for (lhs, rhs) in [(&old, &new), (&new, &old)] {
+                    let report = crate::diff::diff_swfs(lhs, rhs, &test_script_opts(mode)).unwrap();
+                    assert!(report.has_differences(), "{mode:?} class_owned={class_owned}: {report:#?}");
+                }
+            }
+        }
+    }
+
+    fn norm_lines_for(abc: &Abc, method: usize) -> Vec<String> {
+        let pools = AbcFastPools::new(abc);
+        crate::diff::index::scripts::as3_pcode_both(abc, &pools, method, false, true).1
     }
 
     #[test]

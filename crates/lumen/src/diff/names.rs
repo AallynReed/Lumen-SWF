@@ -867,6 +867,23 @@ pub struct NameCache {
 }
 
 impl NameCache {
+    /// Overrides canonical strings for specific namespace indices and resets cached
+    /// namespace-set cells so they are rebuilt from the updated strings.
+    pub(crate) fn set_ns_labels(&mut self, labels: &[(usize, String)]) {
+        for &(idx, ref text) in labels {
+            if let Some(slot) = self.ns_strings.get_mut(idx) {
+                *slot = text.clone();
+            }
+        }
+        if !labels.is_empty() {
+            for cells in self.shared_sets.values_mut() {
+                for cell in cells {
+                    let _ = cell.take();
+                }
+            }
+        }
+    }
+
     pub(crate) fn private_name(&self, idx: usize) -> Option<&str> {
         self.private_names.get(&idx).map(String::as_str)
     }

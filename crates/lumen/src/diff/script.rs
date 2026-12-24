@@ -1663,12 +1663,19 @@ mod tests {
             auto_distinct.has_differences(),
             "same vs distinct unnamed private namespace within one method must differ: {auto_distinct:#?}"
         );
+        fn marker(text: &str) -> &str {
+            let start = text.find("PrivateNamespace(null,\"#").unwrap();
+            let end = text[start..].find(')').unwrap() + start;
+            &text[start..=end]
+        }
         let distinct_lines = body_hunk_lines(&auto_distinct);
+        let removed = distinct_lines.iter().find(|(op, t)| *op == 1 && t.contains("\"localB\""));
+        let added = distinct_lines.iter().find(|(op, t)| *op == 2 && t.contains("\"localB\""));
         assert!(
-            distinct_lines
-                .iter()
-                .any(|(op, text)| *op == 2 && text.contains("PrivateNamespace(null,\"#1\")")),
-            "{distinct_lines:?}"
+            removed
+                .zip(added)
+                .is_some_and(|((_, r), (_, a))| marker(r) != marker(a)),
+            "moving localB to a second unnamed private namespace must change its marker: {distinct_lines:?}"
         );
     }
 
