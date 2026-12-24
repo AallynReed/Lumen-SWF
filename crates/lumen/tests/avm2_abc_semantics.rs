@@ -1,5 +1,7 @@
-use lumen::abc::pool::qname_of;
-use lumen::abc::{ns_kind, Abc, MethodBody, MethodInfo, Trait, TraitData};
+use lumen::abc::decomp::{entry_source, index_for, SwfContext};
+use lumen::abc::pool::{qname_of, str_id};
+use lumen::abc::scripts::entries;
+use lumen::abc::{method_flags, ns_kind, Abc, MethodBody, MethodInfo, Script, Trait, TraitData, ValueKind};
 
 fn method(param_count: usize) -> MethodInfo {
     MethodInfo {
@@ -23,6 +25,13 @@ fn body(method: usize, code: Vec<u8>) -> MethodBody {
         exceptions: vec![],
         traits: vec![],
     }
+}
+
+fn push_body(abc: &mut Abc, m: usize, code: Vec<u8>) {
+    abc.body_of.resize(abc.methods.len(), None);
+    let bi = abc.bodies.len();
+    abc.bodies.push(body(m, code));
+    abc.body_of[m] = Some(bi);
 }
 
 
@@ -85,4 +94,132 @@ fn body_trait_method_out_of_range_notes() {
     };
     let (_, valid_notes) = Abc::parse_with_notes(&valid.to_bytes());
     assert!(valid_notes.trait_method_out_of_range.is_empty());
+}
+
+#[test]
+fn optional_count_boundary_notes() {
+    let mut abc = Abc::empty();
+    let s1 = str_id(&mut abc, "one");
+    let s2 = str_id(&mut abc, "two");
+
+    let mut m = method(1);
+    m.flags = method_flags::HAS_OPTIONAL;
+    m.optional = vec![
+        ValueKind { index: s1, kind: 1 },
+        ValueKind { index: s2, kind: 1 },
+    ];
+    abc.methods.push(m.clone());
+    push_body(&mut abc, 0, vec![0x47]);
+
+    let bytes = abc.to_bytes();
+    let parsed = Abc::parse(&bytes).expect("parser keeps optional tail longer than param_count");
+    assert_eq!(parsed.methods[0].optional, m.optional);
+    assert_eq!(parsed.to_bytes(), bytes);
+    let (with_notes, notes) = Abc::parse_with_notes(&bytes);
+    assert!(with_notes.is_ok());
+    assert_eq!(notes.optional_count_out_of_range, vec![(0, 2, 1)]);
+    assert!(notes.failed.is_none());
+
+    let mut zero_optional = method(3);
+    zero_optional.flags = method_flags::HAS_OPTIONAL;
+    zero_optional.optional = vec![];
+    abc.methods[0] = zero_optional;
+    let bytes = abc.to_bytes();
+    let parsed = Abc::parse(&bytes).expect("HAS_OPTIONAL with option_count 0 still parses");
+    assert_eq!(
+        parsed.methods[0].flags & method_flags::HAS_OPTIONAL,
+        method_flags::HAS_OPTIONAL
+    );
+    assert!(parsed.methods[0].optional.is_empty());
+    assert_eq!(parsed.to_bytes(), bytes);
+    let (_, notes) = Abc::parse_with_notes(&bytes);
+    assert_eq!(notes.optional_count_out_of_range, vec![(0, 0, 3)]);
+
+    let mut good = method(3);
+    good.flags = method_flags::HAS_OPTIONAL;
+    good.optional = vec![
+        ValueKind { index: s1, kind: 1 },
+        ValueKind { index: s2, kind: 1 },
+    ];
+    abc.methods[0] = good;
+    let bytes = abc.to_bytes();
+    assert!(Abc::parse(&bytes).is_ok());
+    let (_, notes) = Abc::parse_with_notes(&bytes);
+    assert!(notes.optional_count_out_of_range.is_empty());
+}
+
+fn function_abc(param_count: usize, defaults: &[&str]) -> Abc {
+    let mut abc = Abc::empty();
+    abc.methods.push(method(0));
+    push_body(&mut abc, 0, vec![0x47]);
+
+    let f = 1;
+    let mut mi = method(param_count);
+    if !defaults.is_empty() {
+        mi.flags = method_flags::HAS_OPTIONAL;
+        for d in defaults {
+            let index = str_id(&mut abc, d);
+            mi.optional.push(ValueKind { index, kind: 1 });
+        }
+    }
+    abc.methods.push(mi);
+    push_body(&mut abc, f, vec![0x47]);
+
+    let fname = qname_of(&mut abc, "f", ns_kind::PACKAGE, "");
+    abc.scripts.push(Script {
+        init: 0,
+        traits: vec![Trait {
+            name: fname,
+            attrs: 0,
+            data: TraitData::Function {
+                slot_id: 1,
+                method: f,
+            },
+            metadata: vec![],
+        }],
+    });
+    abc
+}
+
+#[test]
+fn excess_optional_does_not_underflow_param_rendering() {
+    // AVM2 §4.5.1 p25 says option_count must not exceed param_count, but malformed ABCs can carry more.
+    // JPEXS MethodInfo.getParamStr uses signed Java int arithmetic:
+    //   if (i >= param_types.length - optional.length) -> optional[i - (n - optional.length)].
+    // For n = 2 and optional = ["one", "two", "three"], i = 0, 1 select optional[1], optional[2].
+    let abc = function_abc(2, &["one", "two", "three"]);
+    let index = index_for(&[&abc]);
+    let entry = entries(&abc)
+        .into_iter()
+        .find(|e| e.name == "f")
+        .expect("public function entry");
+    let source = entry_source(&index, &abc, &entry, &SwfContext::default());
+    assert!(!source.contains("Decompilation error"), "{source}");
+    assert!(
+        source.contains("param1:* = \"two\", param2:* = \"three\")"),
+        "unexpected source:\n{source}"
+    );
+
+    // When optional.len() <= n, non-optional leading parameters never get defaults.
+    let abc = function_abc(5, &["one", "two"]);
+    let index = index_for(&[&abc]);
+    let entry = entries(&abc).into_iter().find(|e| e.name == "f").unwrap();
+    let source = entry_source(&index, &abc, &entry, &SwfContext::default());
+    assert!(
+        source.contains("param1:*, param2:*, param3:*, param4:* = \"one\", param5:* = \"two\")"),
+        "unexpected source:\n{source}"
+    );
+
+    let abc = function_abc(3, &["one", "two"]);
+    let index = index_for(&[&abc]);
+    let entry = entries(&abc)
+        .into_iter()
+        .find(|e| e.name == "f")
+        .expect("public function entry");
+    let source = entry_source(&index, &abc, &entry, &SwfContext::default());
+    assert!(!source.contains("Decompilation error"), "{source}");
+    assert!(
+        source.contains("param1:*, param2:* = \"one\", param3:* = \"two\""),
+        "unexpected source:\n{source}"
+    );
 }

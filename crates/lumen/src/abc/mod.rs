@@ -292,6 +292,9 @@ pub struct ParseNotes {
     /// (body index, trait index, method index) of function/method/getter/setter traits in a
     /// `method_body_info` whose method index is outside `0..method_count`.
     pub trait_method_out_of_range: Vec<(usize, usize, usize)>,
+    /// (method index, option_count, param_count) of methods with `HAS_OPTIONAL` set whose
+    /// declared `option_count` is zero or greater than `param_count`.
+    pub optional_count_out_of_range: Vec<(usize, usize, usize)>,
     /// Body index where reading hit EOF, when the body section is truncated mid-body.
     pub body_truncated_at: Option<usize>,
     /// Bytes between the last parsed item and the end of the data: trailing data on success,
@@ -545,7 +548,7 @@ impl Abc {
             }
         }
         let mut methods = Vec::with_capacity(n.min(1 << 16));
-        for _ in 0..n {
+        for mi_index in 0..n {
             let pc = read_u30(&mut r)?;
             let return_type = read_u30(&mut r)?;
             let param_types = (0..pc).map(|_| read_u30(&mut r)).collect::<Result<_>>()?;
@@ -554,6 +557,11 @@ impl Abc {
             let mut optional = Vec::new();
             if flags & method_flags::HAS_OPTIONAL != 0 {
                 let oc = read_u30(&mut r)?;
+                if RECORD_NOTES && (oc == 0 || oc > pc) {
+                    if let Some(nn) = notes.as_deref_mut() {
+                        nn.optional_count_out_of_range.push((mi_index, oc, pc));
+                    }
+                }
                 for _ in 0..oc {
                     let index = read_u30(&mut r)?;
                     optional.push(ValueKind { index, kind: r.u8()? });
