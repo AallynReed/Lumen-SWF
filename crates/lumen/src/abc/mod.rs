@@ -289,6 +289,9 @@ pub struct ParseNotes {
     /// (body index, method index) of bodies for a method that already has one; parsing keeps
     /// the last of them, so earlier entries name bodies silently dropped from `body_of`.
     pub duplicate_method_bodies: Vec<(usize, usize)>,
+    /// (body index, trait index, method index) of function/method/getter/setter traits in a
+    /// `method_body_info` whose method index is outside `0..method_count`.
+    pub trait_method_out_of_range: Vec<(usize, usize, usize)>,
     /// Body index where reading hit EOF, when the body section is truncated mid-body.
     pub body_truncated_at: Option<usize>,
     /// Bytes between the last parsed item and the end of the data: trailing data on success,
@@ -673,6 +676,13 @@ impl Abc {
                         }
                     }
                     if RECORD_NOTES {
+                        for (trait_i, t) in b.traits.iter().enumerate() {
+                            if let Some(method) = t.method().filter(|&m| m >= methods.len()) {
+                                if let Some(nn) = notes.as_deref_mut() {
+                                    nn.trait_method_out_of_range.push((body_i, trait_i, method));
+                                }
+                            }
+                        }
                         if let Some(nn) = notes.as_deref_mut() {
                             nn.body_count_parsed += 1;
                         }

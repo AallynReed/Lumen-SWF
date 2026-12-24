@@ -571,6 +571,20 @@ fn parse_and_validate_abc(data: &[u8]) -> UniqueAbcParsed {
             }
         }
     }
+    // Activation traits reference the same method pool as script and class traits.
+    for (bi, body) in abc.bodies.iter().enumerate() {
+        for (t, tr) in body.traits.iter().enumerate() {
+            if let Some(m) = tr.method().filter(|&m| m >= abc.methods.len()) {
+                damaged = true;
+                diags.push(PendingDiag {
+                    stage: Stage::Trait,
+                    kind: DiagnosticKind::MethodOutOfRange,
+                    loc: PendingLoc::Abc,
+                    message: format!("body {bi} trait {t} references method {m} of {}", abc.methods.len()),
+                });
+            }
+        }
+    }
     UniqueAbcParsed {
         abc: Some(abc),
         notes,
@@ -893,6 +907,48 @@ mod tests {
         let rep = compare_incomplete(&base, &do_abc);
         assert_eq!(rep.incomplete.len(), 1, "{rep:#?}");
         assert_eq!(rep.incomplete[0].raw_bytes_differ, Some(true));
+    }
+
+    #[test]
+    fn invalid_activation_method_reference_marks_pair_incomplete() {
+        use crate::abc::pool::qname_of;
+        use crate::abc::{ns_kind, MethodInfo, MethodBody, TraitData};
+
+        let mut abc = crate::abc::Abc::empty();
+        abc.methods.push(MethodInfo {
+            param_types: vec![],
+            return_type: 0,
+            name: 0,
+            flags: 0,
+            optional: vec![],
+            param_names: vec![],
+        });
+        let name = qname_of(&mut abc, "local", ns_kind::PACKAGE, "");
+        let bad_method = abc.methods.len();
+        abc.bodies.push(MethodBody {
+            method: 0,
+            max_stack: 1,
+            max_regs: 1,
+            init_scope_depth: 0,
+            max_scope_depth: 1,
+            code: vec![0x47],
+            exceptions: vec![],
+            traits: vec![crate::abc::Trait {
+                name,
+                attrs: 0,
+                metadata: vec![],
+                data: TraitData::Function { slot_id: 1, method: bad_method },
+            }],
+        });
+        abc.body_of = vec![Some(0)];
+        let bytes = abc.to_bytes();
+        let parsed = crate::abc::Abc::parse(&bytes).unwrap();
+        assert_eq!(parsed.bodies[0].traits[0].method(), Some(bad_method));
+
+        let swf = swf_with(vec![Tag::new(code::DO_ABC, bytes)]);
+        let parsed_incomplete = compare_incomplete(&swf, &swf);
+        assert!(!parsed_incomplete.incomplete.is_empty(), "{parsed_incomplete:#?}");
+        assert!(!parsed_incomplete.has_differences(), "{parsed_incomplete:#?}");
     }
 
     #[test]
