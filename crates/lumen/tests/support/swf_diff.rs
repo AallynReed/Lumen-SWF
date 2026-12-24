@@ -1,9 +1,71 @@
 #![allow(dead_code)]
 
+#[path = "abc_validate.rs"]
+pub mod abc_validate;
+
 use lumen::abc::{Abc, MethodBody, MethodInfo};
 use lumen::tags::code;
 use lumen::types::Rect;
 use lumen::{Compression, SaveOptions, Swf, Tag};
+
+/// Serializes an ABC fixture and rejects any byte-level defect before a DoABC tag is built.
+pub fn abc_to_bytes(abc: &Abc) -> Vec<u8> {
+    let bytes = abc.to_bytes();
+    abc_validate::assert_valid_abc_fixture(&bytes, "ABC fixture");
+    bytes
+}
+
+fn build_do_abc2_tag(flags: u32, name: &[u8], abc_bytes: &[u8]) -> Tag {
+    let mut body = flags.to_le_bytes().to_vec();
+    body.extend_from_slice(name);
+    body.push(0);
+    body.extend_from_slice(abc_bytes);
+    Tag::new(code::DO_ABC2, body)
+}
+
+/// Builds a DoABC2 tag after validating its ABC payload. Every healthy fixture tag should go
+/// through this entry so a malformed payload fails in the fixture builder, not later as a
+/// degraded comparison.
+pub fn do_abc2_tag(flags: u32, name: &[u8], abc_bytes: &[u8]) -> Tag {
+    abc_validate::assert_valid_abc_fixture(abc_bytes, "DoABC2 ABC payload");
+    build_do_abc2_tag(flags, name, abc_bytes)
+}
+
+/// Builds a healthy DoABC2 tag from an `Abc` value with a single validation pass.
+pub fn do_abc2_tag_from_abc(flags: u32, name: &[u8], abc: &Abc) -> Tag {
+    let bytes = abc.to_bytes();
+    abc_validate::assert_valid_abc_fixture(&bytes, "DoABC2 ABC payload");
+    build_do_abc2_tag(flags, name, &bytes)
+}
+
+/// Builds a DoABC2 tag whose ABC payload is intentionally corrupt; the declared defect kinds
+/// make the exemption explicit instead of silently skipping validation.
+pub fn do_abc2_tag_with_defects(
+    flags: u32,
+    name: &[u8],
+    abc_bytes: &[u8],
+    label: &str,
+    expected: &[abc_validate::AbcFixtureDefectKind],
+) -> Tag {
+    abc_validate::assert_deliberately_invalid_abc_fixture(abc_bytes, label, expected);
+    build_do_abc2_tag(flags, name, abc_bytes)
+}
+
+/// Builds a legacy DoABC tag after validating its ABC payload.
+pub fn do_abc_tag(abc_bytes: &[u8]) -> Tag {
+    abc_validate::assert_valid_abc_fixture(abc_bytes, "DoABC ABC payload");
+    Tag::new(code::DO_ABC, abc_bytes.to_vec())
+}
+
+/// Builds a legacy DoABC tag whose ABC payload is intentionally corrupt.
+pub fn do_abc_tag_with_defects(
+    abc_bytes: &[u8],
+    label: &str,
+    expected: &[abc_validate::AbcFixtureDefectKind],
+) -> Tag {
+    abc_validate::assert_deliberately_invalid_abc_fixture(abc_bytes, label, expected);
+    Tag::new(code::DO_ABC, abc_bytes.to_vec())
+}
 
 pub fn build_swf(version: u8, frame_rate: f32, min_frame_count: u16, mut tags: Vec<Tag>) -> Swf {
     // The test fixtures sometimes supply their own root END; replace it so any padding frames
@@ -60,6 +122,18 @@ pub fn export_name(id: u16, name: &str) -> Tag {
 }
 
 pub fn method(abc: &mut Abc, bytes: &[u8]) -> usize {
+    method_with_limits(abc, bytes, 4, 4)
+}
+
+/// Adds a method whose body declares explicit stack and register limits. Fixtures whose
+/// hand-written bytecode needs a deeper operand stack or more registers use this instead of
+/// leaving an illegal `MethodBody`.
+pub fn method_with_limits(
+    abc: &mut Abc,
+    bytes: &[u8],
+    max_stack: usize,
+    max_regs: usize,
+) -> usize {
     let m = abc.methods.len();
     abc.methods.push(MethodInfo {
         param_types: vec![],
@@ -72,8 +146,8 @@ pub fn method(abc: &mut Abc, bytes: &[u8]) -> usize {
     abc.body_of.push(Some(abc.bodies.len()));
     abc.bodies.push(MethodBody {
         method: m,
-        max_stack: 4,
-        max_regs: 4,
+        max_stack,
+        max_regs,
         init_scope_depth: 0,
         max_scope_depth: 2,
         code: bytes.to_vec(),
@@ -90,6 +164,16 @@ mod tests {
 
     fn root_show_frames(swf: &Swf) -> usize {
         swf.timeline.tags.iter().filter(|t| t.code == code::SHOW_FRAME).count()
+    }
+
+    #[test]
+    fn method_limits_are_explicit_and_default_to_four() {
+        let mut abc = Abc::empty();
+        let default = method(&mut abc, &[0x47]);
+        assert_eq!((abc.bodies[default].max_stack, abc.bodies[default].max_regs), (4, 4));
+        let deep = method_with_limits(&mut abc, &[0x47], 10, 9);
+        assert_eq!(abc.bodies[deep].method, deep);
+        assert_eq!((abc.bodies[deep].max_stack, abc.bodies[deep].max_regs), (10, 9));
     }
 
     #[test]

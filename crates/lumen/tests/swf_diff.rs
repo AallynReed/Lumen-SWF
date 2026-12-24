@@ -1298,3 +1298,263 @@ fn implicit_slot_shift_is_not_absorbed_by_register_normalization() {
         "the implicit-slot shift produced no hunks: {unit:#?}"
     );
 }
+
+#[cfg(test)]
+mod abc_fixture_validation_tests {
+    use super::{code, support};
+    use super::support::abc_validate::{
+        self, AbcFixtureDefectKind as Defect, assert_deliberately_invalid_abc_fixture,
+        assert_valid_abc_fixture,
+    };
+    use lumen::abc::{Abc, Exception, MethodBody, MethodInfo};
+
+    fn abc_with_body(code: &[u8], exceptions: Vec<Exception>) -> Abc {
+        let mut abc = Abc::empty();
+        abc.methods.push(MethodInfo {
+            return_type: 0,
+            param_types: vec![],
+            name: 0,
+            flags: 0,
+            optional: vec![],
+            param_names: vec![],
+        });
+        abc.body_of.push(Some(0));
+        abc.bodies.push(MethodBody {
+            max_stack: 4,
+            max_regs: 4,
+            init_scope_depth: 0,
+            max_scope_depth: 2,
+            code: code.to_vec(),
+            exceptions,
+            traits: vec![],
+            method: 0,
+        });
+        abc
+    }
+
+    fn defect_kinds(bytes: &[u8]) -> Vec<Defect> {
+        let mut out: Vec<_> = abc_validate::validate_abc_fixture(bytes)
+            .expect_err("fixture should be rejected")
+            .into_iter()
+            .map(|d| d.kind)
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    #[test]
+    fn empty_and_simple_fixtures_validate() {
+        assert_valid_abc_fixture(&Abc::empty().to_bytes(), "empty");
+        assert_valid_abc_fixture(&abc_with_body(&[0x47], vec![]).to_bytes(), "one return");
+    }
+
+    #[test]
+    fn shared_entry_helpers_accept_valid_fixtures_and_explicitly_route_defects() {
+        let valid = Abc::empty();
+        let bytes = support::abc_to_bytes(&valid);
+        assert_eq!(bytes, valid.to_bytes());
+        assert_eq!(support::do_abc2_tag(0, b"name", &bytes).code, code::DO_ABC2);
+        assert_eq!(support::do_abc_tag(&bytes).code, code::DO_ABC);
+
+        let invalid_abc = abc_with_body(&[0x2c, 40, 0x48], vec![]);
+        let invalid_bytes = invalid_abc.to_bytes();
+        let tag = support::do_abc2_tag_with_defects(
+            0,
+            b"bad",
+            &invalid_bytes,
+            "shared entry deliberate operand defect",
+            &[Defect::BytecodeOperandIndex],
+        );
+        assert_eq!(tag.code, code::DO_ABC2);
+        let tag = support::do_abc_tag_with_defects(
+            b"\xde\xad\xbe\xef",
+            "shared entry deliberate malformed payload",
+            &[Defect::Malformed],
+        );
+        assert_eq!(tag.code, code::DO_ABC);
+
+        let panicked = std::panic::catch_unwind(|| support::abc_to_bytes(&invalid_abc)).is_err();
+        assert!(panicked, "shared healthy entry must reject invalid ABC bytes");
+        let panicked =
+            std::panic::catch_unwind(|| support::do_abc2_tag(0, b"", &invalid_bytes)).is_err();
+        assert!(panicked, "shared tag entry must reject invalid ABC payloads");
+    }
+
+    #[test]
+    fn trailing_bytes_are_rejected() {
+        let mut bytes = Abc::empty().to_bytes();
+        bytes.push(0x00);
+        let kinds = defect_kinds(&bytes);
+        assert!(kinds.contains(&Defect::TrailingBytes), "{kinds:?}");
+    }
+
+    #[test]
+    fn truncated_header_and_bad_varints_are_rejected() {
+        let valid = Abc::empty().to_bytes();
+        assert_eq!(defect_kinds(&valid[..valid.len() - 1]), vec![Defect::Malformed]);
+
+        let mut bad = valid[..4].to_vec();
+        bad.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x1f]);
+        assert_eq!(defect_kinds(&bad), vec![Defect::Malformed]);
+
+        let mut overlong = valid[..4].to_vec();
+        overlong.extend_from_slice(&[0x80, 0x00]);
+        assert_eq!(defect_kinds(&overlong), vec![Defect::Malformed]);
+    }
+
+    #[test]
+    fn out_of_range_operand_indices_are_rejected() {
+        let kinds = defect_kinds(&abc_with_body(&[0x2c, 40, 0x48], vec![]).to_bytes());
+        assert_eq!(kinds, vec![Defect::BytecodeOperandIndex]);
+    }
+
+    #[test]
+    fn unknown_and_truncated_instructions_are_rejected() {
+        assert_eq!(
+            defect_kinds(&abc_with_body(&[0x47, 0x7c], vec![]).to_bytes()),
+            vec![Defect::BytecodeDecode]
+        );
+        assert_eq!(
+            defect_kinds(&abc_with_body(&[0x2d], vec![]).to_bytes()),
+            vec![Defect::BytecodeDecode]
+        );
+        assert_eq!(
+            defect_kinds(&abc_with_body(&[0x25, 0x80, 0x80, 0x04, 0x47], vec![]).to_bytes()),
+            vec![Defect::BytecodeDecode]
+        );
+    }
+
+    #[test]
+    fn branch_targets_must_be_instruction_boundaries() {
+        assert_eq!(
+            defect_kinds(&abc_with_body(&[0x11, 1, 0, 0, 0x24, 1, 0x47], vec![]).to_bytes()),
+            vec![Defect::BranchTarget]
+        );
+        assert_valid_abc_fixture(
+            &abc_with_body(&[0x11, 0, 0, 0, 0x24, 1, 0x47], vec![]).to_bytes(),
+            "boundary target",
+        );
+        assert_eq!(
+            defect_kinds(&abc_with_body(&[0x11, 100, 0, 0, 0x47], vec![]).to_bytes()),
+            vec![Defect::BranchTarget]
+        );
+    }
+
+    #[test]
+    fn exception_ranges_and_references_are_checked() {
+        let code = [0x24, 1, 0x24, 2, 0xa0, 0x48];
+        let legal = Exception { start: 0, end: 4, target: 5, type_name: 0, var_name: 0 };
+        assert_valid_abc_fixture(&abc_with_body(&code, vec![legal.clone()]).to_bytes(), "boundary exception");
+        let mid_end = Exception { end: 3, ..legal };
+        assert_eq!(
+            defect_kinds(&abc_with_body(&code, vec![mid_end]).to_bytes()),
+            vec![Defect::ExceptionRange]
+        );
+        let out_of_bounds = Exception { start: 99, end: 400, target: 300, type_name: 77, var_name: 88 };
+        assert_eq!(
+            defect_kinds(&abc_with_body(&code, vec![out_of_bounds]).to_bytes()),
+            vec![Defect::ExceptionRange, Defect::ExceptionIndex]
+        );
+    }
+
+    #[test]
+    fn register_and_scope_bounds_are_checked() {
+        assert_eq!(
+            defect_kinds(&abc_with_body(&[0x62, 4, 0x48], vec![]).to_bytes()),
+            vec![Defect::RegisterIndex]
+        );
+        assert_valid_abc_fixture(&abc_with_body(&[0xd3, 0x48], vec![]).to_bytes(), "getlocal3");
+        // getscopeobject has a u8 operand; index 2 exceeds max_scope_depth 2.
+        assert_eq!(
+            defect_kinds(&abc_with_body(&[0x65, 2, 0x48], vec![]).to_bytes()),
+            vec![Defect::ScopeIndex]
+        );
+        // getscopeobject at scope index 0 is byte-legal; getouterscope uses a u30 operand.
+        assert_valid_abc_fixture(&abc_with_body(&[0x65, 0, 0x48], vec![]).to_bytes(), "getscopeobject 0");
+        assert_valid_abc_fixture(&abc_with_body(&[0x67, 0, 0x48], vec![]).to_bytes(), "getouterscope 0");
+        // With a wide max_scope_depth, a single 0x80 byte is getscopeobject index 128 (u8),
+        // while the same bytes as a u30 would swallow the next byte and exceed the limit.
+        let wide_scope = |code: &[u8]| {
+            let mut abc = abc_with_body(code, vec![]);
+            abc.bodies[0].max_scope_depth = 200;
+            abc
+        };
+        assert_valid_abc_fixture(&wide_scope(&[0x65, 0x80, 0x47]).to_bytes(), "getscopeobject u8 128");
+        // getouterscope's u30 operand 0xac 0x02 = 300 exceeds 200; reading only the first
+        // byte as u8 would accept 172 followed by nop + returnvoid.
+        assert_eq!(
+            defect_kinds(&wide_scope(&[0x67, 0xac, 0x02, 0x47]).to_bytes()),
+            vec![Defect::ScopeIndex]
+        );
+    }
+
+    #[test]
+    fn duplicate_bodies_and_bad_method_references_are_rejected() {
+        let mut abc = Abc::empty();
+        for _ in 0..2 {
+            abc.methods.push(MethodInfo {
+                return_type: 0,
+                param_types: vec![],
+                name: 0,
+                flags: 0,
+                optional: vec![],
+                param_names: vec![],
+            });
+        }
+        abc.body_of.extend([Some(0), None]);
+        for _ in 0..2 {
+            abc.bodies.push(MethodBody {
+                method: 0,
+                max_stack: 4,
+                max_regs: 4,
+                init_scope_depth: 0,
+                max_scope_depth: 2,
+                code: vec![0x47],
+                exceptions: vec![],
+                traits: vec![],
+            });
+        }
+        assert!(defect_kinds(&abc.to_bytes()).contains(&Defect::Malformed));
+
+        let mut abc = Abc::empty();
+        abc.body_of.push(Some(0));
+        abc.bodies.push(MethodBody {
+            method: 9,
+            max_stack: 4,
+            max_regs: 4,
+            init_scope_depth: 0,
+            max_scope_depth: 2,
+            code: vec![0x47],
+            exceptions: vec![],
+            traits: vec![],
+        });
+        assert!(defect_kinds(&abc.to_bytes()).contains(&Defect::PoolIndex));
+    }
+
+    #[test]
+    fn invalid_utf8_strings_are_rejected() {
+        let bytes = Abc::empty().to_bytes();
+        assert_eq!(&bytes[4..7], &[0, 0, 0]);
+        let mut custom = bytes[..7].to_vec();
+        custom.push(2);
+        custom.push(2);
+        custom.extend_from_slice(&[0xff, 0xfe]);
+        custom.extend_from_slice(&bytes[7..]);
+        assert!(defect_kinds(&custom).contains(&Defect::Malformed));
+    }
+
+    #[test]
+    fn deliberate_invalid_helper_checks_exact_declared_kinds() {
+        let bytes = abc_with_body(&[0x2c, 40, 0x48], vec![]).to_bytes();
+        assert_deliberately_invalid_abc_fixture(&bytes, "test fixture", &[Defect::BytecodeOperandIndex]);
+        let missing = std::panic::catch_unwind(|| {
+            assert_deliberately_invalid_abc_fixture(&bytes, "test fixture", &[Defect::Malformed]);
+        });
+        assert!(missing.is_err(), "a missing expected kind must panic");
+        let clean = std::panic::catch_unwind(|| {
+            assert_deliberately_invalid_abc_fixture(&Abc::empty().to_bytes(), "test fixture", &[Defect::Malformed]);
+        });
+        assert!(clean.is_err(), "valid bytes must not pass the deliberate-invalid helper");
+    }
+}
