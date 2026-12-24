@@ -180,15 +180,16 @@ fn compare_pair<'a>(
             )
         });
     }
+    // Text decoding runs regardless of `include_hunks`, so verdict-only runs collect the
+    // same decoding warnings as full runs; only the line diff and hunk retention are skipped.
+    let old_text = lazy_text_lines(old, "old", old_swf, old_renderer, &mut report.warnings);
+    let new_text = lazy_text_lines(new, "new", new_swf, new_renderer, &mut report.warnings);
     let text_hunks = if opts.include_hunks {
-        let old_text = lazy_text_lines(old, "old", old_swf, old_renderer, &mut report.warnings);
-        let new_text = lazy_text_lines(new, "new", new_swf, new_renderer, &mut report.warnings);
         match (&old_text, &new_text) {
             (Some(a), Some(b)) if a != b => diff_lines(a, b, opts.context_lines, None),
             _ => Vec::new(),
         }
     } else {
-        // Verdict-only run: no asset text is rendered or diffed.
         Vec::new()
     };
     // Decoding happens only here: the hashes differ, the asset is an image, and both sides
@@ -310,4 +311,81 @@ fn record_added(entry: &AssetEntry<'_>, key: String, report: &mut DiffReport) {
         },
     });
     report.summary.added += 1;
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::diff::{diff_swfs, AssetChange, DiffOptions, DiffReport, TextHunk};
+    use crate::io::Writer;
+    use crate::tags::{code, Tag};
+    use crate::types::Rect;
+    use crate::{Compression, SaveOptions, Swf};
+
+    fn movie(tags: Vec<Tag>) -> Swf {
+        let mut tags = tags;
+        tags.push(Tag::new(code::END, vec![]));
+        let bytes = Swf::new(
+            10,
+            Rect { x_min: 0, x_max: 800, y_min: 0, y_max: 600 },
+            24.0,
+            1,
+            tags,
+        )
+        .save(&SaveOptions { compression: Compression::None, encrypt: false })
+        .unwrap();
+        Swf::parse(&bytes).unwrap()
+    }
+
+    fn edit_text_body(id: u16, text: &str) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u16(id);
+        Rect { x_min: 0, x_max: 200, y_min: 0, y_max: 100 }.write(&mut w);
+        w.u8(0x80);
+        w.u8(0);
+        w.string("var");
+        w.string(text);
+        w.data
+    }
+
+    fn text_hunks(report: &DiffReport) -> Vec<&[TextHunk]> {
+        report
+            .assets
+            .iter()
+            .filter_map(|asset| match &asset.change {
+                AssetChange::Modified { text_hunks, .. } if !text_hunks.is_empty() => {
+                    Some(text_hunks.as_slice())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn verdict_only_still_decodes_text_for_warnings() {
+        let old = movie(vec![Tag::new(code::DEFINE_TEXT, vec![2, 0, 0x01])]);
+        let new = movie(vec![Tag::new(code::DEFINE_TEXT, vec![2, 0, 0x02])]);
+        let full = diff_swfs(&old, &new, &DiffOptions { include_hunks: true, ..Default::default() }).unwrap();
+        let lean = diff_swfs(&old, &new, &DiffOptions { include_hunks: false, ..Default::default() }).unwrap();
+        assert!(
+            full.warnings.iter().any(|w| w.contains("old 0 DefineText: text unavailable")),
+            "{full:#?}"
+        );
+        assert!(
+            full.warnings.iter().any(|w| w.contains("new 0 DefineText: text unavailable")),
+            "{full:#?}"
+        );
+        assert_eq!(lean.warnings, full.warnings);
+        assert!(text_hunks(&lean).is_empty());
+    }
+
+    #[test]
+    fn verdict_only_drops_computed_text_hunks() {
+        let old = movie(vec![Tag::new(code::DEFINE_EDIT_TEXT, edit_text_body(2, "Old label"))]);
+        let new = movie(vec![Tag::new(code::DEFINE_EDIT_TEXT, edit_text_body(2, "New label"))]);
+        let full = diff_swfs(&old, &new, &DiffOptions { include_hunks: true, ..Default::default() }).unwrap();
+        let lean = diff_swfs(&old, &new, &DiffOptions { include_hunks: false, ..Default::default() }).unwrap();
+        assert!(!text_hunks(&full).is_empty(), "{full:#?}");
+        assert!(text_hunks(&lean).is_empty(), "{lean:#?}");
+        assert_eq!(lean.warnings, full.warnings);
+    }
 }

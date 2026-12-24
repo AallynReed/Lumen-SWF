@@ -59,6 +59,7 @@ fn def_ref_in(code: u8, dialect: Dialect) -> Option<&'static OpDef> {
     base_op_defs()[code as usize].as_ref()
 }
 
+#[cfg(test)]
 pub(in crate::diff) fn def_in(code: u8, dialect: Dialect) -> Option<OpDef> {
     def_ref_in(code, dialect).map(|d| OpDef {
         code: d.code,
@@ -97,7 +98,6 @@ impl DisasmItem {
         }
     }
 
-    #[allow(dead_code)]
     pub(in crate::diff) fn is_raw(&self) -> bool {
         matches!(self, DisasmItem::RawByte { .. })
     }
@@ -127,6 +127,7 @@ pub(in crate::diff) fn target_i64(ins: &Instruction, operand_index: usize) -> Op
 }
 
 /// Zero-allocation decoder for a single instruction at `offset` using `Dialect::default()`.
+#[cfg(test)]
 pub(in crate::diff) fn decode_instruction_at(
     code: &[u8],
     offset: usize,
@@ -166,6 +167,7 @@ pub(in crate::diff) fn decode_instruction_at_in(
             }
             Operand::OptS8 => operands.push(r.i8().ok()? as i64),
             Operand::OptS16 => operands.push(read_u30(&mut r).ok()? as u16 as i16 as i64),
+            Operand::ScopeIndex if op == 0x65 => operands.push(r.u8().ok()? as i64),
             Operand::DebugType | Operand::RegisterIndex => operands.push(r.u8().ok()? as i64),
             _ => operands.push(read_u30(&mut r).ok()? as i64),
         }
@@ -181,8 +183,7 @@ fn is_branch(op: u8) -> bool {
     matches!(op, 0x0c..=0x1a) && op != JUMP
 }
 
-/// A branch target is valid when it lands on an instruction start decoded in this pass or
-/// exactly at the end of the code.
+/// Only an instruction start is an executable destination (AVM2 §3.4).
 fn target_on_boundary(
     target: Option<i64>,
     n: i64,
@@ -190,11 +191,8 @@ fn target_on_boundary(
     found: &[Instruction],
 ) -> bool {
     let Some(t) = target else { return false };
-    if t < 0 || t > n {
+    if t < 0 || t >= n {
         return false;
-    }
-    if t == n {
-        return true;
     }
     owner
         .get(t as usize)
@@ -232,6 +230,11 @@ fn disassemble_raw_impl(code: &[u8], handlers: &[usize], dialect: Dialect) -> Ra
     let mut found: Vec<Instruction> = Vec::new();
     let mut decode_error = false;
     let mut overlap_error = false;
+    // An exception handler target at or past the end of the code cannot decode to an instruction;
+    // treat it as an undecodable body so raw and linear recovery agree on `has_failures`.
+    if handlers.iter().any(|&handler| handler >= n) {
+        decode_error = true;
+    }
     let mut addresses: VecDeque<usize> = VecDeque::from(vec![0]);
     addresses.extend(handlers.iter().copied());
     let mut switches: VecDeque<usize> = Default::default();
@@ -294,6 +297,9 @@ fn disassemble_raw_impl(code: &[u8], handlers: &[usize], dialect: Dialect) -> Ra
                         Operand::OptS8 => operands.push(r.i8().map_err(|_| ())? as i64),
                         Operand::OptS16 => {
                             operands.push(read_u30(&mut r).map_err(|_| ())? as u16 as i16 as i64);
+                        }
+                        Operand::ScopeIndex if op == 0x65 => {
+                            operands.push(r.u8().map_err(|_| ())? as i64);
                         }
                         Operand::DebugType | Operand::RegisterIndex => {
                             operands.push(r.u8().map_err(|_| ())? as i64);

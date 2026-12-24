@@ -224,7 +224,8 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
         pair: AlignedAs3,
         structure: Vec<FieldChange>,
         structure_non_semantic: usize,
-        units: Vec<(Option<UnitOwned>, Option<UnitOwned>, BodyChange)>,
+        /// Old side, new side, body change, and the name with its namespace.
+        units: Vec<(Option<UnitOwned>, Option<UnitOwned>, BodyChange, String)>,
         frame_shifts: Vec<super::FrameEventShift>,
     }
 
@@ -254,7 +255,12 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
                 take_unit(pack, pk, &uk, &mut new_code, &mut new_ast.bodies, need_code)
             });
             if a.is_some() || b.is_some() {
-                units.push((a, b, body));
+                let qualified = b_pack
+                    .and_then(|pack| pack.units.get(&uk))
+                    .or_else(|| a_pack.and_then(|pack| pack.units.get(&uk)))
+                    .map(|unit| unit.qualified.clone())
+                    .unwrap_or_default();
+                units.push((a, b, body, qualified));
             }
         }
         let (structure, structure_non_semantic) = structure_changes(a_pack, b_pack, opts);
@@ -286,7 +292,7 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
         let mut non_semantic_suppressed = 0usize;
         let mut fallback_to_pcode = 0usize;
         let mut units = Vec::new();
-        for (a, b, body) in task.units {
+        for (a, b, body, qualified) in task.units {
             let a_ref = a.as_ref().map(UnitOwned::as_unit);
             let b_ref = b.as_ref().map(UnitOwned::as_unit);
             if let Some(u) = compare_unit(
@@ -297,9 +303,10 @@ fn diff_as3(old: &Swf, new: &Swf, opts: &DiffOptions, parallel: bool, report: &m
                 &mut non_semantic_suppressed,
                 &mut fallback_to_pcode,
             ) {
-                units.push(u);
+                units.push((u, qualified));
             }
         }
+        let mut units = name_moved_units(units);
         units.sort_by(|a, b| a.name.cmp(&b.name));
         let (old_key, new_key) = task.pair.keys();
         let key = new_key.or(old_key).expect("aligned script key").display();
@@ -1137,6 +1144,28 @@ fn compare_unit(
     })
 }
 
+/// A method that only moved to another namespace (`public` to `protected`) is one removed and one
+/// added unit with the same name; the namespace is what tells them apart.
+fn name_moved_units(units: Vec<(UnitDiff, String)>) -> Vec<UnitDiff> {
+    let named = |verdict: SemanticVerdict| -> BTreeSet<String> {
+        units
+            .iter()
+            .filter(|(unit, _)| unit.verdict == verdict)
+            .map(|(unit, _)| unit.name.clone())
+            .collect()
+    };
+    let (added, removed) = (named(SemanticVerdict::Added), named(SemanticVerdict::Removed));
+    units
+        .into_iter()
+        .map(|(mut unit, qualified)| {
+            if added.contains(&unit.name) && removed.contains(&unit.name) && !qualified.is_empty() {
+                unit.name = qualified;
+            }
+            unit
+        })
+        .collect()
+}
+
 fn pack_hunks(
     structure: Vec<FieldChange>,
     units: Vec<UnitDiff>,
@@ -1634,12 +1663,19 @@ mod tests {
             auto_distinct.has_differences(),
             "same vs distinct unnamed private namespace within one method must differ: {auto_distinct:#?}"
         );
+        fn marker(text: &str) -> &str {
+            let start = text.find("PrivateNamespace(null,\"#").unwrap();
+            let end = text[start..].find(')').unwrap() + start;
+            &text[start..=end]
+        }
         let distinct_lines = body_hunk_lines(&auto_distinct);
+        let removed = distinct_lines.iter().find(|(op, t)| *op == 1 && t.contains("\"localB\""));
+        let added = distinct_lines.iter().find(|(op, t)| *op == 2 && t.contains("\"localB\""));
         assert!(
-            distinct_lines
-                .iter()
-                .any(|(op, text)| *op == 2 && text.contains("PrivateNamespace(null,\"#1\")")),
-            "{distinct_lines:?}"
+            removed
+                .zip(added)
+                .is_some_and(|((_, r), (_, a))| marker(r) != marker(a)),
+            "moving localB to a second unnamed private namespace must change its marker: {distinct_lines:?}"
         );
     }
 
@@ -1656,5 +1692,14 @@ mod tests {
                 .any(|line| line.contains("PrivateNamespace(null,\\\"385\\\")")),
             "string literal must stay verbatim: {norm:?}"
         );
+    }
+
+    #[test]
+    fn local_frame_rate_8_8_tracks_on_disk_bits_and_in_memory_edits() {
+        let old = parsed(vec![]);
+        assert_eq!(super::frame_rate_8_8(&old), 24 * 256);
+        let mut edited = old.clone();
+        edited.frame_rate = 25.0;
+        assert_eq!(super::frame_rate_8_8(&edited), 25 * 256);
     }
 }

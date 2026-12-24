@@ -19,7 +19,6 @@ fn key_part(key: u32, file: bool) -> String {
 }
 
 /// BUTTONCONDACTION `getHeader`.
-#[allow(dead_code)]
 pub(super) fn button_header(flags: u16, key: u32, file: bool) -> String {
     let bit = |n: u32| flags & (1 << (15 - n)) != 0;
     // Bit order: IdleToOverDown, OutDownToIdle, OutDownToOverDown, OverDownToOutDown,
@@ -53,7 +52,6 @@ pub(super) fn button_header(flags: u16, key: u32, file: bool) -> String {
 }
 
 /// CLIPEVENTFLAGS `getHeader`; `flags` holds the 32 flag bits from the high bit down.
-#[allow(dead_code)]
 pub(super) fn clip_header(flags: u32, key: u32, file: bool) -> String {
     let bit = |n: u32| flags & (1 << (31 - n)) != 0;
     // A record can carry several clip events/conditions at once; collect every set bit

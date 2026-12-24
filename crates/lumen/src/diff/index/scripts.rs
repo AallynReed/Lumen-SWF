@@ -68,6 +68,8 @@ pub(in crate::diff) struct MethodEntry {
     pub owner: Owner,
     pub index: usize,
     pub name: String,
+    /// `name` with the trait's namespace in front of the local name.
+    pub qualified: String,
     pub signature: String,
     pub metadata: String,
     /// The comparison form: equal exactly when only compiler position values moved.
@@ -891,7 +893,7 @@ fn has_damaged_repair_targets(code: &[RepairIns], exceptions: &[crate::abc::Exce
             && ins
                 .offsets()
                 .into_iter()
-                .any(|t| t < 0 || t > end || repair_adr2pos(code, t).is_none())
+                .any(|t| !on_instruction(t))
     });
     branch_damaged
         || exceptions.iter().any(|e| {
@@ -954,7 +956,7 @@ fn fix_repair_jumps(code: &mut Vec<RepairIns>, exceptions: &mut Vec<crate::abc::
     for (i, ins) in code.iter().enumerate() {
         if ins.is_branch() {
             for t in ins.offsets() {
-                if t > end || t < 0 || repair_adr2pos(code, t).is_none() {
+                if t >= end || t < 0 || repair_adr2pos(code, t).is_none() {
                     bad.push(i);
                     break;
                 }
@@ -1074,6 +1076,13 @@ fn repair_invalid_jumps_and_remove_traps(
             dialect,
         );
     if decode_error || disasm.items.iter().any(|item| item.is_raw()) {
+        return;
+    }
+    // The shared trap remover reads and re-encodes scope indices as U30. For a high
+    // getscopeobject byte that would consume the following opcode. Preserve the original.
+    if disasm.items.iter().filter_map(|item| item.as_instruction()).any(|ins| {
+        ins.code == 0x65 && ins.operands.first().is_some_and(|&index| index >= 128)
+    }) {
         return;
     }
     let mut code: Vec<RepairIns> = disasm
@@ -1674,13 +1683,27 @@ fn build_pack(abc: &Abc, u_state: &UniqueAbcState, stub: &PackStub, strict: bool
 }
 
 impl<'a> PackBuilder<'a> {
+    // A package, a user namespace and an explicit namespace can all share a URI.
+    // Keep their kinds in declaration keys and in names used to disambiguate moved methods.
+    fn trait_qualifier(&self, t: &Trait) -> String {
+        if let Some(abc::Multiname::QName { ns, .. }) = self.abc.constants.multinames.get(t.name) {
+            if matches!(
+                crate::diff::names::ns_kind_of(self.abc, t.name),
+                ns_kind::NAMESPACE | ns_kind::EXPLICIT
+            ) {
+                return self.names.ns(*ns).to_owned();
+            }
+        }
+        ns_qualifier(self.abc, self.names, t.name)
+    }
+
     fn class_prefix(&mut self, t: &Trait) -> String {
         self.nested_class_prefix("", false, t)
     }
 
     fn nested_class_prefix(&mut self, parent_prefix: &str, is_static: bool, t: &Trait) -> String {
         let local = trait_name(self.abc, t);
-        let qualifier = ns_qualifier(self.abc, self.names, t.name);
+        let qualifier = self.trait_qualifier(t);
         let scope = if is_static { "static " } else { "" };
         let base = if qualifier.is_empty() {
             format!("{parent_prefix}{scope}{local}")
@@ -1715,6 +1738,7 @@ impl<'a> PackBuilder<'a> {
             MethodEntry {
                 owner,
                 index,
+                qualified: name.clone(),
                 name,
                 signature,
                 metadata: meta.raw,
@@ -1740,7 +1764,7 @@ impl<'a> PackBuilder<'a> {
             TraitData::Setter { .. } => "set ",
             _ => "",
         };
-        let ns_qual = ns_qualifier(self.abc, self.names, t.name);
+        let ns_qual = self.trait_qualifier(t);
         let class_owner = class.map(|(ci, _)| (ci, is_static));
         let mut signature = trait_signature(
             self.abc,
@@ -1845,7 +1869,9 @@ impl<'a> PackBuilder<'a> {
                 }
             }
             let collides = counts.get(&pm.base_name).copied().unwrap_or(0) > 1;
-            let base_disp = if collides && !pm.ns_qual.is_empty() {
+            let qualified = if pm.ns_qual.is_empty() {
+                pm.base_name.clone()
+            } else {
                 let local = trait_name(self.abc, pm.t);
                 let scope = if pm.is_static { "static " } else { "" };
                 let accessor = match pm.t.data {
@@ -1854,9 +1880,8 @@ impl<'a> PackBuilder<'a> {
                     _ => "",
                 };
                 format!("{prefix}{scope}{accessor}{}::{local}", pm.ns_qual)
-            } else {
-                pm.base_name
             };
+            let base_disp = if collides { qualified.clone() } else { pm.base_name };
             let dup_disp = used_display.entry(base_disp.clone()).or_insert(0);
             let display = if *dup_disp == 0 {
                 base_disp
@@ -1870,7 +1895,10 @@ impl<'a> PackBuilder<'a> {
                 ordinal: pm.ordinal,
                 is_static: pm.is_static,
             });
-            self.method(key, display, owner, pm.method_idx, signature, meta);
+            self.method(key.clone(), display, owner, pm.method_idx, signature, meta);
+            if let Some(entry) = self.entry.units.get_mut(&key) {
+                entry.qualified = qualified;
+            }
         }
     }
 

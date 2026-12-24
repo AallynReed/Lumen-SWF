@@ -2,7 +2,6 @@ use std::borrow::Cow;
 
 use std::collections::HashMap;
 
-use crate::diff::names::NameCache;
 use crate::abc::opcodes::{Instruction, Operand};
 use super::raw::{target_i64, DisasmItem, Disassembly};
 use crate::abc::{method_flags, Abc, MethodBody};
@@ -13,6 +12,7 @@ use super::{string_ref, AbcFastPools, MethodIds, CANON_NAN32, CANON_NAN64};
 
 #[derive(Default)]
 struct Labels {
+    end: usize,
     aliases: Vec<(usize, u64)>,
     offsets: Vec<usize>,
 }
@@ -29,7 +29,7 @@ impl Labels {
             })
             .chain(body.exceptions.iter().flat_map(|e| {
                 [
-                    boundary(items, end, e.start),
+                    e.start,
                     boundary(items, end, e.end),
                     e.target,
                 ]
@@ -45,7 +45,7 @@ impl Labels {
             .filter(|item| is_displayed(item, false))
             .map(DisasmItem::offset)
             .collect();
-        let mut labels = Self::default();
+        let mut labels = Self { end, ..Self::default() };
         for addr in targets {
             if addr != end
                 && items
@@ -79,11 +79,19 @@ impl Labels {
         }
     }
 
+    fn instruction_target(&self, offset: usize, strict: bool) -> Target {
+        if !strict && offset >= self.end {
+            Target::Invalid(offset as u64)
+        } else {
+            self.target(offset, strict)
+        }
+    }
+
     fn signed_target(&self, offset: i64, strict: bool) -> Target {
         if offset < 0 {
             Target::Negative(offset.unsigned_abs())
         } else if let Ok(offset) = usize::try_from(offset) {
-            self.target(offset, strict)
+            self.instruction_target(offset, strict)
         } else {
             Target::Invalid(offset as u64)
         }
@@ -175,7 +183,7 @@ pub(super) fn canonical_opcode(code: u8) -> u8 {
 struct Normalize<'a> {
     abc: &'a Abc,
     pools: &'a AbcFastPools,
-    names: &'a NameCache,
+    names: &'a super::AbcNames,
     body: &'a MethodBody,
     strict: bool,
     labels: Labels,
@@ -472,10 +480,14 @@ fn visit_body<'a>(
             body.max_regs as u64
         ));
     }
-    emit!(CanonEvent::Scope(
-        body.init_scope_depth as u64,
-        body.max_scope_depth as u64
-    ));
+    // Scope depth is layout metadata, not observable bytecode semantics; only strict/raw
+    // p-code keeps it visible so Auto/As fold scope-depth-only noise.
+    if strict {
+        emit!(CanonEvent::Scope(
+            body.init_scope_depth as u64,
+            body.max_scope_depth as u64
+        ));
+    }
     if disasm.has_failures {
         emit!(CanonEvent::DecodeFailure);
     }
@@ -523,7 +535,7 @@ fn visit_body<'a>(
 
 /// Emit the `catch` events of one body's exception table and return how many were emitted.
 /// `legacy` SWFs (`<= 46.15`) carry a string pool index where newer ones carry a multiname;
-/// the span endpoints snap to the nearest displayed instruction unless `strict`.
+/// only the range end tolerates an interior byte offset in semantic mode.
 fn emit_exceptions<'a>(
     abc: &'a Abc,
     pools: &'a AbcFastPools,
@@ -559,9 +571,9 @@ fn emit_exceptions<'a>(
         emit(CanonEvent::Catch {
             kind,
             name: name(e.var_name),
-            from: labels.target(span(e.start), strict),
+            from: labels.instruction_target(e.start, strict),
             to: labels.target(span(e.end), strict),
-            handler: labels.target(e.target, strict),
+            handler: labels.instruction_target(e.target, strict),
         });
         count += 1;
     }

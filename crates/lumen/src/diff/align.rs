@@ -8,6 +8,12 @@ use super::hungarian::{HUNGARIAN_MAX_NODES, max_weight_matching};
 /// Similarity reported for a rename locked by exact canonical pack bytes.
 const EXACT_MATCH_BPS: u16 = 10_000;
 
+#[cfg(test)]
+thread_local! {
+    // Read on the calling worker, so concurrent comparisons cannot overwrite the observation.
+    static SCORING_BRANCH: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
+}
+
 #[derive(Default)]
 pub(super) struct ScriptFingerprint {
     pub opcodes: FxHashMap<u16, usize>,
@@ -231,7 +237,10 @@ fn pair_renames<'a, K: Ord + Sync>(
         }
         row
     };
-    let parallel_rows = parallel && old_list.len() * new_list.len() >= 64;
+    let cells = old_list.len().saturating_mul(new_list.len());
+    let parallel_rows = parallel && cells >= 64;
+    #[cfg(test)]
+    SCORING_BRANCH.set(Some((cells, parallel_rows)));
     let mut candidates: Vec<Candidate> = if parallel_rows {
         old_list
             .par_iter()
@@ -696,5 +705,68 @@ mod tests {
         assert_eq!(boundary_a.similarity(&boundary_b, 3000), Some(3999));
         assert_eq!(boundary_a.similarity(&boundary_b, 3999), Some(3999));
         assert_eq!(boundary_a.similarity(&boundary_b, 4000), None);
+    }
+
+    #[test]
+    fn parallel_candidate_boundary_after_exact_locks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        for (rows, cols, parallel) in [(9, 7, false), (8, 8, true)] {
+            // The final pair is unique. The remaining tied fingerprints exercise fuzzy scoring.
+            let left: Vec<u32> = (0..=rows).collect();
+            let right: Vec<u32> = (100..=100 + cols).collect();
+            fn fingerprints(keys: &[u32]) -> BTreeMap<&u32, ScriptFingerprint> {
+                keys.iter()
+                    .map(|k| {
+                        let exact: &[u8] = if Some(k) == keys.last() { b"lock" } else { b"" };
+                        (k, fingerprint(&[4], exact))
+                    })
+                    .collect()
+            }
+            let old = fingerprints(&left);
+            let new = fingerprints(&right);
+            for (x, y, reverse) in [(&old, &new, false), (&new, &old, true)] {
+                let serial = pair_renames(x, y, 7500, &|_, _| true, false);
+                let calls = AtomicUsize::new(0);
+                let pooled = pool.install(|| {
+                    SCORING_BRANCH.set(None);
+                    let pairs = pair_renames(
+                        x,
+                        y,
+                        7500,
+                        &|_, _| {
+                            assert!(pool.current_thread_index().is_some());
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            true
+                        },
+                        true,
+                    );
+                    assert_eq!(
+                        SCORING_BRANCH.get(),
+                        Some(((rows * cols) as usize, parallel))
+                    );
+                    pairs
+                });
+                assert_eq!(calls.load(Ordering::Relaxed), 1 + (rows * cols) as usize);
+                assert_eq!(pooled, serial);
+                let expected = std::iter::once((rows, 100 + cols))
+                    .chain((0..rows.min(cols)).map(|i| (i, 100 + i)))
+                    .map(|(a, b)| {
+                        if reverse {
+                            (b, a, 10_000)
+                        } else {
+                            (a, b, 10_000)
+                        }
+                    });
+                assert!(pooled
+                    .iter()
+                    .map(|&(a, b, score)| (*a, *b, score))
+                    .eq(expected));
+            }
+        }
     }
 }

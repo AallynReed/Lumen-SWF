@@ -263,7 +263,7 @@ impl<'a> Converter<'a> {
 
     fn convert_image_media(&mut self, id: u16, tag: &Tag, w: &mut XmlWriter) {
         let jt = self.swf.timeline.tags.iter().find(|t| t.code == JPEG_TABLES).map(|t| &t.body[..]);
-        let Ok(bmp) = Bitmap::read(tag, jt) else { return };
+        let Ok(bmp) = Bitmap::read_with_swf(tag, jt, Some(self.swf)) else { return };
         let Ok((format, bytes)) = bmp.encode(false) else { return };
         let Ok(img) = bmp.pixels() else { return };
         let smoothing = self.bitmap_smoothing(id);

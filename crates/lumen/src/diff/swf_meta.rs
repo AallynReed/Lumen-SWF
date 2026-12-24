@@ -49,7 +49,8 @@ mod tests {
         Trait, TraitData,
     };
     use crate::diff::{
-        diff_swfs, AbcMetaChange, BindingChange, BindingKind, DiffKind, DiffOptions,
+        diff_swfs, write_unified, AbcMetaChange, BindingChange, BindingKind, DiffKind, DiffOptions,
+        RenderOptions,
     };
     use crate::tags::{code, Tag};
     use crate::types::Rect;
@@ -276,6 +277,11 @@ mod tests {
         // Normalized CRLF -> LF in Metadata means no metadata diff.
         assert!(!report.swf.iter().any(|f| f.field == "metadata"));
         assert_eq!(report.summary.modified, 3);
+
+        let mut text = Vec::new();
+        write_unified(&report, &mut text, &RenderOptions::default()).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("[swf]"), "{text}");
     }
 
     #[test]
