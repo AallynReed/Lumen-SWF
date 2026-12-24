@@ -237,10 +237,17 @@ pub struct Script {
 
 #[derive(Debug, Clone)]
 pub struct Exception {
+    /// `from`: start byte offset of the protected range (AVM2 §4.12 p34).
     pub start: usize,
+    /// `to`: end boundary of the protected range (may equal `code_length`).
     pub end: usize,
+    /// Handler entry byte offset to resume execution at (AVM2 §3.3.6 p16, §4.12 p34).
     pub target: usize,
+    /// Multiname pool index of the caught type; `0` means any (`*`). AVM2 Overview p34 says string
+    /// pool, but Mozilla's Tamarin community errata item 5 and Tamarin/JPEXS use the multiname pool.
     pub type_name: usize,
+    /// Multiname pool index of the catch variable name (`0` = unnamed). Serialized only when
+    /// `(major, minor) > (46, 15)`, matching the parser and serializer.
     pub var_name: usize,
 }
 

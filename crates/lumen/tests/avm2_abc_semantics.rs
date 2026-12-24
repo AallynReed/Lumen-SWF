@@ -1,7 +1,8 @@
 use lumen::abc::decomp::{entry_source, index_for, SwfContext};
-use lumen::abc::pool::{qname_of, str_id};
+use lumen::abc::pcode::method_pcode;
+use lumen::abc::pool::{ns, qname, qname_of, str_id};
 use lumen::abc::scripts::entries;
-use lumen::abc::{method_flags, ns_kind, Abc, MethodBody, MethodInfo, Script, Trait, TraitData, ValueKind};
+use lumen::abc::{method_flags, ns_kind, Abc, Exception, MethodBody, MethodInfo, Multiname, Script, Trait, TraitData, ValueKind};
 
 fn method(param_count: usize) -> MethodInfo {
     MethodInfo {
@@ -222,4 +223,63 @@ fn excess_optional_does_not_underflow_param_rendering() {
         source.contains("param1:*, param2:* = \"one\", param3:* = \"two\""),
         "unexpected source:\n{source}"
     );
+}
+
+#[test]
+fn exception_type_and_var_multinames_roundtrip() {
+    let mut abc = Abc::empty();
+    abc.minor = 16;
+    abc.major = 46;
+    let pkg = ns(&mut abc, ns_kind::PACKAGE, "pkg");
+    // Add distinct padding multinames first so type_mn and var_mn exceed strings.len(),
+    // while their local-name string indexes stay small and distinct from the multiname indexes.
+    let pad_name = str_id(&mut abc, "padding");
+    for _ in 0..12 {
+        abc.constants.multinames.push(Multiname::QName {
+            attr: false,
+            ns: pkg,
+            name: pad_name,
+        });
+    }
+    let type_mn = qname_of(&mut abc, "Error", ns_kind::PACKAGE, "");
+    let var_mn = qname(&mut abc, pkg, "errorVar");
+    assert!(
+        type_mn > abc.constants.strings.len(),
+        "type_mn={type_mn}, strings={}",
+        abc.constants.strings.len()
+    );
+    assert!(
+        var_mn > abc.constants.strings.len(),
+        "var_mn={var_mn}, strings={}",
+        abc.constants.strings.len()
+    );
+
+    abc.methods.push(method(0));
+    let mut b = body(0, vec![0x47]);
+    b.exceptions.push(Exception {
+        start: 0,
+        end: 1,
+        target: 0,
+        type_name: type_mn,
+        var_name: var_mn,
+    });
+    abc.bodies.push(b);
+    abc.body_of.push(Some(0));
+
+    let bytes = abc.to_bytes();
+    let parsed = Abc::parse(&bytes).expect("46.16 parse");
+    assert_eq!(parsed.bodies[0].exceptions[0].type_name, type_mn);
+    assert_eq!(parsed.bodies[0].exceptions[0].var_name, var_mn);
+    assert_eq!(parsed.to_bytes(), bytes);
+
+    let text = method_pcode(&parsed, 0);
+    assert!(text.contains("type QName(PackageNamespace(\"\"),\"Error\") name QName(PackageNamespace(\"pkg\"),\"errorVar\")"), "unexpected pcode:\n{text}");
+
+    let mut old = parsed.clone();
+    old.minor = 15;
+    let old_bytes = old.to_bytes();
+    let old_parsed = Abc::parse(&old_bytes).expect("46.15 parse");
+    assert_eq!(old_parsed.bodies[0].exceptions[0].type_name, type_mn);
+    assert_eq!(old_parsed.bodies[0].exceptions[0].var_name, 0);
+    assert_eq!(old_parsed.to_bytes(), old_bytes);
 }
