@@ -137,13 +137,22 @@ pub struct Bitmap {
 
 impl Bitmap {
     pub fn read(tag: &Tag, jpeg_tables: Option<&[u8]>) -> Result<Bitmap> {
+        Self::read_with_swf(tag, jpeg_tables, None)
+    }
+
+    pub(crate) fn read_with_swf(tag: &Tag, jpeg_tables: Option<&[u8]>, swf: Option<&crate::Swf>) -> Result<Bitmap> {
         if tag.code == IGGY_EXTERNAL_IMAGE {
             let e = crate::iggy::texture::External::read(&tag.body)?;
             let id = tag.character_id().unwrap_or(0);
             if !e.replacement.is_empty() {
                 return Ok(Bitmap { id, original: Some(encoded(&e.replacement)), alpha: None, lossless: None });
             }
-            return Ok(Bitmap { id, original: None, alpha: None, lossless: Some(e.image()) });
+            // An isolated movie with a missing sidecar must not borrow another movie's texture.
+            let pixels = match swf.filter(|s| s.has_iggy_companions()) {
+                Some(s) => e.image_with_companion(s.iggy_companion(&String::from_utf8_lossy(&e.file_name))),
+                None => e.image(),
+            };
+            return Ok(Bitmap { id, original: None, alpha: None, lossless: Some(pixels) });
         }
         let mut r = Reader::new(&tag.body);
         let id = r.u16()?;

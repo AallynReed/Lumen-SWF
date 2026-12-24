@@ -530,7 +530,7 @@ fn mxmlc_options(args: &[String]) -> Result<(lumen::asc::flex2::ApplicationOptio
 
 fn open(path: &PathBuf) -> Result<Swf> {
     let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    Ok(Swf::parse(&data)?)
+    Ok(lumen::bundle::open_swf(path, &data)?)
 }
 
 fn abcs(swf: &Swf) -> Vec<(Vec<usize>, lumen::abc::Abc)> {

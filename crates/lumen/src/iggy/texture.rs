@@ -409,11 +409,14 @@ impl External {
 
     /// The pixels from the registered companion file, or a red placeholder.
     pub fn image(&self) -> RgbaImage {
-        let name = String::from_utf8_lossy(&self.file_name).to_ascii_lowercase();
-        let texture = COMPANIONS.lock().unwrap().iter().rev().find(|c| c.0 == name).map(|c| c.1.clone());
+        let texture = lookup_companion(&String::from_utf8_lossy(&self.file_name));
+        self.image_with_companion(texture.as_deref().map(Vec::as_slice))
+    }
+
+    pub(crate) fn image_with_companion(&self, texture: Option<&[u8]>) -> RgbaImage {
         let (ty, offset, format, w, h) = self.resource;
         if let Some(t) = texture.filter(|_| ty == 8 && offset != u32::MAX) {
-            if let Ok(img) = external_image(&t, (offset, format, w, h), (self.width, self.height), self.scale) {
+            if let Ok(img) = external_image(t, (offset, format, w, h), (self.width, self.height), self.scale) {
                 return img;
             }
         }

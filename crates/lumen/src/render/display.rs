@@ -372,7 +372,7 @@ impl Bitmaps for Renderer<'_> {
             return b.clone();
         }
         let v = self.chars.get(&id).and_then(|t| {
-            let bmp = Bitmap::read(t, self.jpeg_tables).ok()?;
+            let bmp = Bitmap::read_with_swf(t, self.jpeg_tables, Some(self.swf)).ok()?;
             let px = bmp.pixels().ok()?;
             let (fmt, data) = bmp.encode(false).ok()?;
             Some((format!("data:{};base64,{}", fmt.mime(), base64(&data)), px.width(), px.height()))

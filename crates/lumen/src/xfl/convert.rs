@@ -223,7 +223,7 @@ impl<'a> Converter<'a> {
             return None;
         }
         let jt = self.swf.timeline.tags.iter().find(|t| t.code == JPEG_TABLES).map(|t| &t.body[..]);
-        let bmp = crate::export::image::Bitmap::read(tag, jt).ok()?;
+        let bmp = crate::export::image::Bitmap::read_with_swf(tag, jt, Some(self.swf)).ok()?;
         Some(match bmp.native_format() {
             crate::export::image::Format::Jpeg => ".jpg",
             crate::export::image::Format::Gif => ".gif",
@@ -2123,7 +2123,7 @@ impl<'a> Converter<'a> {
             }
             c if crate::export::image::is_image(c) => {
                 let jt = self.swf.timeline.tags.iter().find(|t| t.code == JPEG_TABLES).map(|t| &t.body[..]);
-                let img = crate::export::image::Bitmap::read(tag, jt).ok()?.pixels().ok()?;
+                let img = crate::export::image::Bitmap::read_with_swf(tag, jt, Some(self.swf)).ok()?.pixels().ok()?;
                 crate::types::Rect { x_min: 0, x_max: img.width() as i32 * 20, y_min: 0, y_max: img.height() as i32 * 20 }
             }
             DEFINE_BUTTON | DEFINE_BUTTON2 => {

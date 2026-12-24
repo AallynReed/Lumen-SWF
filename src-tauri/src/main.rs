@@ -202,9 +202,9 @@ fn load(docs: &Docs, path: PathBuf) -> Res<Vec<Opened>> {
     let b = lumen::bundle::open(&path, &data).map_err(|e| err(&e))?;
     let writable = !b.read_only();
     let mut out = Vec::new();
-    for (key, bytes) in b.entries {
-        match Swf::parse(&bytes) {
-            Ok(swf) => out.push(add(docs, path.clone(), Some((key, writable)), swf)),
+    for (key, _) in &b.entries {
+        match b.swf(key) {
+            Ok(swf) => out.push(add(docs, path.clone(), Some((key.clone(), writable)), swf)),
             Err(e) => return Err(format!("{}/{key}: {e}", path.display())),
         }
     }

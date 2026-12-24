@@ -370,32 +370,13 @@ pub(super) fn compare_images(
     })
 }
 
-/// A companion filename is only accepted as a single normal component, never a path.
-#[cfg(test)]
-fn is_plain_file_name(name: &str) -> bool {
-    let mut parts = Path::new(name).components();
-    matches!(parts.next(), Some(std::path::Component::Normal(_))) && parts.next().is_none()
-}
-
 /// Converts an Iggy file to its SWF and binds the sidecar `.raw.iggytex` directly to it.
-/// Unlike `bundle::open`, the companion is never registered in the process-global table; a
-/// missing, unreadable or unsafe sidecar name marks the SWF isolated so diff and later
-/// visual export cannot fall back to an unrelated global texture.
+/// The companion is never registered in the process-global table; a missing, unreadable or
+/// unsafe sidecar name marks the SWF isolated so diff and later visual export cannot fall
+/// back to an unrelated global texture.
 #[cfg(test)]
 pub(super) fn open_iggy_swf(path: &Path, data: &[u8]) -> Result<Swf> {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-    let file = crate::iggy::file::IggyFile::read(data, name.as_deref())?;
-    let mut swf = crate::iggy::to_swf::to_swf(&file)?;
-    let companion_name = &file.swf.texture_resource_name;
-    if is_plain_file_name(companion_name) {
-        let companion = path.with_file_name(companion_name);
-        if let Ok(t) = std::fs::read(&companion) {
-            swf.attach_iggy_companion(companion_name, t);
-            return Ok(swf);
-        }
-    }
-    swf.isolate_iggy_companions();
-    Ok(swf)
+    crate::bundle::open_swf(path, data)
 }
 
 #[cfg(test)]
@@ -894,9 +875,18 @@ mod tests {
 
     #[test]
     fn companion_filename_helper_rejects_paths() {
-        assert!(super::is_plain_file_name("movie.raw.iggytex"));
-        for bad in ["", ".", "..", "../escape.raw.iggytex", "sub/escape.raw.iggytex", "/abs.raw.iggytex"] {
-            assert!(!super::is_plain_file_name(bad), "{bad:?} must be rejected");
+        assert!(crate::bundle::is_plain_file_name("movie.raw.iggytex"));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape.raw.iggytex",
+            "sub/escape.raw.iggytex",
+            "sub\\escape.raw.iggytex",
+            "/abs.raw.iggytex",
+            "movie.raw.iggytex\0",
+        ] {
+            assert!(!crate::bundle::is_plain_file_name(bad), "{bad:?} must be rejected");
         }
     }
 

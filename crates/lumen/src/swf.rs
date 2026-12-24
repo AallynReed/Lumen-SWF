@@ -122,7 +122,6 @@ impl Swf {
 
     /// Marks this SWF as authoritatively resolved for Iggy companions even when no
     /// sidecar was found, so comparisons never fall back to the process-global table.
-    #[cfg(test)]
     pub(crate) fn isolate_iggy_companions(&mut self) {
         self.iggy_companions_isolated = true;
     }

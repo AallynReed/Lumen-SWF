@@ -360,7 +360,7 @@ impl<'a> Exporter<'a> {
     fn embed_file(&self, id: u16, tag: &Tag) -> String {
         let ext = match tag.code {
             DEFINE_BINARY_DATA => ".bin".to_string(),
-            c if image::is_image(c) => image::Bitmap::read(tag, self.jpeg_tables).map(|b| format!(".{}", b.native_format().ext())).unwrap_or_default(),
+            c if image::is_image(c) => image::Bitmap::read_with_swf(tag, self.jpeg_tables, Some(self.swf)).map(|b| format!(".{}", b.native_format().ext())).unwrap_or_default(),
             DEFINE_SOUND if tag.body.get(2).is_some_and(|f| f >> 4 == sound::format::MP3) => ".mp3".into(),
             DEFINE_FONT | DEFINE_FONT2 | DEFINE_FONT3 => ".ttf".into(),
             DEFINE_FONT4 => ".cff".into(),
@@ -486,7 +486,7 @@ impl<'a> Exporter<'a> {
             }
             let data = match tag.code {
                 DEFINE_BINARY_DATA => Some(tag.body.get(6..).unwrap_or(&[]).to_vec()),
-                c if image::is_image(c) => image::Bitmap::read(tag, self.jpeg_tables).ok().and_then(|b| b.encode(false).ok()).map(|e| e.1),
+                c if image::is_image(c) => image::Bitmap::read_with_swf(tag, self.jpeg_tables, Some(self.swf)).ok().and_then(|b| b.encode(false).ok()).map(|e| e.1),
                 DEFINE_FONT4 => font::font4_data(tag).ok().map(<[u8]>::to_vec),
                 _ => None,
             };
@@ -830,7 +830,7 @@ impl<'a> Exporter<'a> {
         let one = |ext: &str, mime: &'static str, data: Vec<u8>| Ok(vec![File { name: self.file_name(tag, path, ext), mime, data }]);
         match kind {
             Kind::Images => {
-                let bmp = image::Bitmap::read(tag, self.jpeg_tables)?;
+                let bmp = image::Bitmap::read_with_swf(tag, self.jpeg_tables, Some(self.swf))?;
                 let (fmt, data) = bmp.encode(opts.png_only)?;
                 one(fmt.ext(), fmt.mime(), data)
             }
@@ -944,7 +944,7 @@ impl<'a> Exporter<'a> {
         let id = tag.character_id().unwrap_or(0);
         Ok(Some(match Kind::of(tag.code) {
             Some(Kind::Images) => {
-                let bmp = image::Bitmap::read(tag, self.jpeg_tables)?;
+                let bmp = image::Bitmap::read_with_swf(tag, self.jpeg_tables, Some(self.swf))?;
                 let native = bmp.native_format();
                 let (fmt, data) = bmp.encode(native == image::Format::Jxr)?;
                 let mut pv = p("image", fmt.mime(), data, None);
