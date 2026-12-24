@@ -13,15 +13,27 @@ use lumen::tags::code;
 use lumen::types::Rect;
 use lumen::{Compression, SaveOptions, Swf, Tag};
 use support::{binary, export_name};
+use support::abc_validate::AbcFixtureDefectKind as Defect;
 
 fn swf(version: u8, tags: Vec<Tag>) -> Swf {
     support::build_swf(version, 24.0, 1, tags)
 }
 
 fn sprite(id: u16, children: Vec<Tag>) -> Tag {
+    // A sprite control stream is a complete timeline: its frame-count header must match
+    // its ShowFrame tags and the stream terminates with exactly one End tag.
+    let frame_count = children
+        .iter()
+        .filter(|tag| tag.code == code::SHOW_FRAME)
+        .count() as u16;
+    let mut stream: Vec<Tag> = children
+        .into_iter()
+        .filter(|tag| tag.code != code::END)
+        .collect();
+    stream.push(Tag::new(code::END, vec![]));
     let mut body = id.to_le_bytes().to_vec();
-    body.extend(1u16.to_le_bytes()); // frame count
-    body.extend(tag_stream(&children));
+    body.extend(frame_count.to_le_bytes());
+    body.extend(tag_stream(&stream));
     Tag::new(code::DEFINE_SPRITE, body)
 }
 
@@ -79,10 +91,15 @@ fn image_placement_reads_character_matrix_and_clip_actions_after_class_name() {
             if placement_code == code::PLACE_OBJECT4 {
                 body.extend(amf3_str("metadata"));
             }
-            swf(10, vec![binary(character, b"image"), Tag::new(placement_code, body)])
+            // PlaceObject4 is only valid in SWF 19 and later; PlaceObject3 needs SWF 8.
+            let version = if placement_code == code::PLACE_OBJECT4 { 19 } else { 10 };
+            swf(version, vec![binary(character, b"image"), Tag::new(placement_code, body)])
         };
         let old = make(0x1234, [0x07, 0]); // Stop, End
         let new = make(0x4567, [0x07, 0]); // same clip actions; character id shifted
+        let expected_version = if placement_code == code::PLACE_OBJECT4 { 19 } else { 10 };
+        assert_eq!(old.header.version, expected_version);
+        assert_eq!(new.header.version, expected_version);
         let opts = assets_only(&[DiffKind::Export(Kind::Frames)]);
         for (a, b) in [(&old, &new), (&new, &old)] {
             let report = diff_swfs(a, b, &opts).unwrap();
@@ -214,12 +231,16 @@ fn assets_only(kinds: &[DiffKind]) -> DiffOptions {
     }
 }
 
+/// A DoABC2 tag carrying an intentionally corrupt ABC payload. The deliberate defect is
+/// declared so the shared validation entry does not silently skip these fixtures.
 fn corrupt_abc(payload: &[u8], name: &str) -> Tag {
-    let mut body = vec![0; 4];
-    body.extend_from_slice(name.as_bytes());
-    body.push(0);
-    body.extend_from_slice(payload);
-    Tag::new(code::DO_ABC2, body)
+    support::do_abc2_tag_with_defects(
+        0,
+        name.as_bytes(),
+        payload,
+        "corrupt ABC asset fixture",
+        &[Defect::Malformed],
+    )
 }
 
 #[test]
@@ -374,23 +395,132 @@ fn font_info2_metadata_always_uses_wide_character_codes() {
 
 #[test]
 fn button_v1_filter_and_blend_bits_are_not_read_as_optional_fields() {
-    let button = |id: u16, child: u16, depth: u16| {
+    let button = |id: u16, child: u16, depth: u16, flags: u8, tail: &[u8]| {
         let [id_lo, id_hi] = id.to_le_bytes();
         let [child_lo, child_hi] = child.to_le_bytes();
         let [depth_lo, depth_hi] = depth.to_le_bytes();
-        let body = vec![id_lo, id_hi, 0x31, child_lo, child_hi, depth_lo, depth_hi, 0, 0, 0x32, 0];
+        let mut body = vec![
+            id_lo, id_hi, flags, child_lo, child_hi, depth_lo, depth_hi, 0, // identity MATRIX
+            0, // end of button records
+        ];
+        body.extend_from_slice(tail);
         Tag::new(code::DEFINE_BUTTON, body)
     };
-    let old = swf(10, vec![lossless_bitmap(1), bitmap_shape(2, 1), button(3, 2, 1), export_name(3, "button")]);
-    let new = swf(10, vec![lossless_bitmap(1), bitmap_shape(12, 1), button(13, 12, 1), export_name(13, "button")]);
-    let report = diff_swfs(&old, &new, &assets_only(&[DiffKind::Export(Kind::Buttons)])).unwrap();
-    assert!(matches!(asset(&report, "button").map(|a| &a.change), Some(AssetChange::IdShifted { old_id: 3, new_id: 13, .. })), "v1 reserved bits must not hide its child ID: {report:#?}");
-    let modified = swf(10, vec![lossless_bitmap(1), bitmap_shape(2, 1), button(3, 2, 2), export_name(3, "button")]);
-    let report = diff_swfs(&old, &modified, &assets_only(&[DiffKind::Export(Kind::Buttons)])).unwrap();
+    let opts = assets_only(&[DiffKind::Export(Kind::Buttons)]);
+
+    // Legal DefineButton v1: all four reserved record bits are zero (StateUp is bit 0), and
+    // the trailing bytes are a valid ActionList (Stop, End).
+    let legal_tail = [0x07, 0x00];
+    let old = swf(
+        10,
+        vec![
+            lossless_bitmap(1),
+            bitmap_shape(2, 1),
+            button(3, 2, 1, 0x01, &legal_tail),
+            export_name(3, "button"),
+        ],
+    );
+    let new = swf(
+        10,
+        vec![
+            lossless_bitmap(1),
+            bitmap_shape(12, 1),
+            button(13, 12, 1, 0x01, &legal_tail),
+            export_name(13, "button"),
+        ],
+    );
+    let report = diff_swfs(&old, &new, &opts).unwrap();
+    assert!(report.warnings.is_empty(), "{report:#?}");
+    assert!(
+        matches!(
+            asset(&report, "button").map(|a| &a.change),
+            Some(AssetChange::IdShifted { old_id: 3, new_id: 13, .. })
+        ),
+        "a legal v1 record must expose its child ID: {report:#?}"
+    );
+    // Changing only the trailing ActionList keeps the display records identical.
+    let action_edit = swf(
+        10,
+        vec![
+            lossless_bitmap(1),
+            bitmap_shape(2, 1),
+            button(3, 2, 1, 0x01, &[0x06, 0x00]), // Play, End
+            export_name(3, "button"),
+        ],
+    );
+    let action_report = diff_swfs(&old, &action_edit, &opts).unwrap();
+    assert!(
+        !action_report.has_differences(),
+        "legal trailing actions are outside the button display hash: {action_report:#?}"
+    );
+    let modified = swf(
+        10,
+        vec![
+            lossless_bitmap(1),
+            bitmap_shape(2, 1),
+            button(3, 2, 2, 0x01, &legal_tail),
+            export_name(3, "button"),
+        ],
+    );
+    let report = diff_swfs(&old, &modified, &opts).unwrap();
     let AssetChange::Modified { new_bytes, details, .. } = &asset(&report, "button").unwrap().change else {
         panic!("changing button depth is a real change: {report:#?}")
     };
     assert_eq!(*new_bytes, 9, "only the display records are compared");
+    assert!(details.is_empty());
+
+    // Deliberately corrupt v1 fixture: the record flags set bits 5..4 to 0x30, the positions
+    // that in DefineButton2 mean blend mode and filter list. In v1 they are reserved and must
+    // stay ignored rather than consuming optional-field bytes. The tail is also deliberately
+    // truncated (ActionPush declares 64 bytes but supplies none), proving the display-record
+    // bound stops at the record terminator instead of relying on a well-formed trailer.
+    let corrupt_flags = 0x31;
+    assert_eq!(
+        corrupt_flags & 0x30,
+        0x30,
+        "the corrupt fixture must exercise both v2 optional-field bit positions"
+    );
+    let corrupt_tail = [0x96, 0x40, 0x00];
+    let corrupt_old = swf(
+        10,
+        vec![
+            lossless_bitmap(1),
+            bitmap_shape(2, 1),
+            button(3, 2, 1, corrupt_flags, &corrupt_tail),
+            export_name(3, "button"),
+        ],
+    );
+    let corrupt_new = swf(
+        10,
+        vec![
+            lossless_bitmap(1),
+            bitmap_shape(12, 1),
+            button(13, 12, 1, corrupt_flags, &corrupt_tail),
+            export_name(13, "button"),
+        ],
+    );
+    let report = diff_swfs(&corrupt_old, &corrupt_new, &opts).unwrap();
+    assert!(
+        matches!(
+            asset(&report, "button").map(|a| &a.change),
+            Some(AssetChange::IdShifted { old_id: 3, new_id: 13, .. })
+        ),
+        "v1 reserved bits must not hide its child ID: {report:#?}"
+    );
+    let corrupt_modified = swf(
+        10,
+        vec![
+            lossless_bitmap(1),
+            bitmap_shape(2, 1),
+            button(3, 2, 2, corrupt_flags, &corrupt_tail),
+            export_name(3, "button"),
+        ],
+    );
+    let report = diff_swfs(&corrupt_old, &corrupt_modified, &opts).unwrap();
+    let AssetChange::Modified { new_bytes, details, .. } = &asset(&report, "button").unwrap().change else {
+        panic!("changing button depth is a real change: {report:#?}")
+    };
+    assert_eq!(*new_bytes, 9, "the display bound stops at the v1 record terminator");
     assert!(details.is_empty());
 }
 
@@ -431,6 +561,60 @@ fn assert_reference_decoder_accepts(swf: &Swf) {
         })
         .unwrap();
     decode(&bytes).unwrap_or_else(|error| panic!("reference parser rejected fixture: {}", error.message));
+}
+
+#[test]
+fn sprite_and_font2_fixtures_have_legal_streams_and_length_prefixed_names() {
+    let movie = swf(
+        10,
+        vec![
+            binary(3, b"leaf"),
+            sprite(4, vec![place2(1, 3), Tag::new(code::SHOW_FRAME, vec![])]),
+            nested_sprite(5, 4),
+            sprite(
+                6,
+                vec![
+                    Tag::new(code::SHOW_FRAME, vec![]),
+                    Tag::new(code::SHOW_FRAME, vec![]),
+                ],
+            ),
+            font2(7, "TestFont"),
+        ],
+    );
+    for (id, expected_frames) in [(4u16, 1usize), (5, 1), (6, 2)] {
+        let tag = movie
+            .timeline
+            .tags
+            .iter()
+            .find(|tag| tag.code == code::DEFINE_SPRITE && tag.character_id() == Some(id))
+            .unwrap_or_else(|| panic!("missing sprite {id}"));
+        let (header_id, declared_frames) = lumen::tags::sprite_header(&tag.body).unwrap();
+        assert_eq!(header_id, id);
+        assert_eq!(
+            declared_frames as usize, expected_frames,
+            "sprite {id} header frame count must match its ShowFrame tags"
+        );
+        let child = tag.sprite.as_ref().expect("parsed child timeline");
+        assert!(child.has_end, "sprite {id} child stream must have an End tag");
+        assert!(child.trailer.is_empty(), "sprite {id} child stream must not have a trailer");
+        assert_eq!(child.tags.iter().filter(|t| t.code == code::END).count(), 1);
+        assert_eq!(child.tags.last().unwrap().code, code::END);
+        assert_eq!(
+            child.tags.iter().filter(|t| t.code == code::SHOW_FRAME).count(),
+            expected_frames,
+            "sprite {id} child ShowFrame count"
+        );
+    }
+    let font_tag = movie
+        .timeline
+        .tags
+        .iter()
+        .find(|tag| tag.code == code::DEFINE_FONT2)
+        .unwrap();
+    let font = lumen::export::font::Font::read(&movie, font_tag).unwrap();
+    assert_eq!(font.name, "TestFont", "font name NUL terminator must not truncate the name");
+    assert!(movie.warnings.is_empty(), "{:?}", movie.warnings);
+    assert_reference_decoder_accepts(&movie);
 }
 
 // ---------------------------------------------------------------------------
@@ -930,6 +1114,10 @@ fn duplicate_asset_names_get_ordinals_in_baseline_order() {
             export_name(30, "duplicate"),
         ],
     );
+    let digest_is_blake3 = |hash: &str| {
+        assert_eq!(hash.len(), 64, "digest must be a full blake3 hex string: {hash}");
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{hash}");
+    };
     let report = diff_swfs(&old, &new, &DiffOptions::default()).unwrap();
     let keys: Vec<_> = report
         .assets
@@ -941,20 +1129,116 @@ fn duplicate_asset_names_get_ordinals_in_baseline_order() {
         ["duplicate", "duplicate #2", "duplicate #3"],
         "{report:#?}"
     );
-    assert!(matches!(
-        report.assets[1].change,
-        AssetChange::Modified {
-            old_id: Some(10),
-            ..
-        }
-    ));
-    assert!(matches!(
-        report.assets[2].change,
-        AssetChange::Added {
-            new_id: Some(30),
-            ..
-        }
-    ));
+
+    // Forward ordinals pair by same character id first, then keep the baseline old walk
+    // order: old id 20 -> new id 20, old id 10 -> new id 10, and new id 30 is unpaired.
+    let AssetChange::Modified {
+        old_id: first_old,
+        new_id: first_new,
+        old_hash: first_old_hash,
+        new_hash: first_new_hash,
+        ..
+    } = &report.assets[0].change
+    else {
+        panic!("ordinal 1 must be Modified: {report:#?}");
+    };
+    assert_eq!((*first_old, *first_new), (Some(20), Some(20)), "{report:#?}");
+    digest_is_blake3(first_old_hash);
+    digest_is_blake3(first_new_hash);
+    assert_ne!(first_old_hash, first_new_hash, "{report:#?}");
+
+    let AssetChange::Modified {
+        old_id: second_old,
+        new_id: second_new,
+        old_hash: second_old_hash,
+        new_hash: second_new_hash,
+        ..
+    } = &report.assets[1].change
+    else {
+        panic!("ordinal 2 must be Modified: {report:#?}");
+    };
+    assert_eq!((*second_old, *second_new), (Some(10), Some(10)), "{report:#?}");
+    digest_is_blake3(second_old_hash);
+    digest_is_blake3(second_new_hash);
+    assert_ne!(second_old_hash, second_new_hash, "{report:#?}");
+
+    let AssetChange::Added {
+        new_id: third_new,
+        new_hash: third_new_hash,
+        ..
+    } = &report.assets[2].change
+    else {
+        panic!("ordinal 3 must be Added: {report:#?}");
+    };
+    assert_eq!(*third_new, Some(30), "{report:#?}");
+    digest_is_blake3(third_new_hash);
+
+    // Reverse swaps digests at every ordinal and turns the Added third into the matching
+    // Removed; the old walk order now follows the second argument's baseline ids.
+    let reverse = diff_swfs(&new, &old, &DiffOptions::default()).unwrap();
+    assert_eq!(reverse.assets.len(), 3, "{reverse:#?}");
+    let reverse_keys: Vec<_> = reverse
+        .assets
+        .iter()
+        .map(|asset| asset.key.as_str())
+        .collect();
+    assert_eq!(
+        reverse_keys,
+        ["duplicate", "duplicate #2", "duplicate #3"],
+        "{reverse:#?}"
+    );
+    let AssetChange::Modified {
+        old_id: rev_first_old,
+        new_id: rev_first_new,
+        old_hash: rev_first_old_hash,
+        new_hash: rev_first_new_hash,
+        ..
+    } = &reverse.assets[0].change
+    else {
+        panic!("reverse ordinal 1 must be Modified: {reverse:#?}");
+    };
+    assert_eq!(
+        (*rev_first_old, *rev_first_new),
+        (Some(10), Some(10)),
+        "{reverse:#?}"
+    );
+    assert_eq!(
+        (rev_first_old_hash, rev_first_new_hash),
+        (second_new_hash, second_old_hash),
+        "reverse ordinal 1 must mirror forward ordinal 2's digests: {reverse:#?}"
+    );
+
+    let AssetChange::Modified {
+        old_id: rev_second_old,
+        new_id: rev_second_new,
+        old_hash: rev_second_old_hash,
+        new_hash: rev_second_new_hash,
+        ..
+    } = &reverse.assets[1].change
+    else {
+        panic!("reverse ordinal 2 must be Modified: {reverse:#?}");
+    };
+    assert_eq!(
+        (*rev_second_old, *rev_second_new),
+        (Some(20), Some(20)),
+        "{reverse:#?}"
+    );
+    assert_eq!(
+        (rev_second_old_hash, rev_second_new_hash),
+        (first_new_hash, first_old_hash),
+        "reverse ordinal 2 must mirror forward ordinal 1's digests: {reverse:#?}"
+    );
+
+    let AssetChange::Removed {
+        old_id: rev_third_old,
+        old_hash: rev_third_old_hash,
+        ..
+    } = &reverse.assets[2].change
+    else {
+        panic!("reverse ordinal 3 must be Removed: {reverse:#?}");
+    };
+    assert_eq!(*rev_third_old, Some(30), "{reverse:#?}");
+    assert_eq!(rev_third_old_hash, third_new_hash, "{reverse:#?}");
 
     let fewer = swf(
         10,
@@ -963,13 +1247,35 @@ fn duplicate_asset_names_get_ordinals_in_baseline_order() {
     let report = diff_swfs(&old, &fewer, &DiffOptions::default()).unwrap();
     assert_eq!(report.assets.len(), 1, "{report:#?}");
     assert_eq!(report.assets[0].key, "duplicate #2");
-    assert!(matches!(
-        report.assets[0].change,
-        AssetChange::Removed {
-            old_id: Some(10),
-            ..
-        }
-    ));
+    let AssetChange::Removed {
+        old_id: fewer_old,
+        old_hash: fewer_old_hash,
+        ..
+    } = &report.assets[0].change
+    else {
+        panic!("the leftover dup ordinal must be Removed: {report:#?}");
+    };
+    assert_eq!(*fewer_old, Some(10), "{report:#?}");
+    assert_eq!(
+        fewer_old_hash, second_old_hash,
+        "the removed id 10 keeps its baseline digest: {report:#?}"
+    );
+    let reverse_fewer = diff_swfs(&fewer, &old, &DiffOptions::default()).unwrap();
+    assert_eq!(reverse_fewer.assets.len(), 1, "{reverse_fewer:#?}");
+    assert_eq!(reverse_fewer.assets[0].key, "duplicate #2");
+    let AssetChange::Added {
+        new_id: fewer_new,
+        new_hash: fewer_new_hash,
+        ..
+    } = &reverse_fewer.assets[0].change
+    else {
+        panic!("the reverse leftover dup ordinal must be Added: {reverse_fewer:#?}");
+    };
+    assert_eq!(*fewer_new, Some(10), "{reverse_fewer:#?}");
+    assert_eq!(
+        fewer_new_hash, fewer_old_hash,
+        "the reverse addition must mirror the removal digest: {reverse_fewer:#?}"
+    );
 }
 
 #[test]
@@ -999,6 +1305,7 @@ fn paired_order_cannot_alias_an_unpaired_character_id() {
     ];
     new_tags.extend(timeline(1));
     let new = swf(19, new_tags);
+    assert_eq!((old.header.version, new.header.version), (19, 19));
 
     let expanded_frames = assets_only(&[DiffKind::Export(Kind::Frames)]);
     let semantic_frames = DiffOptions {
@@ -1284,8 +1591,9 @@ fn font2(id: u16, name: &str) -> Tag {
     let mut body = id.to_le_bytes().to_vec();
     body.push(0); // flags
     body.push(0); // language code
-    body.push(name.len() as u8);
+    body.push((name.len() + 1) as u8); // SWF length-prefixed string includes the NUL
     body.extend_from_slice(name.as_bytes());
+    body.push(0);
     body.extend(0u16.to_le_bytes()); // num_glyphs = 0
     Tag::new(code::DEFINE_FONT2, body)
 }
@@ -1872,10 +2180,14 @@ fn free_character_and_sound_stream_head_diff_cleanly() {
 // ---------------------------------------------------------------------------
 
 fn nested_sprite(id: u16, child: u16) -> Tag {
-    // A sprite whose timeline places another sprite (depth 1) and shows one frame.
+    // A sprite whose timeline places another sprite (depth 1), shows one frame and ends.
     sprite(
         id,
-        vec![place2(1, child), Tag::new(code::SHOW_FRAME, vec![])],
+        vec![
+            place2(1, child),
+            Tag::new(code::SHOW_FRAME, vec![]),
+            Tag::new(code::END, vec![]),
+        ],
     )
 }
 
@@ -3381,6 +3693,25 @@ fn frames_only() -> DiffOptions {
     assets_only(&[DiffKind::Export(Kind::Frames)])
 }
 
+/// Asserts that a report contains exactly the root frame timeline as a semantic Modified
+/// asset, with real differing full-length digests, and returns those digests.
+fn assert_frames_modified<'a>(report: &'a lumen::diff::DiffReport, context: &str) -> (&'a str, &'a str) {
+    assert_eq!(report.assets.len(), 1, "{context}: {report:#?}");
+    assert_eq!(report.assets[0].kind, Kind::Frames, "{context}: {report:#?}");
+    assert_eq!(report.assets[0].key, "frames:root", "{context}: {report:#?}");
+    let AssetChange::Modified {
+        old_hash, new_hash, ..
+    } = &report.assets[0].change
+    else {
+        panic!("{context}: expected Modified frames:root: {report:#?}");
+    };
+    assert_eq!(old_hash.len(), 64, "{context}: {report:#?}");
+    assert_eq!(new_hash.len(), 64, "{context}: {report:#?}");
+    assert_ne!(old_hash, new_hash, "{context}: {report:#?}");
+    assert_eq!(report.summary.modified, 1, "{context}: {report:#?}");
+    (old_hash, new_hash)
+}
+
 #[test]
 fn imported_symbol_id_swap_with_following_placements_is_silent() {
     // Hero/Enemy keep their (url, name) identity; only the local ids swap, and
@@ -3408,6 +3739,8 @@ fn imported_symbol_id_swap_with_following_placements_is_silent() {
             !report.has_differences(),
             "the import swap must stay silent end to end: {report:#?}"
         );
+        assert!(report.assets.is_empty(), "{report:#?}");
+        assert!(report.warnings.is_empty(), "{report:#?}");
     }
 }
 
@@ -3427,15 +3760,15 @@ fn changed_import_url_reports_a_frame_difference() {
     };
     let old = movie("library.swf");
     let new = movie("library2.swf");
-    for (a, b) in [(&old, &new), (&new, &old)] {
-        let report = diff_swfs(a, b, &frames_only()).unwrap();
-        assert_eq!(report.assets.len(), 1, "{report:#?}");
-        assert_eq!(report.assets[0].key, "frames:root");
-        assert!(
-            matches!(&report.assets[0].change, AssetChange::Modified { .. }),
-            "{report:#?}"
-        );
-    }
+    let forward = diff_swfs(&old, &new, &frames_only()).unwrap();
+    let (old_hash, new_hash) = assert_frames_modified(&forward, "changed import URL");
+    let reverse = diff_swfs(&new, &old, &frames_only()).unwrap();
+    let (reverse_old_hash, reverse_new_hash) = assert_frames_modified(&reverse, "changed import URL reverse");
+    assert_eq!(
+        (reverse_old_hash, reverse_new_hash),
+        (new_hash, old_hash),
+        "reverse must mirror the frame digests: {reverse:#?}"
+    );
 }
 
 /// The same import tag with the same local ids but two entries whose names
@@ -3456,15 +3789,15 @@ fn swapped_import_names_at_unchanged_ids_report_a_difference() {
     };
     let old = movie("Hero", "Enemy");
     let new = movie("Enemy", "Hero");
-    for (a, b) in [(&old, &new), (&new, &old)] {
-        let report = diff_swfs(a, b, &frames_only()).unwrap();
-        assert_eq!(report.assets.len(), 1, "{report:#?}");
-        assert_eq!(report.assets[0].key, "frames:root");
-        assert!(
-            matches!(&report.assets[0].change, AssetChange::Modified { .. }),
-            "{report:#?}"
-        );
-    }
+    let forward = diff_swfs(&old, &new, &frames_only()).unwrap();
+    let (old_hash, new_hash) = assert_frames_modified(&forward, "swapped import names");
+    let reverse = diff_swfs(&new, &old, &frames_only()).unwrap();
+    let (reverse_old_hash, reverse_new_hash) = assert_frames_modified(&reverse, "swapped import names reverse");
+    assert_eq!(
+        (reverse_old_hash, reverse_new_hash),
+        (new_hash, old_hash),
+        "reverse must mirror the frame digests: {reverse:#?}"
+    );
 }
 
 #[test]
@@ -3496,6 +3829,8 @@ fn imported_symbols_pair_across_both_import_tag_codes() {
             !report.has_differences(),
             "tag code 57 vs 71 must not change the identity of the same import list: {report:#?}"
         );
+        assert!(report.assets.is_empty(), "{report:#?}");
+        assert!(report.warnings.is_empty(), "{report:#?}");
     }
 }
 
@@ -3776,14 +4111,23 @@ fn r01_dangling_and_recovered_symbol_class_binding_reports_modified() {
             symbol_class(&[(6, "Logo")]),
         ],
     );
-    for opts in [
-        DiffOptions::default(),
-        DiffOptions {
-            kinds: [DiffKind::Bindings].into(),
-            ..Default::default()
-        },
+    for (is_default, opts) in [
+        (
+            true,
+            DiffOptions::default(),
+        ),
+        (
+            false,
+            DiffOptions {
+                kinds: [DiffKind::Bindings].into(),
+                ..Default::default()
+            },
+        ),
     ] {
-        for (a, b) in [(&old, &dangling), (&dangling, &old)] {
+        for (a, b, old_prefix, new_prefix) in [
+            (&old, &dangling, "id:5 (asset #", "id:5 (unresolved)"),
+            (&dangling, &old, "id:5 (unresolved)", "id:5 (asset #"),
+        ] {
             let report = diff_swfs(a, b, &opts).unwrap();
             assert!(report.has_differences(), "{report:#?}");
             let logo = report
@@ -3791,13 +4135,39 @@ fn r01_dangling_and_recovered_symbol_class_binding_reports_modified() {
                 .iter()
                 .find(|b| b.kind == BindingKind::SymbolClass && b.name == "Logo")
                 .unwrap_or_else(|| panic!("expected Logo binding Modified: {report:#?}"));
-            assert!(
-                matches!(logo.change, BindingChange::Modified { .. }),
+            let BindingChange::Modified {
+                old_target,
+                new_target,
+            } = &logo.change
+            else {
+                panic!("expected Logo binding Modified: {report:#?}");
+            };
+            assert!(old_target.starts_with(old_prefix), "{report:#?}");
+            assert!(new_target.starts_with(new_prefix), "{report:#?}");
+            assert_eq!(report.bindings.len(), 1, "{report:#?}");
+            assert!(report.warnings.is_empty(), "{report:#?}");
+            assert_eq!(report.summary.modified, 1, "{report:#?}");
+            // The paired binary's id shift and the ExportAssets renumbering are both pure
+            // non-semantic shifts; the known binding holds no fabricated asset entry.
+            assert!(report.assets.is_empty(), "{report:#?}");
+            assert_eq!(
+                report.summary.non_semantic_suppressed,
+                if is_default { 2 } else { 1 },
                 "{report:#?}"
             );
         }
         let sync = diff_swfs(&old, &synced, &opts).unwrap();
         assert!(!sync.has_differences(), "{sync:#?}");
+        assert!(sync.bindings.is_empty(), "{sync:#?}");
+        assert!(sync.assets.is_empty(), "{sync:#?}");
+        assert!(sync.warnings.is_empty(), "{sync:#?}");
+        // Both the ExportAssets and SymbolClass bindings follow the lockstep move; the binary
+        // id shift is only counted when asset kinds are part of the run.
+        assert_eq!(
+            sync.summary.non_semantic_suppressed,
+            if is_default { 3 } else { 2 },
+            "the lockstep moves across the binary and both bindings stay non-semantic: {sync:#?}"
+        );
     }
 }
 
@@ -3836,21 +4206,36 @@ fn import_assets2_with_sha1_digest_handles_renumber_symbol_swap_and_url_swap() {
     for (a, b) in [(&old, &renumbered), (&renumbered, &old)] {
         let report = diff_swfs(a, b, &frames_only()).unwrap();
         assert!(!report.has_differences(), "renumbering with digest must stay silent: {report:#?}");
+        assert!(
+            !report.assets.iter().any(|a| a.kind == Kind::Frames),
+            "renumbering with digest must not modify the frame timeline: {report:#?}"
+        );
+        assert!(report.warnings.is_empty(), "{report:#?}");
     }
 
-    // 2. Symbol swap at fixed IDs reports a frame difference.
+    // 2. Symbol swap at fixed IDs reports a frame difference, mirrored by the reverse run.
     let swapped = movie("lib.swf", &[(1, "Enemy"), (2, "Hero")], 1, 2);
-    for (a, b) in [(&old, &swapped), (&swapped, &old)] {
-        let report = diff_swfs(a, b, &frames_only()).unwrap();
-        assert!(report.has_differences(), "symbol swap with digest must be detected: {report:#?}");
-    }
+    let forward = diff_swfs(&old, &swapped, &frames_only()).unwrap();
+    let (old_hash, new_hash) = assert_frames_modified(&forward, "symbol swap with digest");
+    let reverse = diff_swfs(&swapped, &old, &frames_only()).unwrap();
+    let (reverse_old_hash, reverse_new_hash) = assert_frames_modified(&reverse, "symbol swap with digest reverse");
+    assert_eq!(
+        (reverse_old_hash, reverse_new_hash),
+        (new_hash, old_hash),
+        "symbol swap digests must mirror: {reverse:#?}"
+    );
 
-    // 3. URL swap at fixed IDs reports a frame difference.
+    // 3. URL swap at fixed IDs reports a frame difference, mirrored by the reverse run.
     let new_url = movie("lib_v2.swf", &[(1, "Hero"), (2, "Enemy")], 1, 2);
-    for (a, b) in [(&old, &new_url), (&new_url, &old)] {
-        let report = diff_swfs(a, b, &frames_only()).unwrap();
-        assert!(report.has_differences(), "URL swap with digest must be detected: {report:#?}");
-    }
+    let forward = diff_swfs(&old, &new_url, &frames_only()).unwrap();
+    let (old_hash, new_hash) = assert_frames_modified(&forward, "URL swap with digest");
+    let reverse = diff_swfs(&new_url, &old, &frames_only()).unwrap();
+    let (reverse_old_hash, reverse_new_hash) = assert_frames_modified(&reverse, "URL swap with digest reverse");
+    assert_eq!(
+        (reverse_old_hash, reverse_new_hash),
+        (new_hash, old_hash),
+        "URL swap digests must mirror: {reverse:#?}"
+    );
 }
 
 fn edit_text_with_font_class(id: u16, font_class: &str, var_name: &str, text: &str) -> Tag {
