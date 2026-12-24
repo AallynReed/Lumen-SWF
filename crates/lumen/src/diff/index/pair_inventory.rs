@@ -556,6 +556,20 @@ fn parse_and_validate_abc(data: &[u8]) -> UniqueAbcParsed {
             }
         }
     }
+    // Activation traits reference the same method pool as script and class traits.
+    for (bi, body) in abc.bodies.iter().enumerate() {
+        for (t, tr) in body.traits.iter().enumerate() {
+            if let Some(m) = tr.method().filter(|&m| m >= abc.methods.len()) {
+                damaged = true;
+                diags.push(PendingDiag {
+                    stage: Stage::Trait,
+                    kind: DiagnosticKind::MethodOutOfRange,
+                    loc: PendingLoc::Abc,
+                    message: format!("body {bi} trait {t} references method {m} of {}", abc.methods.len()),
+                });
+            }
+        }
+    }
     UniqueAbcParsed {
         abc: Some(abc),
         notes,

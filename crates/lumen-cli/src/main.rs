@@ -623,7 +623,15 @@ fn replace_one(swf: &mut Swf, target: &str, data: &Path, method: Option<&str>, r
 
 fn save(swf: &Swf, out: &PathBuf) -> Result<()> {
     let opts = SaveOptions { compression: swf.header.compression, encrypt: swf.header.encrypted };
-    std::fs::write(out, swf.save(&opts)?).with_context(|| format!("writing {}", out.display()))
+    write_swf(out, swf.save(&opts)?)
+}
+
+/// SWF bytes under an `.iggy` name would replace an Iggy movie with a file its game cannot read.
+fn write_swf(out: &Path, data: Vec<u8>) -> Result<()> {
+    if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("iggy")) {
+        return Err(anyhow!("{} would be a SWF: write a .swf, then convert it with swf2iggy", out.display()));
+    }
+    std::fs::write(out, data).with_context(|| format!("writing {}", out.display()))
 }
 
 /// `CON`, `NUL`, `COM1` and the like, with or without an extension; `c` is already uppercased.
@@ -1032,11 +1040,11 @@ fn main() -> Result<()> {
             println!("{}", lumen::amf::to_text(&amf, &v));
         }
         Cmd::Decompress { input, output } => {
-            std::fs::write(&output, open(&input)?.uncompressed_bytes()?)?;
+            write_swf(&output, open(&input)?.uncompressed_bytes()?)?;
         }
         Cmd::Compress { input, output, format, encrypt } => {
             let compression = Compression::parse(&format).ok_or_else(|| anyhow!("unknown format '{format}'"))?;
-            std::fs::write(&output, open(&input)?.save(&SaveOptions { compression, encrypt })?)?;
+            write_swf(&output, open(&input)?.save(&SaveOptions { compression, encrypt })?)?;
         }
     }
     Ok(())

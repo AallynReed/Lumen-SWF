@@ -236,7 +236,7 @@ fn project_as3(
         }
         let closure_projection =
             project_closures(ctx, req.method, instance_closures, extracted, conv);
-        let implicit_shadowed = as3_implicit_shadowed(ctx, req.method, conv, &closure_projection);
+        let implicit_shadowed = as3_implicit_shadowed(ctx, req, conv, &closure_projection);
         let (canonical_regs, reg_markers) =
             as3_registers_with_markers(ctx, req.method, conv, extracted);
         let canonical = Converted {
@@ -739,14 +739,81 @@ fn print_body(
 
 fn as3_implicit_shadowed(
     ctx: &Ctx<'_>,
-    method: usize,
+    req: &MethodReq<'_>,
     conv: &Converted,
     closures: &ClosureProjection,
 ) -> BTreeSet<String> {
     let mut shadowed = BTreeSet::new();
+    let method = req.method;
     let Some(mi) = ctx.abc.methods.get(method) else {
         return shadowed;
     };
+    // A dynamic property read on `this` need not resolve to the object found by a
+    // lexical search (AVM2 findpropstrict/getlex). Only fold a declared receiver trait.
+    let class = usize::try_from(req.class_index).ok();
+    let traits = match class {
+        Some(i) if req.is_static => ctx.abc.classes.get(i).map(|c| &c.traits),
+        Some(i) => ctx.abc.instances.get(i).map(|c| &c.traits),
+        // A global function can be called with a different receiver. Only the initializer
+        // is bound to the script object.
+        None => usize::try_from(req.script_index).ok()
+            .and_then(|i| ctx.abc.scripts.get(i))
+            .filter(|s| s.init == method)
+            .map(|s| &s.traits),
+    };
+    // Duplicate pool records may denote the same QName. Private namespaces retain
+    // their individual identities even when the URI strings happen to be equal.
+    let qname = |idx: usize| {
+        let pool = &ctx.abc.constants;
+        let (ns, name, attr) = match pool.multinames.get(idx)? {
+            Multiname::QName { ns, name, attr } => (ns, name, attr),
+            Multiname::Multiname { ns_set, name, attr } => {
+                let [ns] = pool.ns_sets.get(*ns_set)?.as_slice() else { return None };
+                (ns, name, attr)
+            }
+            _ => return None,
+        };
+        if *ns == 0 || *name == 0 {
+            return None;
+        }
+        let namespace = pool.namespaces.get(*ns)?;
+        let private = (namespace.kind == crate::abc::ns_kind::PRIVATE).then_some(*ns);
+        Some((
+            namespace.kind,
+            ctx.abc.str(namespace.name),
+            private,
+            ctx.abc.str(*name),
+            *attr,
+        ))
+    };
+    let mut declared = None;
+    walk_as3(conv.items.borrow().iter(), &mut |node| {
+        let mn = match &node.borrow().k {
+            K::GetLex { mn, .. } => *mn,
+            K::FindProperty { prop } => match &prop.borrow().k {
+                K::FullMultiname { mn, .. } => *mn,
+                _ => return,
+            },
+            _ => return,
+        };
+        if let Some(key) = qname(mn) {
+            let members = declared.get_or_insert_with(|| {
+                traits
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| qname(t.name))
+                    .collect::<HashSet<_>>()
+            });
+            if members.contains(&key) {
+                return;
+            }
+        }
+        if let Some(Multiname::QName { name, .. } | Multiname::Multiname { name, .. }) =
+            ctx.abc.constants.multinames.get(mn)
+        {
+            shadowed.insert(ctx.ids.print(ctx.abc.str(*name)));
+        }
+    });
     for i in 0..mi.param_types.len() {
         let named = mi
             .param_names

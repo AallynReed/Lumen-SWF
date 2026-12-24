@@ -27,7 +27,7 @@ use crate::abc::opcodes::{Dialect, Instruction, Operand};
 use self::raw::{
     decode_instruction_at_in, disassemble_checked_raw, target_i64, DisasmItem, Disassembly,
 };
-use crate::abc::{ns_kind, Abc, Instance, MethodBody, Multiname, Trait, TraitData};
+use crate::abc::{ns_kind, Abc, MethodBody, Multiname, Trait, TraitData};
 
 use self::events::StringRef;
 use self::method_identity::MethodIdentities;
@@ -219,7 +219,6 @@ struct UsageScanner<'a> {
     candidates: &'a FxHashSet<usize>,
     tokens: FxHashMap<usize, Vec<String>>,
     multinames: FxHashMap<usize, (String, Vec<usize>)>,
-    method_contexts: FxHashMap<usize, String>,
 }
 
 impl<'a> UsageScanner<'a> {
@@ -230,7 +229,6 @@ impl<'a> UsageScanner<'a> {
             candidates,
             tokens: FxHashMap::default(),
             multinames: FxHashMap::default(),
-            method_contexts: FxHashMap::default(),
         }
     }
 
@@ -257,55 +255,6 @@ impl<'a> UsageScanner<'a> {
         for &idx in refs {
             self.note(idx, token.to_owned());
         }
-    }
-
-    fn method_context(&mut self, method: usize) -> String {
-        if let Some(ctx) = self.method_contexts.get(&method) {
-            return ctx.clone();
-        }
-        let abc = self.abc;
-        let Some(info) = abc.methods.get(method) else {
-            return "<missing>".to_owned();
-        };
-        let name = abc
-            .constants
-            .string(info.name)
-            .filter(|s| !s.is_empty())
-            .map_or_else(String::new, |s| format!("\"{}\"", escape_pcode(s)));
-        let (ret, _) = self.multiname(info.return_type);
-        let mut parts = Vec::with_capacity(info.param_types.len() + 3);
-        parts.push(format!("name={name}"));
-        parts.push(format!("flags=0x{:02x}", info.flags));
-        parts.push(format!("ret={ret}"));
-        for (pos, &param) in info.param_types.iter().enumerate() {
-            let (shape, _) = self.multiname(param);
-            parts.push(format!("p{pos}={shape}"));
-        }
-        let ctx = parts.join("|");
-        self.method_contexts.insert(method, ctx.clone());
-        ctx
-    }
-
-    fn class_context(&mut self, inst: &Instance) -> String {
-        let (name, _) = self.multiname(inst.name);
-        let (super_name, _) = self.multiname(inst.super_name);
-        let mut interfaces = Vec::with_capacity(inst.interfaces.len());
-        for &iface in &inst.interfaces {
-            let (shape, _) = self.multiname(iface);
-            interfaces.push(shape);
-        }
-        interfaces.sort_unstable();
-        format!(
-            "name={name}|super={super_name}|flags=0x{:02x}|implements=[{}]",
-            inst.flags,
-            interfaces.join(",")
-        )
-    }
-
-    fn trait_shape(&mut self, t: &Trait) -> String {
-        let local = quoted_local(self.abc, t.name);
-        let (shape, _) = self.multiname(t.name);
-        format!("{}:{local}:{shape}", t.kind())
     }
 
     fn scan_trait(&mut self, t: &Trait, scope: &str, is_static: bool) {
@@ -340,73 +289,51 @@ impl<'a> UsageScanner<'a> {
         let abc = self.abc;
 
         for si in 0..abc.scripts.len() {
-            let init = self.method_context(abc.scripts[si].init);
-            let mut shapes = Vec::with_capacity(abc.scripts[si].traits.len());
             for t in &abc.scripts[si].traits {
-                shapes.push(self.trait_shape(t));
-            }
-            shapes.sort_unstable();
-            // Do not fold sibling trait shapes into the scope: inserting an unrelated private
-            // trait on the same script must not perturb another namespace's footprint tokens.
-            let _ = shapes;
-            let scope = format!("script:init={init}");
-            for t in &abc.scripts[si].traits {
-                self.scan_trait(t, &scope, false);
+                self.scan_trait(t, "script", false);
             }
         }
 
         let class_count = abc.instances.len().max(abc.classes.len());
         for ci in 0..class_count {
-            let class_scope = abc.instances.get(ci).map_or_else(
-                || "class:<missing>".to_owned(),
-                |inst| format!("class:{}", self.class_context(inst)),
-            );
             if let Some(inst) = abc.instances.get(ci) {
-                let (name_shape, refs) = self.multiname(inst.name);
-                let token = format!("class_name:{class_scope}:{name_shape}");
-                self.note_refs(&refs, &token);
-                let (super_shape, refs) = self.multiname(inst.super_name);
-                let token = format!("super:{class_scope}:{super_shape}");
-                self.note_refs(&refs, &token);
+                // A namespace's own trait and type contents identify it; the owning class or
+                // method position does not. Inserting an unrelated class or method must not
+                // relabel every namespace that happens to be referenced elsewhere.
+                let refs = self.multiname(inst.name).1;
+                self.note_refs(&refs, "class_name");
+                let refs = self.multiname(inst.super_name).1;
+                self.note_refs(&refs, "super");
                 for &iface in &inst.interfaces {
-                    let (shape, refs) = self.multiname(iface);
-                    let token = format!("interface:{class_scope}:{shape}");
-                    self.note_refs(&refs, &token);
+                    let refs = self.multiname(iface).1;
+                    self.note_refs(&refs, "interface");
                 }
                 if self.candidates.contains(&inst.protected_ns) {
-                    let ns_shape = usage_ns_shape(self.norm, self.candidates, inst.protected_ns);
-                    self.note(
-                        inst.protected_ns,
-                        format!("protected_ns:{class_scope}:{ns_shape}"),
-                    );
+                    self.note(inst.protected_ns, "protected_ns".into());
                 }
                 for t in &inst.traits {
-                    self.scan_trait(t, &class_scope, false);
+                    self.scan_trait(t, "class_instance", false);
                 }
             }
             if let Some(cls) = abc.classes.get(ci) {
                 for t in &cls.traits {
-                    self.scan_trait(t, &class_scope, true);
+                    self.scan_trait(t, "class_static", true);
                 }
             }
         }
 
         for body in &abc.bodies {
-            let mctx = self.method_context(body.method);
-            let body_scope = format!("body:{mctx}");
             for t in &body.traits {
-                self.scan_trait(t, &body_scope, false);
+                self.scan_trait(t, "body", false);
             }
             let legacy = (abc.major, abc.minor) <= (46, 15);
             for e in &body.exceptions {
                 if !(legacy && e.type_name != 0) {
-                    let (shape, refs) = self.multiname(e.type_name);
-                    let token = format!("catch_type:{mctx}:{shape}");
-                    self.note_refs(&refs, &token);
+                    let refs = self.multiname(e.type_name).1;
+                    self.note_refs(&refs, "catch_type");
                 }
-                let (shape, refs) = self.multiname(e.var_name);
-                let token = format!("catch_var:{mctx}:{shape}");
-                self.note_refs(&refs, &token);
+                let refs = self.multiname(e.var_name).1;
+                self.note_refs(&refs, "catch_var");
             }
             let disasm = decode_body(abc, body);
             for item in &disasm.items {
@@ -422,15 +349,17 @@ impl<'a> UsageScanner<'a> {
                             if idx == 0 || idx >= abc.constants.multinames.len() {
                                 continue;
                             }
-                            let (shape, refs) = self.multiname(idx);
-                            let token = format!("ins_mn:{mctx}:0x{:02x}:{shape}", ins.code);
-                            self.note_refs(&refs, &token);
+                            // Which names it holds, not where or how often they are used: one new
+                            // use must not relabel the namespace in every other method.
+                            let (_, refs) = self.multiname(idx);
+                            let token = usage_multiname_shape(abc, self.norm, self.candidates, idx);
+                            self.note_refs(&refs, &format!("name:{token}"));
                         }
                         Operand::NamespaceIndex => {
                             if idx == 0 || idx >= abc.constants.namespaces.len().max(1) {
                                 continue;
                             }
-                            self.note(idx, format!("ins_ns:{mctx}:0x{:02x}", ins.code));
+                            self.note(idx, "name:PrivateNamespace(null)".into());
                         }
                         _ => {}
                     }
@@ -438,20 +367,16 @@ impl<'a> UsageScanner<'a> {
             }
         }
 
-        for mi in 0..abc.methods.len() {
-            let mctx = self.method_context(mi);
-            let method = &abc.methods[mi];
-            let (ret_shape, refs) = self.multiname(method.return_type);
-            let token = format!("method_type:{mctx}:ret:{ret_shape}");
-            self.note_refs(&refs, &token);
-            for (pos, &param) in method.param_types.iter().enumerate() {
-                let (shape, refs) = self.multiname(param);
-                let token = format!("method_type:{mctx}:{pos}:{shape}");
-                self.note_refs(&refs, &token);
+        for method in &abc.methods {
+            let refs = self.multiname(method.return_type).1;
+            self.note_refs(&refs, "method_ret");
+            for param in &method.param_types {
+                let refs = self.multiname(*param).1;
+                self.note_refs(&refs, "method_param");
             }
-            for (pos, opt) in method.optional.iter().enumerate() {
+            for opt in &method.optional {
                 if is_ns_value_kind(opt.kind) {
-                    self.note(opt.index, format!("method_default:{mctx}:{pos}:0x{:02x}", opt.kind));
+                    self.note(opt.index, format!("method_default:0x{:02x}", opt.kind));
                 }
             }
         }
@@ -460,6 +385,7 @@ impl<'a> UsageScanner<'a> {
 
 fn null_private_footprint_digest(mut tokens: Vec<String>) -> [u8; 32] {
     tokens.sort_unstable();
+    tokens.dedup();
     let mut hasher = blake3::Hasher::new();
     hasher.update(&(tokens.len() as u64).to_le_bytes());
     for token in &tokens {
@@ -649,9 +575,19 @@ pub(super) fn string_text(abc: &Abc, idx: usize) -> String {
 /// All diff consumers use the same recovery path for ambiguous or damaged bytecode.
 pub(super) fn decode_body(abc: &Abc, body: &MethodBody) -> Disassembly {
     let dialect = Dialect::of(abc.major, abc.minor);
+    // Validate exception ranges against the actual instruction stream, including recovery.
+    // Older producers can place an inclusive end inside the last protected instruction.
+    let checked = |mut disasm: Disassembly| {
+        disasm.has_failures |= body.exceptions.iter().any(|e| {
+            e.start > e.end || e.end > body.code.len() || disasm.items
+                .binary_search_by_key(&e.start, DisasmItem::offset)
+                .ok().and_then(|i| disasm.items[i].as_instruction()).is_none()
+        });
+        disasm
+    };
     let recover = || {
         let handlers: Vec<_> = body.exceptions.iter().map(|e| e.target).collect();
-        disassemble_checked_raw(&body.code, &handlers, dialect)
+        checked(disassemble_checked_raw(&body.code, &handlers, dialect))
     };
     let mut items = Vec::new();
     let mut ops = Vec::new();
@@ -672,22 +608,11 @@ pub(super) fn decode_body(abc: &Abc, body: &MethodBody) -> Disassembly {
         offset += len;
     }
     let end = body.code.len();
-    let is_interior = |target: usize| {
-        target < end
-            && items
-                .binary_search_by_key(&target, DisasmItem::offset)
-                .is_err()
+    // A protected range may end at code_length, but execution cannot resume there.
+    let is_instruction = |addr: usize| {
+        addr < end && items.binary_search_by_key(&addr, DisasmItem::offset).is_ok()
     };
-    // Match the raw disassembler's target validation exactly: a branch or switch target is
-    // valid only when it is non-negative, within the body, and lands on an instruction start or
-    // exactly at the code end. Negative, past-the-end, overflowing and interior targets all force
-    // the recovery path so `has_failures` agrees with `disassemble_checked_raw`.
-    let is_valid_target = |target: i64| match usize::try_from(target) {
-        Ok(addr) if addr <= end => {
-            addr == end || items.binary_search_by_key(&addr, DisasmItem::offset).is_ok()
-        }
-        _ => false,
-    };
+    let is_valid_target = |target: i64| usize::try_from(target).is_ok_and(is_instruction);
     let has_invalid_target = items
         .iter()
         .filter_map(DisasmItem::as_instruction)
@@ -708,14 +633,11 @@ pub(super) fn decode_body(abc: &Abc, body: &MethodBody) -> Disassembly {
         || body
             .exceptions
             .iter()
-            .any(|e| e.target > end || is_interior(e.target))
+            .any(|e| !is_instruction(e.target))
     {
         return recover();
     }
-    Disassembly {
-        items,
-        has_failures: false,
-    }
+    checked(Disassembly { items, has_failures: false })
 }
 
 pub(super) struct MethodIds {
@@ -1619,6 +1541,13 @@ mod tests {
             (norm, strict)
         };
 
+        // The exclusive end of a protected range is not an executable target (AVM2 §3.4).
+        check(vec![0x10, 0, 0, 0], true);
+        check(vec![0x26, 0x11, 1, 0, 0, 0x47], true);
+        check(vec![0x24, 0, 0x1b, 9, 0, 0, 0, 8, 0, 0, 0x47], true);
+        check(vec![0x24, 0, 0x1b, 8, 0, 0, 0, 9, 0, 0, 0x47], true);
+        check(vec![0x24, 0, 0x1b, 8, 0, 0, 0, 8, 0, 0, 0x47], false);
+
         // Negative branch target: jump -10 from end 4 lands at -6.
         let (norm, strict) = check(vec![0x10, 0xf6, 0xff, 0xff, 0x47], true);
         assert!(
@@ -1686,6 +1615,74 @@ mod tests {
             norm.iter().any(|line| line.contains("undecoded bytecode")),
             "out-of-range handler target must stay visible as a decode failure: {norm:?}"
         );
+    }
+
+    #[test]
+    fn scope_index_width_depends_on_the_opcode() {
+        // AVM2 p. 65: getscopeobject uses a byte, even with the high bit set.
+        for (code, index, next) in [
+            (vec![0x65, 0x7f, 0x48], 127, 2),
+            (vec![0x65, 0x80, 0x48], 128, 2),
+            (vec![0x65, 0xff, 0x48], 255, 2),
+            (vec![0x67, 0x80, 0x01, 0x48], 128, 3),
+        ] {
+            let abc = test_abc(code.clone());
+            for disasm in [
+                decode_body(&abc, &abc.bodies[0]),
+                raw::disassemble_checked_raw(&code, &[], Dialect::default()),
+            ] {
+                assert!(!disasm.has_failures);
+                let op = disasm.items[0].as_instruction().unwrap();
+                assert_eq!(op.operands, [index]);
+                assert_eq!(disasm.items[1].offset(), next);
+                assert_eq!(disasm.items[1].as_instruction().unwrap().code, 0x48);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_exception_starts_are_not_rounded_to_the_next_instruction() {
+        let mut abc = test_abc(vec![0xf0, 1, 0x47, 0x29, 0x47]);
+        for (start, end) in [(1, 2), (5, 5), (3, 2), (0, 6)] {
+            abc.bodies[0].exceptions = vec![Exception {
+                start,
+                end,
+                target: 3,
+                type_name: 0,
+                var_name: 0,
+            }];
+            assert!(
+                decode_body(&abc, &abc.bodies[0]).has_failures,
+                "{start}..{end}"
+            );
+            if start == 1 {
+                let norm = format_as3_method_pcode(&abc, 0, false);
+                assert!(
+                    norm.iter().any(|l| l.contains("from invalid-ofs0001")),
+                    "{norm:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn handler_requires_an_instruction_but_range_end_can_equal_length() {
+        let mut abc = test_abc(vec![0x47]);
+        for target in [0, 1] {
+            abc.bodies[0].exceptions = vec![Exception {
+                start: 0,
+                end: 1,
+                target,
+                type_name: 0,
+                var_name: 0,
+            }];
+            let raw = raw::disassemble_checked_raw(&[0x47], &[target], Dialect::default());
+            assert_eq!(raw.has_failures, target == 1);
+            assert_eq!(
+                decode_body(&abc, &abc.bodies[0]).has_failures,
+                raw.has_failures
+            );
+        }
     }
 
     #[test]
@@ -2033,6 +2030,37 @@ mod tests {
     fn norm_lines_for(abc: &Abc, method: usize) -> Vec<String> {
         let pools = AbcFastPools::new(abc);
         crate::diff::index::scripts::as3_pcode_both(abc, &pools, method, false, true).1
+    }
+
+    #[test]
+    fn one_more_use_keeps_the_private_namespace_label() {
+        let (old, a, _) = insert_middle_fixture(0, false);
+        let mut new = old.clone();
+        let body = new.body_of[a].unwrap();
+        let mut more = new.bodies[body].clone();
+        more.method = new.methods.len();
+        new.methods.push(new.methods[a].clone());
+        new.body_of.push(Some(new.bodies.len()));
+        new.bodies.push(more);
+        assert_eq!(norm_lines_for(&old, a), norm_lines_for(&new, a));
+        assert_eq!(norm_graph_bytes_for(&old, a), norm_graph_bytes_for(&new, a));
+        let old_swf = abc_to_test_swf(&old);
+        let new_swf = abc_to_test_swf(&new);
+        for mode in [crate::diff::ScriptMode::Auto, crate::diff::ScriptMode::As] {
+            for (lhs, rhs) in [(&old_swf, &new_swf), (&new_swf, &old_swf)] {
+                let report = crate::diff::diff_swfs(lhs, rhs, &test_script_opts(mode)).unwrap();
+                assert_eq!(report.summary.modified, 0, "{mode:?}: {report:#?}");
+            }
+        }
+        // Add the same getlex/pop use that method_a already contains:
+        // `[0x60, 0x02, 0x29, 0x47]` for the fixture's `alpha` multiname. It must not move
+        // method_a's graph bytes (the namespace already uses this token).
+        // A repeated identical use in the cloned method is also deduplicated; neither its
+        // footprint nor the original method's label changes.
+        let clone_idx = new.bodies.len() - 1;
+        let alpha_mn = new.bodies[clone_idx].code[1];
+        new.bodies[clone_idx].code.extend([0x60, alpha_mn, 0x29]);
+        assert_eq!(norm_graph_bytes_for(&old, a), norm_graph_bytes_for(&new, a));
     }
 
     #[test]

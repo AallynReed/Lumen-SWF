@@ -1002,6 +1002,8 @@ pub(super) fn pure_lvalue(text: &str) -> bool {
 pub(super) fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
     fn is_non_catch_structural(line: &str) -> bool {
         line.starts_with("scope ")
+            || line.starts_with("getscopeobject ")
+            || line.starts_with("getouterscope ")
             || line.starts_with("activation ")
             || line.starts_with("referenced method ")
             || line.starts_with("callstatic ")
@@ -1073,16 +1075,16 @@ pub(super) fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
             None
         }
 
-        /// The producer of a call/property receiver is not itself a semantic opcode: an
-        /// unshadowed `this.x()` folds with `x()` at the AS layer, and their p-code differs
-        /// only by `getlocal this` vs `findpropstrict X` before the same access. Ignore
-        /// `findpropstrict X` only when it directly feeds an access to that exact X; keep it
-        /// tokenized everywhere else and never treat `findproperty` the same way.
-        fn implicit_receiver_findpropstrict(lines: &[String], i: usize) -> bool {
-            let Some(mn) = lines[i].strip_prefix("findpropstrict ") else {
-                return false;
-            };
-            let Some(next) = lines.get(i + 1) else {
+        /// A bare lookup feeds the next access of the same multiname on its straight-line
+        /// path. `this.x(...)` loads `getlocal this` before the same access, so this receiver
+        /// producer is the only instruction the token stream may omit. Expressions or call
+        /// arguments may sit between lookup and access (e.g. `x = x - 1`); labels, branches
+        /// and exits delimit a different path and stop the search.
+        fn receiver_lookup_lines(lines: &[String], i: usize) -> bool {
+            let Some(mn) = lines[i]
+                .strip_prefix("findpropstrict ")
+                .or_else(|| lines[i].strip_prefix("findproperty "))
+            else {
                 return false;
             };
             const ACCESS_OPS: [&str; 7] = [
@@ -1094,16 +1096,36 @@ pub(super) fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
                 "initproperty",
                 "deleteproperty",
             ];
-            ACCESS_OPS.iter().any(|op| {
-                next.strip_prefix(op)
-                    .and_then(|rest| rest.strip_prefix(' '))
-                    .is_some_and(|target| {
-                        target == mn
-                            || target
-                                .strip_prefix(mn)
-                                .is_some_and(|rest| rest.starts_with(' '))
-                    })
-            })
+            for line in &lines[i + 1..] {
+                if let Some(op) = ACCESS_OPS.iter().find(|op| line.starts_with(*op)) {
+                    let Some(rest) = line
+                        .strip_prefix(op)
+                        .and_then(|rest| rest.strip_prefix(' '))
+                    else {
+                        return false;
+                    };
+                    return if matches!(*op, "callproperty" | "callpropvoid" | "callproplex") {
+                        rest.strip_prefix(mn)
+                            .and_then(|r| r.strip_prefix(' '))
+                            .is_some_and(|count| {
+                                !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())
+                            })
+                    } else {
+                        rest == mn
+                    };
+                }
+                if line.ends_with(':')
+                    || line.starts_with("catch ")
+                    || line == "returnvoid"
+                    || line == "returnvalue"
+                    || line.starts_with("jump")
+                    || line.starts_with("if")
+                    || line.starts_with("throw")
+                {
+                    return false;
+                }
+            }
+            false
         }
 
         let mut out = Vec::new();
@@ -1112,13 +1134,18 @@ pub(super) fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
                 out.push(token);
                 continue;
             }
-            if line.starts_with("findpropstrict ") && implicit_receiver_findpropstrict(lines, i) {
+            if line.starts_with("findpropstrict ") || line.starts_with("findproperty ") {
+                if receiver_lookup_lines(lines, i) {
+                    continue;
+                }
+                out.push(format!("receiver-lookup:{line}"));
                 continue;
             }
             // Anonymous private namespaces render the same source text after cleanup, so their
             // stable identity markers must be compared even on instructions whose opcode is
-            // otherwise handled only by the AST layer (e.g. getlex).
-            if line.contains("PrivateNamespace(null,\"#") {
+            // otherwise handled only by the AST layer (e.g. getlex). Lookup operands are compared
+            // separately: a receiver-only lookup never changes the member's own identity.
+            if line.contains("PrivateNamespace(null,\"#") && !line.starts_with("coerce ") {
                 out.push(format!("pns:{line}"));
                 continue;
             }
@@ -1150,6 +1177,8 @@ pub(super) fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
                 "convert_o" => out.push("op:convert_o".into()),
                 "convert_s" => out.push("op:convert_s".into()),
                 "convert_u" => out.push("op:convert_u".into()),
+                // Both E4X escape operations print as {expr}, but attribute and element escaping differ.
+                "esc_xattr" | "esc_xelem" => out.push(format!("op:{line}")),
                 "unplus" => out.push("op:unplus".into()),
                 "add_d" => out.push("op:add_d".into()),
                 "concat" => out.push("op:concat".into()),
@@ -1169,12 +1198,6 @@ pub(super) fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
                 other if other.starts_with("declocal_i ") => out.push("op:sub_i".into()),
                 other if other.starts_with("inclocal ") => out.push("op:inc_num".into()),
                 other if other.starts_with("inclocal_i ") => out.push("op:inc_i".into()),
-                other if other == "findpropstrict" || other.starts_with("findpropstrict ") => {
-                    out.push("op:findpropstrict".into())
-                }
-                other if other == "findproperty" || other.starts_with("findproperty ") => {
-                    out.push("op:findproperty".into())
-                }
                 other if other == "findpropglobal" || other.starts_with("findpropglobal ") => {
                     out.push("op:findpropglobal".into())
                 }
@@ -1257,6 +1280,26 @@ pub(super) fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
     }
 
     if semantic_op_tokens(a_lines) != semantic_op_tokens(b_lines) {
+        return false;
+    }
+
+    // The names looked up only with `op`. `x = 1` and `x(1)` look their receiver up where
+    // the equal `this.x = 1` and `this.x(1)` load `this`, so a lookup on one side alone is no
+    // change. `findpropstrict` and `findproperty` are different runtime lookup operations;
+    // switching a name between them in either direction must still be reported.
+    fn only_found_by<'a>(lines: &'a [String], op: &str, other: &str) -> BTreeSet<&'a str> {
+        let names = |op: &str| {
+            lines
+                .iter()
+                .filter_map(|l| l.strip_prefix(op))
+                .collect::<BTreeSet<_>>()
+        };
+        &names(op) - &names(other)
+    }
+    let (strict, plain) = ("findpropstrict ", "findproperty ");
+    if !only_found_by(a_lines, strict, plain).is_disjoint(&only_found_by(b_lines, plain, strict))
+        || !only_found_by(a_lines, plain, strict).is_disjoint(&only_found_by(b_lines, strict, plain))
+    {
         return false;
     }
 
@@ -2034,6 +2077,68 @@ mod numeric_and_update_tests {
         let coerce_obj = r#"coerce QName(PackageNamespace(""),"Object")"#;
         let coerce_str = r#"coerce QName(PackageNamespace(""),"String")"#;
         assert!(!se(&[coerce_obj], &[coerce_str]));
+    }
+
+    #[test]
+    fn structural_eq_preserves_lookup_target_and_strictness() {
+        use super::structural_eq;
+        let se = |one: &[&str], two: &[&str]| structural_eq(&lines(one), &lines(two));
+        let a = r##"QName(PrivateNamespace(null,"#h1"),"x")"##;
+        let b = r##"QName(PrivateNamespace(null,"#h2"),"x")"##;
+        let access = format!("getproperty {b}");
+        // The lookup selects the scope object and the access selects the member; changing
+        // only the lookup's private namespace target is observable.
+        assert!(!se(
+            &[&format!("findpropstrict {a}"), &access],
+            &[&format!("findpropstrict {b}"), &access],
+        ));
+        // A strict lookup and a plain lookup of the same multiname are different operations;
+        // swapping them between positions must not fold as a set of names.
+        let name = r#"QName(PackageNamespace(""),"x")"#;
+        let strict = format!("findpropstrict {name}");
+        let plain = format!("findproperty {name}");
+        assert!(!se(
+            &[&strict, "pop", &plain, "pop"],
+            &[&plain, "pop", &strict, "pop"],
+        ));
+    }
+
+    #[test]
+    fn structural_eq_folds_implicit_this_with_arguments() {
+        use super::structural_eq;
+        let se = |one: &[&str], two: &[&str]| structural_eq(&lines(one), &lines(two));
+        let name = r##"QName(PrivateNamespace(null,"#h1"),"go")"##;
+        let call = format!("callpropvoid {name} 1");
+        let set = format!("initproperty {name}");
+        for (lookup, end) in [("findpropstrict", &call), ("findproperty", &set)] {
+            let found = format!("{lookup} {name}");
+            assert!(
+                se(
+                    &[&found, "pushstring \"a\"", end],
+                    &["getlocal this", "pushstring \"a\"", end]
+                ),
+                "{lookup} must fold with an explicit receiver and arguments"
+            );
+        }
+        let get = format!("getproperty {name}");
+        assert!(se(&[&get], &["getlocal this", &get]));
+        let lex = format!("getlex {name}");
+                assert!(!se(&[&lex], &["getlocal this", &get]),
+            "getlex using another private name must not fold with getproperty");
+        assert!(!se(&[&lex], &[&lex.replace("#h1", "#h2")]));
+    }
+
+    #[test]
+    fn structural_eq_distinguishes_strict_and_plain_lookup() {
+        use super::structural_eq;
+        let se = |one: &[&str], two: &[&str]| structural_eq(&lines(one), &lines(two));
+        let name = r#"QName(PackageNamespace(""),"x")"#;
+        let strict = format!("findpropstrict {name}");
+        let plain = format!("findproperty {name}");
+        assert!(!se(&[&strict, "returnvalue"], &[&plain, "returnvalue"]));
+        assert!(!se(&[&plain, "returnvalue"], &[&strict, "returnvalue"]));
+        assert!(se(&[&strict, "returnvalue"], &[&strict, "returnvalue"]));
+        assert!(se(&[&plain, "returnvalue"], &[&plain, "returnvalue"]));
     }
 
     #[test]

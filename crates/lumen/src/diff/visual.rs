@@ -91,15 +91,12 @@ impl Default for VisualRenderLimits {
 /// of the diff verdict. Tags are indexed once per side instead of one walk per image.
 ///
 /// Returns every pair in report order and keeps all encoded PNGs in memory for the whole
-/// batch. It renders sequentially and applies the default limits with
-/// [`VisualBudgetPolicy::Skip`]. Pairs
-/// that no longer fit the pixel or output budget are skipped in report order, like
-/// undecodable images. Use [`render_visual_diffs_with_limits`],
-/// [`render_visual_diffs_with_pool`], or [`render_visual_diffs_with_threads`] to choose a
-/// different concurrency, reuse a pool, or surface budget violations as errors. For large
+/// batch. It renders sequentially and without limits, so no pair is left out. Use
+/// [`render_visual_diffs_with_limits`], [`render_visual_diffs_with_pool`], or
+/// [`render_visual_diffs_with_threads`] for a different concurrency or a budget. For large
 /// exports without accumulation, use [`try_for_each_visual_diff`].
 pub fn render_visual_diffs(old: &Swf, new: &Swf, report: &DiffReport) -> Vec<VisualDiff> {
-    let limits = VisualRenderLimits::skip_default();
+    let limits = VisualRenderLimits::unlimited();
     let hooks = noop_hooks();
     render_visual_diffs_global(
         old,
