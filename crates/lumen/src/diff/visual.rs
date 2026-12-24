@@ -106,7 +106,7 @@ pub fn render_visual_diffs(old: &Swf, new: &Swf, report: &DiffReport) -> Vec<Vis
         &limits,
         &hooks,
     )
-    .unwrap_or_default()
+    .expect("unlimited visual rendering cannot exceed its budget")
 }
 
 /// Like [`render_visual_diffs`], but returns a [`Result`] so budget violations can be
@@ -1256,6 +1256,29 @@ mod tests {
         assert_eq!(
             public.iter().map(|v| v.key.as_str()).collect::<Vec<_>>(),
             expected_keys
+        );
+    }
+
+    #[test]
+    fn default_visual_rendering_keeps_every_pair_between_budget_and_unlimited() {
+        // 33 pairs of 1920x1080 exceed DEFAULT_VISUAL_PIXEL_BUDGET if both sides are counted;
+        // the default API promises the full batch, while same limits with Skip truncate it.
+        let dims: Vec<(u16, u16, u16)> = (0..33).map(|i| (i as u16 + 1, 1920, 1080)).collect();
+        let (old, new, report) = changed_images(&dims);
+        let all = render_visual_diffs(&old, &new, &report);
+        assert_eq!(all.len(), dims.len(), "default must not silently omit pairs");
+        let truncated = render_visual_diffs_with_limits(
+            &old,
+            &new,
+            &report,
+            1,
+            &VisualRenderLimits::skip_default(),
+        )
+        .unwrap();
+        assert!(
+            truncated.len() < dims.len(),
+            "fixture must exceed the default pixel budget; got {}",
+            truncated.len()
         );
     }
 
