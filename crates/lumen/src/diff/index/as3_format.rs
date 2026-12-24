@@ -330,8 +330,38 @@ fn enqueue_class_methods(
     }
 }
 
-/// Reachable method graph restricted strictly to `newfunction` (`0x40`) closures, body traits,
-/// and classes nested inside body/class traits (never `callstatic` `0x44`).
+/// Methods that have their own diff unit (initializers and trait methods anywhere in the ABC).
+fn structurally_owned_methods(abc: &Abc) -> BTreeSet<usize> {
+    fn note(owned: &mut BTreeSet<usize>, traits: &[Trait]) {
+        for t in traits {
+            if let Some(method) = t.method() {
+                owned.insert(method);
+            }
+        }
+    }
+    let mut owned = BTreeSet::new();
+    for script in &abc.scripts {
+        owned.insert(script.init);
+        note(&mut owned, &script.traits);
+    }
+    for inst in &abc.instances {
+        owned.insert(inst.iinit);
+        note(&mut owned, &inst.traits);
+    }
+    for cls in &abc.classes {
+        owned.insert(cls.cinit);
+        note(&mut owned, &cls.traits);
+    }
+    for body in &abc.bodies {
+        note(&mut owned, &body.traits);
+    }
+    owned
+}
+
+/// Reachable method graph: `newfunction` (`0x40`) closures, body traits, classes nested inside
+/// body/class traits, and `callstatic` (`0x44`) targets that have no trait/initializer owner.
+/// Owned callees already have their own diff unit, so following them here would dirty the
+/// caller when only the callee changes; an ownerless callee has no other unit to report it.
 pub(in crate::diff) fn method_graph(abc: &Abc, pools: &AbcFastPools, root: usize) -> MethodGraph {
     let mut methods = Vec::new();
     let mut pending = vec![root];
@@ -346,7 +376,17 @@ pub(in crate::diff) fn method_graph(abc: &Abc, pools: &AbcFastPools, root: usize
             enqueue_trait_targets(abc, pools, &body.traits, &mut seen_classes, &mut pending);
             pending.extend(decoded.items.iter().rev().filter_map(|item| {
                 let ins = item.as_instruction()?;
-                (ins.code == 0x40).then(|| ins.operands.first().copied()).flatten().map(|m| m as usize)
+                if ins.code == 0x40 {
+                    return ins.operands.first().copied().map(|m| m as usize);
+                }
+                (ins.code == 0x44)
+                    .then(|| ins.operands.first().copied().map(|m| m as usize))
+                    .flatten()
+                    .filter(|target| {
+                        // Scan ownership once per ABC, only if a graph actually uses callstatic.
+                        let owned = pools.owned_methods.get_or_init(|| structurally_owned_methods(abc));
+                        !owned.contains(target)
+                    })
             }));
             decoded
         });
@@ -643,6 +683,30 @@ mod tests {
         }];
         abc.body_of = vec![Some(0)];
         abc
+    }
+
+    #[test]
+    fn callstatic_ownership_is_lazy_and_shared_across_roots() {
+        let mut abc = activation_abc(vec![]);
+        abc.bodies[0].code = vec![0x47];
+        for method in 1..=2 {
+            abc.methods.push(abc.methods[0].clone());
+            let mut body = abc.bodies[0].clone();
+            body.method = method;
+            // Both roots call the script initializer (owned) and the other helper (unowned).
+            body.code = vec![0x20, 0x44, 0, 0, 0x29, 0x20, 0x44, 3 - method as u8, 0, 0x29, 0x47];
+            abc.bodies.push(body);
+            abc.body_of.push(Some(method));
+        }
+        abc.scripts.push(crate::abc::Script { init: 0, traits: vec![] });
+        let pools = AbcFastPools::new(&abc);
+        assert_eq!(method_graph(&abc, &pools, 0).len(), 1);
+        assert!(pools.owned_methods.get().is_none());
+        for root in [1, 2] {
+            let graph = method_graph(&abc, &pools, root);
+            assert_eq!(graph.iter().map(|m| m.0).collect::<Vec<_>>(), [root, 3 - root]);
+            assert_eq!(pools.owned_methods.get().unwrap(), &BTreeSet::from([0]));
+        }
     }
 
     #[test]

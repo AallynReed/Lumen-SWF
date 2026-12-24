@@ -8,8 +8,8 @@ mod support;
 
 use lumen::abc::{ns_kind, pool, Abc, Class, Instance, Script, Trait, TraitData};
 use lumen::diff::{
-    diff_swfs, write_json, write_stat, write_unified, DiffKind, DiffOptions, DiffReport,
-    RenderOptions, ScriptChange, SemanticVerdict,
+    diff_swfs, write_json, write_stat, write_unified, CodeViewKind, DiffKind, DiffLine,
+    DiffOptions, DiffReport, RenderOptions, ScriptChange, SemanticVerdict,
 };
 use lumen::export::Kind;
 use lumen::tags::code;
@@ -18,6 +18,10 @@ use support::method;
 
 fn movie(frame_rate: f32, tags: Vec<Tag>) -> Swf {
     support::build_swf(10, frame_rate, 100, tags)
+}
+
+fn abc2_tag(abc: &Abc) -> Tag {
+    support::do_abc2_tag_from_abc(0, b"", abc)
 }
 
 /// A one-class script whose instance initializer registers `handler` on `frame` via
@@ -116,9 +120,7 @@ fn configured_frame_event_movie(
             metadata: vec![],
         }],
     });
-    let mut bytes = vec![0; 5];
-    bytes.extend(abc.to_bytes());
-    movie(frame_rate, vec![Tag::new(code::DO_ABC2, bytes)])
+    movie(frame_rate, vec![abc2_tag(&abc)])
 }
 
 fn labeled_frame_event_movie(
@@ -273,9 +275,7 @@ fn added_registration_is_not_a_shift() {
                 metadata: vec![],
             }],
         });
-        let mut bytes = vec![0; 5];
-        bytes.extend(abc.to_bytes());
-        movie(24.0, vec![Tag::new(code::DO_ABC2, bytes)])
+        movie(24.0, vec![abc2_tag(&abc)])
     };
     let registered = frame_event_movie(24.0, 3, "onEnter", &[]);
     let report = diff_swfs(&none, &registered, &scripts()).unwrap();
@@ -411,9 +411,7 @@ fn odd_argument_count_degrades_to_no_assertions() {
             metadata: vec![],
         }],
     });
-    let mut bytes = vec![0; 5];
-    bytes.extend(abc.to_bytes());
-    let new = movie(24.0, vec![Tag::new(code::DO_ABC2, bytes)]);
+    let new = movie(24.0, vec![abc2_tag(&abc)]);
 
     let report = diff_swfs(&old, &new, &scripts()).unwrap();
     assert!(
@@ -429,22 +427,51 @@ fn odd_argument_count_degrades_to_no_assertions() {
         (0, 0),
         "degrading frame events must not drop the normal class/function: {report:#?}"
     );
-    let ScriptChange::Modified { units, .. } = &report.scripts[0].change else {
+    let ScriptChange::Modified { structure, units } = &report.scripts[0].change else {
         panic!("expected Modified Hero script: {report:#?}");
     };
-    assert!(
-        units
-            .iter()
-            .any(|u| u.name.contains("instance initializer")),
-        "constructor change must stay visible: {units:#?}"
+    assert!(structure.is_empty(), "{report:#?}");
+    assert_eq!(
+        units.iter().map(|u| (u.name.as_str(), u.verdict)).collect::<Vec<_>>(),
+        [
+            (
+                "instance initializer",
+                SemanticVerdict::Changed { signature: false, metadata: false, body: true }
+            ),
+            (
+                "onEnter",
+                SemanticVerdict::Changed { signature: false, metadata: false, body: true }
+            ),
+        ],
+        "{report:#?}"
     );
-    assert!(
-        units.iter().any(|u| {
-            u.name.ends_with("onEnter")
-                && matches!(u.verdict, SemanticVerdict::Changed { body: true, .. })
-        }),
-        "the normal handler function must stay visible while frame events degrade: {units:#?}"
+    for unit in units {
+        assert_eq!(unit.views.len(), 1, "{unit:#?}");
+        assert_eq!(unit.views[0].kind, CodeViewKind::As, "{unit:#?}");
+        assert!(
+            unit.views[0].hunks.iter().any(|hunk| !hunk.lines.is_empty()),
+            "degraded frame events must keep real hunks: {unit:#?}"
+        );
+    }
+    let handler_lines: Vec<(char, &str)> = units[1].views[0]
+        .hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .map(|line| match line {
+            DiffLine::Context(text) => (' ', text.as_str()),
+            DiffLine::Delete(text) => ('-', text.as_str()),
+            DiffLine::Insert(text) => ('+', text.as_str()),
+        })
+        .collect();
+    assert_eq!(
+        handler_lines,
+        vec![
+            (' ', "signature method [attributes 0] () -> * [flags 00]"),
+            ('+', "return 42;"),
+        ],
+        "the handler body edit must render its exact hunk lines"
     );
+    assert_eq!(report.summary.modified, 1, "{report:#?}");
 }
 
 // 6. Two different handlers on the same frame: ambiguous order, no shift assertions. A healthy
@@ -546,9 +573,7 @@ fn two_handlers_on_one_frame_degrade_to_no_assertions() {
                 metadata: vec![],
             }],
         });
-        let mut bytes = vec![0; 5];
-        bytes.extend(abc.to_bytes());
-        movie(24.0, vec![Tag::new(code::DO_ABC2, bytes)])
+        movie(24.0, vec![abc2_tag(&abc)])
     };
 
     // Positive control in the same fixture layout: without the same-frame conflict, both the
@@ -580,16 +605,47 @@ fn two_handlers_on_one_frame_degrade_to_no_assertions() {
         (0, 0),
         "degrading frame events must not drop the class or its functions: {report:#?}"
     );
-    let ScriptChange::Modified { units, .. } = &report.scripts[0].change else {
+    let ScriptChange::Modified { structure, units } = &report.scripts[0].change else {
         panic!("expected Modified Hero script: {report:#?}");
     };
-    assert!(
-        units.iter().any(|u| {
-            u.name.ends_with("third")
-                && matches!(u.verdict, SemanticVerdict::Changed { body: true, .. })
-        }),
-        "the normal third function must remain visible while frame events degrade: {units:#?}"
+    assert!(structure.is_empty(), "{report:#?}");
+    assert_eq!(
+        units.iter().map(|u| (u.name.as_str(), u.verdict)).collect::<Vec<_>>(),
+        [
+            (
+                "instance initializer",
+                SemanticVerdict::Changed { signature: false, metadata: false, body: true }
+            ),
+            (
+                "third",
+                SemanticVerdict::Changed { signature: false, metadata: false, body: true }
+            ),
+        ],
+        "{report:#?}"
     );
+    for unit in units {
+        assert_eq!(unit.views.len(), 1, "{unit:#?}");
+        assert_eq!(unit.views[0].kind, CodeViewKind::As, "{unit:#?}");
+        assert!(
+            unit.views[0].hunks.iter().any(|hunk| !hunk.lines.is_empty()),
+            "degraded frame events must keep real hunks: {unit:#?}"
+        );
+    }
+    let third_lines: Vec<(char, &str)> = units[1].views[0]
+        .hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .map(|line| match line {
+            DiffLine::Context(text) => (' ', text.as_str()),
+            DiffLine::Delete(text) => ('-', text.as_str()),
+            DiffLine::Insert(text) => ('+', text.as_str()),
+        })
+        .collect();
+    assert!(
+        third_lines.contains(&('-', "return 1;")) && third_lines.contains(&('+', "return 2;")),
+        "{third_lines:?}"
+    );
+    assert_eq!(report.summary.modified, 1, "{report:#?}");
 }
 
 // 6b. Namespace-qualified handlers: two instance traits with the same local name in
@@ -648,9 +704,7 @@ fn namespace_qualified_handlers_keep_their_qualification_in_shifts() {
                 metadata: vec![],
             }],
         });
-        let mut bytes = vec![0; 5];
-        bytes.extend(abc.to_bytes());
-        movie(24.0, vec![Tag::new(code::DO_ABC2, bytes)])
+        movie(24.0, vec![abc2_tag(&abc)])
     };
     let old = make(2, false);
     let new = make(7, true);
@@ -715,9 +769,7 @@ fn accessor_handler_resolves_to_getter_and_shifts() {
                 metadata: vec![],
             }],
         });
-        let mut bytes = vec![0; 5];
-        bytes.extend(abc.to_bytes());
-        movie(24.0, vec![Tag::new(code::DO_ABC2, bytes)])
+        movie(24.0, vec![abc2_tag(&abc)])
     };
     let old = make(2, false);
     let new = make(7, true);
@@ -741,7 +793,51 @@ fn renamed_handler_is_semantic_not_a_shift() {
         shifts_of(&report).is_empty(),
         "renamed custom handler must not pair into a shift even when frame moves: {report:#?}"
     );
-    assert!(report.has_differences(), "{report:#?}");
+    assert_eq!(report.scripts.len(), 1, "{report:#?}");
+    assert_eq!(report.scripts[0].key, "Hero", "{report:#?}");
+    let ScriptChange::Modified { structure, units } = &report.scripts[0].change else {
+        panic!("expected Modified Hero script: {report:#?}");
+    };
+    assert!(structure.is_empty(), "{report:#?}");
+    assert_eq!(
+        units.iter().map(|u| (u.name.as_str(), u.verdict)).collect::<Vec<_>>(),
+        [
+            ("first", SemanticVerdict::Removed),
+            (
+                "instance initializer",
+                SemanticVerdict::Changed { signature: false, metadata: false, body: true }
+            ),
+            ("second", SemanticVerdict::Added),
+        ],
+        "{report:#?}"
+    );
+    for unit in units {
+        assert_eq!(unit.views.len(), 1, "{unit:#?}");
+        assert_eq!(unit.views[0].kind, CodeViewKind::As, "{unit:#?}");
+        assert!(!unit.views[0].hunks.is_empty(), "{unit:#?}");
+    }
+    let initializer = &units[1];
+    let initializer_lines: Vec<(char, &str)> = initializer.views[0]
+        .hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .map(|line| match line {
+            DiffLine::Context(text) => (' ', text.as_str()),
+            DiffLine::Delete(text) => ('-', text.as_str()),
+            DiffLine::Insert(text) => ('+', text.as_str()),
+        })
+        .collect();
+    assert!(
+        initializer_lines.contains(&('-', "addFrameScript(2,first);"))
+            && initializer_lines.contains(&('+', "addFrameScript(7,second);")),
+        "{initializer:#?}"
+    );
+    assert_eq!(report.summary.modified, 1, "{report:#?}");
+    assert_eq!(
+        (report.summary.added, report.summary.removed, report.summary.renamed),
+        (0, 0, 0),
+        "{report:#?}"
+    );
 }
 
 // 8. The seconds figure appears on the rendered line when both root frame rates agree.
@@ -927,6 +1023,155 @@ fn renamed_generated_class_shows_both_names() {
     assert_eq!(shift.class, "New_Hero -> Old_Hero", "{reverse:#?}");
     assert_eq!(shift.method, "frame64 -> frame30", "{reverse:#?}");
     assert_eq!((shift.old_frame, shift.new_frame), (64, 30));
+}
+
+fn encode_u30(out: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+/// A one-class `Hero` movie whose constructor registers `onEnter` using the exact
+/// `frame_producer` bytes before `getlex onEnter; callpropvoid addFrameScript 2`. All pool
+/// references use canonical u30 encoding, so the frame literal is the only variable part.
+fn encoded_frame_event_movie(frame_rate: f32, frame_producer: &[u8]) -> Swf {
+    let mut abc = Abc::empty();
+    let script_init = method(&mut abc, &[0x47]);
+    let cinit = method(&mut abc, &[0x47]);
+    let iinit = method(&mut abc, &[0x47]);
+    let on_enter = method(&mut abc, &[0x47]);
+    let pkg = pool::ns(&mut abc, ns_kind::PACKAGE, "");
+    let cls_qname = pool::qname(&mut abc, pkg, "Hero");
+    let handler_qname = pool::qname(&mut abc, pkg, "onEnter");
+    let call_mn = pool::qname(&mut abc, pkg, "addFrameScript");
+    let mut code = vec![0x5d];
+    encode_u30(&mut code, call_mn as u32);
+    code.extend_from_slice(frame_producer);
+    code.push(0x60);
+    encode_u30(&mut code, handler_qname as u32);
+    code.push(0x4f);
+    encode_u30(&mut code, call_mn as u32);
+    code.push(2);
+    code.push(0x47);
+    abc.bodies[iinit].code = code;
+    abc.instances.push(Instance {
+        name: cls_qname,
+        super_name: 0,
+        flags: 0,
+        protected_ns: 0,
+        interfaces: vec![],
+        iinit,
+        traits: vec![Trait {
+            name: handler_qname,
+            attrs: 0,
+            data: TraitData::Method {
+                disp_id: 0,
+                method: on_enter,
+            },
+            metadata: vec![],
+        }],
+    });
+    abc.classes.push(Class {
+        cinit,
+        traits: vec![],
+    });
+    abc.scripts.push(Script {
+        init: script_init,
+        traits: vec![Trait {
+            name: cls_qname,
+            attrs: 0,
+            data: TraitData::Class {
+                slot_id: 0,
+                class: 0,
+            },
+            metadata: vec![],
+        }],
+    });
+    movie(frame_rate, vec![abc2_tag(&abc)])
+}
+
+fn assert_constructor_changed(report: &DiffReport) {
+    assert_eq!(report.scripts.len(), 1, "{report:#?}");
+    assert_eq!(report.scripts[0].key, "Hero", "{report:#?}");
+    let ScriptChange::Modified { units, .. } = &report.scripts[0].change else {
+        panic!("expected Modified Hero script: {report:#?}");
+    };
+    assert_eq!(units.len(), 1, "only the constructor changed: {report:#?}");
+    let unit = &units[0];
+    assert!(unit.name.contains("instance initializer"), "{report:#?}");
+    assert_eq!(
+        unit.verdict,
+        SemanticVerdict::Changed {
+            signature: false,
+            metadata: false,
+            body: true
+        },
+        "{report:#?}"
+    );
+    assert!(!unit.views.is_empty(), "{report:#?}");
+    assert!(
+        unit.views
+            .iter()
+            .any(|view| view.hunks.iter().any(|hunk| !hunk.lines.is_empty())),
+        "the constructor change must render a non-empty hunk: {report:#?}"
+    );
+}
+
+#[test]
+fn pushbyte_and_pushshort_frame_literal_boundaries_are_read_exactly() {
+    let old = frame_event_movie(24.0, 2, "onEnter", &[]);
+    // bytes for pushshort/u30 boundaries:
+    // 127 = 0x7f; 128 = 0x80 0x01; 32767 = 0xff 0xff 0x01.
+    let cases: [(&str, Vec<u8>, i32); 4] = [
+        ("pushbyte 127", vec![0x24, 0x7f], 128),
+        ("pushshort 127", vec![0x25, 0x7f], 128),
+        ("pushshort 128", vec![0x25, 0x80, 0x01], 129),
+        ("pushshort 32767", vec![0x25, 0xff, 0xff, 0x01], 32768),
+    ];
+    for (label, producer, expected_frame) in cases {
+        let new = encoded_frame_event_movie(24.0, &producer);
+        let report = diff_swfs(&old, &new, &scripts()).unwrap();
+        assert_eq!(
+            shifts_of(&report),
+            vec![("onEnter".into(), 3, expected_frame)],
+            "{label}: {report:#?}"
+        );
+        assert_eq!(shifted_summary(&report), 1, "{label}: {report:#?}");
+        assert_constructor_changed(&report);
+    }
+}
+
+#[test]
+fn invalid_pushbyte_and_pushshort_frame_literals_degrade_without_shifts() {
+    let old = frame_event_movie(24.0, 2, "onEnter", &[]);
+    // pushbyte 128 is not encodable as a positive signed byte; 0x80 decodes as -128, 0xff
+    // as -1. pushshort 32768 and 65535 sign-extend negative, and a missing operand cannot be
+    // vouched for. Every invalid producer degrades the whole pack instead of leaking a shift.
+    let invalid: [(&str, &[u8]); 5] = [
+        ("pushbyte 128 (signed -128)", &[0x24, 0x80]),
+        ("pushbyte 0xff (signed -1)", &[0x24, 0xff]),
+        ("pushshort 32768 (signed -32768)", &[0x25, 0x80, 0x80, 0x02]),
+        ("pushshort 65535 (signed -1)", &[0x25, 0xff, 0xff, 0x03]),
+        ("pushshort missing operand", &[0x25]),
+    ];
+    for (label, producer) in invalid {
+        let new = encoded_frame_event_movie(24.0, producer);
+        let report = diff_swfs(&old, &new, &scripts()).unwrap();
+        assert!(
+            shifts_of(&report).is_empty(),
+            "{label} must degrade frame events: {report:#?}"
+        );
+        assert_eq!(shifted_summary(&report), 0, "{label}: {report:#?}");
+        assert_constructor_changed(&report);
+    }
 }
 
 // 16. Lock the JSON contract: `addFrameScript(2, ...)` -> `addFrameScript(7, ...)` emits

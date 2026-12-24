@@ -233,6 +233,11 @@ fn disassemble_raw_impl(code: &[u8], handlers: &[usize], dialect: Dialect) -> Ra
     let mut found: Vec<Instruction> = Vec::new();
     let mut decode_error = false;
     let mut overlap_error = false;
+    // An exception handler target past the end of the code cannot decode to an instruction;
+    // treat it as an undecodable body so raw and linear recovery agree on `has_failures`.
+    if handlers.iter().any(|&handler| handler > n) {
+        decode_error = true;
+    }
     let mut addresses: VecDeque<usize> = VecDeque::from(vec![0]);
     addresses.extend(handlers.iter().copied());
     let mut switches: VecDeque<usize> = Default::default();

@@ -10,9 +10,11 @@ use lumen::diff::{
     DiffOptions, DiffReport, RenderOptions, ScriptChange, ScriptMode, SemanticVerdict,
 };
 use lumen::export::Kind;
+use lumen::io::Writer;
 use lumen::tags::code;
-use lumen::{Swf, Tag};
+use lumen::{Compression, SaveOptions, Swf, Tag};
 use support::method;
+use support::abc_validate::AbcFixtureDefectKind as Defect;
 
 fn swf(tags: Vec<Tag>) -> Swf {
     support::build_swf(10, 24.0, 1, tags)
@@ -145,9 +147,7 @@ fn multi_class_abc_layout(
         init: script_init,
         traits,
     });
-    let mut bytes = vec![0; 5];
-    bytes.extend(abc.to_bytes());
-    swf(vec![Tag::new(code::DO_ABC2, bytes)])
+    swf(vec![support::do_abc2_tag_from_abc(0, b"", &abc)])
 }
 
 fn scripts() -> DiffOptions {
@@ -362,11 +362,16 @@ fn top_level_slot_changes_are_mirror_symmetric() {
 
 // -- Explicit incompleteness and raw-ABC fallback -------------------------------------------
 
-/// A DoABC2 tag whose payload is not a parsable ABC.
+/// A DoABC2 tag whose payload is not a parsable ABC. The deliberate corruption is declared
+/// explicitly so validation still rejects it and catches any extra accidental damage.
 fn broken_abc(payload: &[u8]) -> Tag {
-    let mut bytes = vec![0; 5];
-    bytes.extend_from_slice(payload);
-    Tag::new(code::DO_ABC2, bytes)
+    support::do_abc2_tag_with_defects(
+        0,
+        b"",
+        payload,
+        "deliberately unparsable ABC fixture",
+        &[Defect::Malformed],
+    )
 }
 
 #[test]
@@ -558,6 +563,323 @@ fn a_parseable_abc_with_untrusted_coverage_is_incomplete() {
     assert!(report.incomplete[0].reason.contains("coverage"));
 }
 
+fn outer_raw_bytes(movie: &Swf) -> Vec<u8> {
+    movie
+        .save(&SaveOptions {
+            compression: Compression::None,
+            encrypt: false,
+        })
+        .unwrap()
+}
+
+fn valid_outer_movie() -> Swf {
+    abc_swf(
+        0,
+        "main",
+        &single_class_abc("Example", 0, &[0x24, 7, 0x48], 0, 2, vec![], |_| {}),
+    )
+}
+
+fn declared_outer_movie(extra_bytes: u32) -> Swf {
+    let valid = valid_outer_movie();
+    let mut raw = outer_raw_bytes(&valid);
+    let declared = u32::from_le_bytes(raw[4..8].try_into().unwrap()) + extra_bytes;
+    raw[4..8].copy_from_slice(&declared.to_le_bytes());
+    let movie = Swf::parse(&raw).unwrap();
+    assert!(
+        movie.warnings.iter().any(|w| w.contains("shorter than its header says")),
+        "declared length mismatch must be diagnosed: {:?}", movie.warnings
+    );
+    movie
+}
+
+/// Malformed *outer* SWF raw bytes: truncation leaves the final DoABC2 tag cut off. The report
+/// stays explicit about incompleteness, compares the raw tag forensics, pins the failing side,
+/// and mirrors when the inputs are swapped.
+#[test]
+fn truncated_outer_swf_raw_bytes_report_incomplete_raw_side_and_reverse() {
+    let valid = valid_outer_movie();
+    let valid_raw = outer_raw_bytes(&valid);
+    // support::build_swf appends SHOW_FRAME + END after the DoABC2; cutting 5 bytes removes
+    // both trailing tags plus one body byte of the DoABC2, so the parser marks it truncated.
+    let truncated_a_raw = valid_raw[..valid_raw.len() - 5].to_vec();
+    let truncated_b_raw = valid_raw[..valid_raw.len() - 6].to_vec();
+    let truncated_a = Swf::parse(&truncated_a_raw).unwrap();
+    let truncated_b = Swf::parse(&truncated_b_raw).unwrap();
+    assert!(
+        truncated_a
+            .timeline
+            .tags
+            .iter()
+            .any(|tag| tag.code == code::DO_ABC2 && tag.error.is_some()),
+        "truncation must cut into the DoABC2 tag"
+    );
+
+    // Two differently truncated raw files: both sides are incomplete at [0], and the raw
+    // tag evidence differs (declared length / retained body).
+    let forward = diff_swfs(&truncated_a, &truncated_b, &scripts()).unwrap();
+    assert_eq!(forward.incomplete.len(), 1, "{forward:#?}");
+    assert_eq!(forward.incomplete[0].side, "both", "{forward:#?}");
+    assert_eq!(forward.incomplete[0].location, "[0]", "{forward:#?}");
+    assert_eq!(forward.incomplete[0].raw_bytes_differ, Some(true), "{forward:#?}");
+    assert!(forward.has_differences(), "{forward:#?}");
+    assert!(!forward.is_complete(), "{forward:#?}");
+    let reverse = diff_swfs(&truncated_b, &truncated_a, &scripts()).unwrap();
+    assert_eq!(reverse.incomplete.len(), 1, "{reverse:#?}");
+    assert_eq!(reverse.incomplete[0].side, "both", "{reverse:#?}");
+    assert_eq!(reverse.incomplete[0].raw_bytes_differ, Some(true), "{reverse:#?}");
+    assert_eq!(forward.incomplete[0].location, reverse.incomplete[0].location);
+
+    // Identical truncated bytes: still incomplete, but raw bytes are identical so there is
+    // no diff verdict.
+    let identical = diff_swfs(&truncated_a, &truncated_a, &scripts()).unwrap();
+    assert_eq!(identical.incomplete.len(), 1, "{identical:#?}");
+    assert_eq!(identical.incomplete[0].side, "both", "{identical:#?}");
+    assert_eq!(identical.incomplete[0].raw_bytes_differ, Some(false), "{identical:#?}");
+    assert!(!identical.has_differences(), "{identical:#?}");
+    assert!(!identical.is_complete(), "{identical:#?}");
+
+    // One-sided truncation: only the broken side is incomplete (raw_bytes_differ None), the
+    // retained partial ABC loses its trailing run body (Modified forward, mirrored reverse),
+    // and the side flips.
+    let forward = diff_swfs(&truncated_a, &valid, &scripts()).unwrap();
+    assert_eq!(forward.incomplete.len(), 1, "{forward:#?}");
+    assert_eq!(forward.incomplete[0].side, "old", "{forward:#?}");
+    assert_eq!(forward.incomplete[0].location, "[0]", "{forward:#?}");
+    assert!(forward.incomplete[0].reason.contains("coverage"), "{forward:#?}");
+    assert_eq!(forward.incomplete[0].raw_bytes_differ, None, "{forward:#?}");
+    assert_eq!(forward.scripts.len(), 1, "{forward:#?}");
+    assert_eq!(forward.scripts[0].key, "demo.Example");
+    let ScriptChange::Modified { units, .. } = &forward.scripts[0].change else {
+        panic!("expected Modified demo.Example: {forward:#?}");
+    };
+    assert_eq!(units.len(), 1, "{forward:#?}");
+    assert_eq!(units[0].name, "static run");
+    assert_eq!(
+        units[0].verdict,
+        SemanticVerdict::Changed { signature: false, metadata: false, body: true },
+        "{forward:#?}"
+    );
+    let forward_lines: Vec<(char, &str)> = units[0].views[0]
+        .hunks
+        .iter()
+        .flat_map(|h| &h.lines)
+        .map(|l| match l {
+            DiffLine::Context(t) => (' ', t.as_str()),
+            DiffLine::Delete(t) => ('-', t.as_str()),
+            DiffLine::Insert(t) => ('+', t.as_str()),
+        })
+        .collect();
+    assert!(forward_lines.contains(&('+', "return 7;")), "{forward_lines:?}");
+    assert!(
+        forward
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("old SWF:") && w.contains("shorter than its header says")),
+        "{forward:#?}"
+    );
+
+    let reverse = diff_swfs(&valid, &truncated_a, &scripts()).unwrap();
+    assert_eq!(reverse.incomplete.len(), 1, "{reverse:#?}");
+    assert_eq!(reverse.incomplete[0].side, "new", "{reverse:#?}");
+    assert_eq!(reverse.incomplete[0].location, forward.incomplete[0].location);
+    assert_eq!(reverse.incomplete[0].raw_bytes_differ, None, "{reverse:#?}");
+    assert!(reverse.incomplete[0].reason.contains("coverage"), "{reverse:#?}");
+    assert_eq!(reverse.scripts.len(), 1, "{reverse:#?}");
+    assert_eq!(reverse.scripts[0].key, "demo.Example");
+    let ScriptChange::Modified { units, .. } = &reverse.scripts[0].change else {
+        panic!("expected Modified demo.Example: {reverse:#?}");
+    };
+    assert_eq!(units.len(), 1, "{reverse:#?}");
+    assert_eq!(
+        units[0].verdict,
+        SemanticVerdict::Changed { signature: false, metadata: false, body: true },
+        "{reverse:#?}"
+    );
+    let reverse_lines: Vec<(char, &str)> = units[0].views[0]
+        .hunks
+        .iter()
+        .flat_map(|h| &h.lines)
+        .map(|l| match l {
+            DiffLine::Context(t) => (' ', t.as_str()),
+            DiffLine::Delete(t) => ('-', t.as_str()),
+            DiffLine::Insert(t) => ('+', t.as_str()),
+        })
+        .collect();
+    assert!(reverse_lines.contains(&('-', "return 7;")), "{reverse_lines:?}");
+    assert!(
+        reverse
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("new SWF:") && w.contains("shorter than its header says")),
+        "{reverse:#?}"
+    );
+}
+
+/// Malformed outer SWF declared file length: the container reports fewer payload bytes than
+/// its header promises, so a parseable ABC is marked coverage-incomplete. The ABC tag bytes
+/// themselves stay equal, so two malformed sides have identical raw tag evidence.
+#[test]
+fn declared_outer_swf_length_reports_incomplete_coverage_side_and_reverse() {
+    let valid = valid_outer_movie();
+    let malformed = declared_outer_movie(16);
+
+    let forward = diff_swfs(&malformed, &valid, &scripts()).unwrap();
+    assert_eq!(forward.incomplete.len(), 1, "{forward:#?}");
+    assert_eq!(forward.incomplete[0].side, "old", "{forward:#?}");
+    assert_eq!(forward.incomplete[0].location, "[0]", "{forward:#?}");
+    assert_eq!(forward.incomplete[0].raw_bytes_differ, None, "{forward:#?}");
+    assert!(forward.incomplete[0].reason.contains("coverage"), "{forward:#?}");
+    assert!(forward.scripts.is_empty(), "the intact ABC still pairs cleanly: {forward:#?}");
+    assert!(forward.has_differences(), "{forward:#?}");
+    assert!(!forward.is_complete(), "{forward:#?}");
+
+    let reverse = diff_swfs(&valid, &malformed, &scripts()).unwrap();
+    assert_eq!(reverse.incomplete.len(), 1, "{reverse:#?}");
+    assert_eq!(reverse.incomplete[0].side, "new", "{reverse:#?}");
+    assert_eq!(reverse.incomplete[0].location, forward.incomplete[0].location);
+    assert_eq!(reverse.incomplete[0].raw_bytes_differ, None, "{reverse:#?}");
+    assert!(reverse.incomplete[0].reason.contains("coverage"), "{reverse:#?}");
+    assert!(reverse.scripts.is_empty(), "{reverse:#?}");
+    assert!(reverse.has_differences(), "{reverse:#?}");
+    assert!(!reverse.is_complete(), "{reverse:#?}");
+
+    // Two differently declared outer sizes still carry the same raw DoABC2 tag bytes.
+    let malformed_more = declared_outer_movie(32);
+    let both = diff_swfs(&malformed, &malformed_more, &scripts()).unwrap();
+    assert_eq!(both.incomplete.len(), 1, "{both:#?}");
+    assert_eq!(both.incomplete[0].side, "both", "{both:#?}");
+    assert_eq!(both.incomplete[0].location, "[0]", "{both:#?}");
+    assert_eq!(both.incomplete[0].raw_bytes_differ, Some(false), "{both:#?}");
+    assert!(both.incomplete[0].reason.contains("coverage"), "{both:#?}");
+    assert!(both.scripts.is_empty(), "{both:#?}");
+    assert!(!both.has_differences(), "{both:#?}");
+    assert!(!both.is_complete(), "{both:#?}");
+    let both_reverse = diff_swfs(&malformed_more, &malformed, &scripts()).unwrap();
+    assert_eq!(
+        both_reverse.incomplete[0].raw_bytes_differ,
+        Some(false),
+        "{both_reverse:#?}"
+    );
+    assert_eq!(both_reverse.incomplete[0].side, "both", "{both_reverse:#?}");
+}
+
+fn nested_abc_movie(cut: usize) -> Swf {
+    let clean_inner = valid_outer_movie().timeline.tags[0].clone();
+    assert_eq!(clean_inner.code, code::DO_ABC2);
+    let mut writer = Writer::new();
+    clean_inner.write(&mut writer);
+    let inner_bytes = &writer.data[..writer.data.len() - cut];
+    let mut sprite_body = 1u16.to_le_bytes().to_vec();
+    sprite_body.extend(1u16.to_le_bytes());
+    sprite_body.extend_from_slice(inner_bytes);
+    if cut == 0 {
+        let mut tail = Writer::new();
+        Tag::new(code::SHOW_FRAME, vec![]).write(&mut tail);
+        Tag::new(code::END, vec![]).write(&mut tail);
+        sprite_body.extend_from_slice(&tail.data);
+    }
+    swf(vec![Tag::new(code::DEFINE_SPRITE, sprite_body)])
+}
+
+/// Malformed tag *nested* inside a DefineSprite: the root SWF header and outer sprite tag are
+/// intact, yet the nested DoABC2 tag is truncated. Incompleteness is attributed to the nested
+/// path, stays one-sided / mirrored on reverse, and raw tag evidence distinguishes cuts.
+#[test]
+fn nested_truncated_doabc_in_sprite_reports_incomplete_raw_side_and_reverse() {
+    let clean = nested_abc_movie(0);
+    let damaged_a = nested_abc_movie(5);
+    let damaged_b = nested_abc_movie(6);
+
+    // Sanity: the clean fixture indexes its nested ABC script.
+    let clean_report = diff_swfs(&clean, &clean, &scripts()).unwrap();
+    assert!(clean_report.is_complete(), "{clean_report:#?}");
+    assert!(clean_report.scripts.is_empty(), "{clean_report:#?}");
+
+    let forward = diff_swfs(&damaged_a, &clean, &scripts()).unwrap();
+    assert_eq!(forward.incomplete.len(), 1, "{forward:#?}");
+    assert_eq!(forward.incomplete[0].side, "old", "{forward:#?}");
+    assert_eq!(forward.incomplete[0].location, "[0/0]", "{forward:#?}");
+    assert_eq!(forward.incomplete[0].raw_bytes_differ, None, "{forward:#?}");
+    assert!(forward.incomplete[0].reason.contains("coverage"), "{forward:#?}");
+    assert_eq!(forward.scripts.len(), 1, "{forward:#?}");
+    assert_eq!(forward.scripts[0].key, "demo.Example");
+    let ScriptChange::Modified { units, .. } = &forward.scripts[0].change else {
+        panic!("expected Modified demo.Example: {forward:#?}");
+    };
+    assert_eq!(units.len(), 1, "{forward:#?}");
+    assert_eq!(units[0].name, "static run");
+    assert_eq!(
+        units[0].verdict,
+        SemanticVerdict::Changed { signature: false, metadata: false, body: true },
+        "{forward:#?}"
+    );
+    let forward_lines: Vec<(char, &str)> = units[0].views[0]
+        .hunks
+        .iter()
+        .flat_map(|h| &h.lines)
+        .map(|l| match l {
+            DiffLine::Context(t) => (' ', t.as_str()),
+            DiffLine::Delete(t) => ('-', t.as_str()),
+            DiffLine::Insert(t) => ('+', t.as_str()),
+        })
+        .collect();
+    assert!(forward_lines.contains(&('+', "return 7;")), "{forward_lines:?}");
+    assert!(
+        forward
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("old ") && w.contains("tag truncated")),
+        "{forward:#?}"
+    );
+
+    let reverse = diff_swfs(&clean, &damaged_a, &scripts()).unwrap();
+    assert_eq!(reverse.incomplete.len(), 1, "{reverse:#?}");
+    assert_eq!(reverse.incomplete[0].side, "new", "{reverse:#?}");
+    assert_eq!(reverse.incomplete[0].location, forward.incomplete[0].location);
+    assert_eq!(reverse.incomplete[0].raw_bytes_differ, None, "{reverse:#?}");
+    assert_eq!(reverse.scripts.len(), 1, "{reverse:#?}");
+    assert_eq!(reverse.scripts[0].key, "demo.Example");
+    let ScriptChange::Modified { units, .. } = &reverse.scripts[0].change else {
+        panic!("expected Modified demo.Example: {reverse:#?}");
+    };
+    assert_eq!(units.len(), 1, "{reverse:#?}");
+    assert_eq!(
+        units[0].verdict,
+        SemanticVerdict::Changed { signature: false, metadata: false, body: true },
+        "{reverse:#?}"
+    );
+    let reverse_lines: Vec<(char, &str)> = units[0].views[0]
+        .hunks
+        .iter()
+        .flat_map(|h| &h.lines)
+        .map(|l| match l {
+            DiffLine::Context(t) => (' ', t.as_str()),
+            DiffLine::Delete(t) => ('-', t.as_str()),
+            DiffLine::Insert(t) => ('+', t.as_str()),
+        })
+        .collect();
+    assert!(reverse_lines.contains(&('-', "return 7;")), "{reverse_lines:?}");
+
+    // Two different nested truncations have different raw tag forensics; identical bytes do not.
+    let differ = diff_swfs(&damaged_a, &damaged_b, &scripts()).unwrap();
+    assert_eq!(differ.incomplete.len(), 1, "{differ:#?}");
+    assert_eq!(differ.incomplete[0].side, "both", "{differ:#?}");
+    assert_eq!(differ.incomplete[0].location, "[0/0]", "{differ:#?}");
+    assert_eq!(differ.incomplete[0].raw_bytes_differ, Some(true), "{differ:#?}");
+    assert!(differ.has_differences(), "{differ:#?}");
+    let differ_reverse = diff_swfs(&damaged_b, &damaged_a, &scripts()).unwrap();
+    assert_eq!(differ_reverse.incomplete[0].raw_bytes_differ, Some(true), "{differ_reverse:#?}");
+    assert_eq!(differ_reverse.incomplete[0].side, "both", "{differ_reverse:#?}");
+
+    let identical = diff_swfs(&damaged_a, &damaged_a, &scripts()).unwrap();
+    assert_eq!(identical.incomplete.len(), 1, "{identical:#?}");
+    assert_eq!(identical.incomplete[0].side, "both", "{identical:#?}");
+    assert_eq!(identical.incomplete[0].raw_bytes_differ, Some(false), "{identical:#?}");
+    assert!(!identical.has_differences(), "{identical:#?}");
+    assert!(!identical.is_complete(), "{identical:#?}");
+}
+
 fn single_class_abc(
     class_name: &str,
     param_count: usize,
@@ -632,11 +954,29 @@ fn single_class_abc(
 }
 
 fn abc_swf(flags: u32, name: &str, abc: &Abc) -> Swf {
-    let mut bytes = flags.to_le_bytes().to_vec();
-    bytes.extend_from_slice(name.as_bytes());
-    bytes.push(0);
-    bytes.extend(abc.to_bytes());
-    swf(vec![Tag::new(code::DO_ABC2, bytes)])
+    swf(vec![support::do_abc2_tag_from_abc(
+        flags,
+        name.as_bytes(),
+        abc,
+    )])
+}
+
+/// The same DoABC2 fixture builder for tests whose ABC bytes intentionally violate one
+/// declared byte-level invariant. The expected defect kinds are part of the call.
+fn abc_swf_with_defects(
+    flags: u32,
+    name: &str,
+    abc: &Abc,
+    label: &str,
+    expected: &[Defect],
+) -> Swf {
+    swf(vec![support::do_abc2_tag_with_defects(
+        flags,
+        name.as_bytes(),
+        &abc.to_bytes(),
+        label,
+        expected,
+    )])
 }
 
 #[test]
@@ -875,7 +1215,7 @@ fn orphaned_top_level_function_and_helper_class_traits_are_reported() {
 }
 
 #[test]
-fn scope_depth_changes_are_reported_in_default_mode() {
+fn scope_depth_changes_fold_as_layout_noise_but_pcode_keeps_them_visible() {
     let old = abc_swf(
         0,
         "main",
@@ -895,9 +1235,55 @@ fn scope_depth_changes_are_reported_in_default_mode() {
         ("init_scope_depth", &new_init),
         ("max_scope_depth", &new_max),
     ] {
-        let report = diff_swfs(&old, rhs, &scripts()).unwrap();
+        // Auto/As treat scope-depth-only metadata as layout noise: suppressed, no entry.
+        let auto = diff_swfs(&old, rhs, &scripts()).unwrap();
+        assert!(auto.scripts.is_empty(), "{label} auto: {auto:#?}");
+        assert_eq!(auto.summary.modified, 0, "{label} auto: {auto:#?}");
+        assert_eq!(auto.summary.non_semantic_suppressed, 1, "{label} auto: {auto:#?}");
+
+        // Strict p-code keeps the scope metadata in the body view and renders the change.
+        let pcode = DiffOptions {
+            script_mode: ScriptMode::Pcode,
+            ..scripts()
+        };
+        let report = diff_swfs(&old, rhs, &pcode).unwrap();
         assert_eq!(report.summary.modified, 1, "{label}: {report:#?}");
         assert_eq!(report.scripts.len(), 1, "{label}: {report:#?}");
+        assert_eq!(report.scripts[0].key, "demo.Example", "{label}: {report:#?}");
+        let ScriptChange::Modified { structure, units } = &report.scripts[0].change else {
+            panic!("{label}: expected Modified demo.Example: {report:#?}");
+        };
+        assert!(structure.is_empty(), "{label}: {structure:#?}");
+        assert_eq!(units.len(), 1, "{label}: {units:#?}");
+        assert_eq!(units[0].name, "static run", "{label}: {units:#?}");
+        assert_eq!(
+            units[0].verdict,
+            SemanticVerdict::Changed { signature: false, metadata: false, body: true },
+            "{label}: {report:#?}"
+        );
+        assert_eq!(units[0].views.len(), 1, "{label}: {units:#?}");
+        assert_eq!(units[0].views[0].kind, CodeViewKind::RawPcode, "{label}: {units:#?}");
+        let lines: Vec<String> = units[0].views[0]
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .filter_map(|l| match l {
+                DiffLine::Delete(t) | DiffLine::Insert(t) => Some(t.clone()),
+                DiffLine::Context(_) => None,
+            })
+            .collect();
+        assert!(
+            lines.iter().any(|l| l.contains("scope init=0 max=2"))
+                && lines.iter().any(|l| {
+                    if label == "init_scope_depth" {
+                        l.contains("scope init=1 max=2")
+                    } else {
+                        l.contains("scope init=0 max=4")
+                    }
+                }),
+            "{label}: raw p-code must show the changed scope metadata: {lines:?}"
+        );
+        assert_no_empty_hunks(&report);
     }
 }
 
@@ -944,7 +1330,7 @@ fn pushstring_zero_null_and_empty_string_are_distinct() {
 #[test]
 fn d1_non_boundary_inclusive_exception_shift_is_suppressed() {
     let code = &[0x24, 0x01, 0x24, 0x02, 0xa0, 0x48];
-    let old = abc_swf(
+    let old = abc_swf_with_defects(
         0,
         "main",
         &single_class_abc(
@@ -962,6 +1348,8 @@ fn d1_non_boundary_inclusive_exception_shift_is_suppressed() {
             }],
             |_| {},
         ),
+        "non-boundary exception end fixture",
+        &[Defect::ExceptionRange],
     );
     let new = abc_swf(
         0,
@@ -1122,9 +1510,31 @@ fn explicit_instance_slot_and_const_ids_are_semantic() {
             abc_swf(0, "main", &abc)
         };
         let (old, new) = (make(5), make(6));
-        for (a, b) in [(&old, &new), (&new, &old)] {
+        for (direction, a, b) in [("forward", &old, &new), ("reverse", &new, &old)] {
             let report = diff_swfs(a, b, &scripts()).unwrap();
-            assert!(report.has_differences(), "{report:#?}");
+            assert_eq!(report.scripts.len(), 1, "{report:#?}");
+            assert_eq!(report.scripts[0].key, "demo.Example", "{report:#?}");
+            let ScriptChange::Modified { structure, units } = &report.scripts[0].change else {
+                panic!("expected Modified demo.Example: {report:#?}");
+            };
+            assert!(units.is_empty(), "the run body did not change: {units:#?}");
+            assert_eq!(structure.len(), 1, "{structure:#?}");
+            let expected_field = if is_const {
+                "trait field (const)"
+            } else {
+                "trait field (slot)"
+            };
+            assert_eq!(structure[0].field, expected_field, "{structure:#?}");
+            let (old_slot, new_slot) = if direction == "forward" {
+                ("[slot 5]", "[slot 6]")
+            } else {
+                ("[slot 6]", "[slot 5]")
+            };
+            assert!(
+                structure[0].old.contains(old_slot) && structure[0].new.contains(new_slot),
+                "{direction}: explicit slot ids stay semantic: {structure:#?}"
+            );
+            assert_eq!(report.summary.modified, 1, "{report:#?}");
             assert_eq!(report.summary.non_semantic_suppressed, 0, "{report:#?}");
         }
     }
@@ -1169,11 +1579,7 @@ fn named_method(abc: &mut Abc, name: &str, bytes: &[u8]) -> usize {
 }
 
 fn abc_tag(flags: u32, name: &str, abc: &Abc) -> Tag {
-    let mut bytes = flags.to_le_bytes().to_vec();
-    bytes.extend_from_slice(name.as_bytes());
-    bytes.push(0);
-    bytes.extend(abc.to_bytes());
-    Tag::new(code::DO_ABC2, bytes)
+    support::do_abc2_tag_from_abc(flags, name.as_bytes(), abc)
 }
 
 // -- Compiler position metadata drift --------------------------------------------------------
@@ -2244,7 +2650,13 @@ fn jump_into_instruction_middle_keeps_the_method_graph_visible() {
         code.extend([0x24, 0x01, 0x47]);
         single_class_abc("Example", 0, &code, 0, 2, vec![], |_| {})
     };
-    let mid = abc_swf(0, "main", &make(1));
+    let mid = abc_swf_with_defects(
+        0,
+        "main",
+        &make(1),
+        "mid-instruction branch target fixture",
+        &[Defect::BranchTarget],
+    );
     let boundary = abc_swf(0, "main", &make(0));
 
     // The damaged body diffs against itself without panicking or reporting a phantom change.
@@ -2287,8 +2699,20 @@ fn out_of_bounds_string_operands_compare_by_index_and_value() {
         })
     };
     let valid = abc_swf(0, "main", &make(Some("present"), 0));
-    let oob_40 = abc_swf(0, "main", &make(None, 40));
-    let oob_41 = abc_swf(0, "main", &make(None, 41));
+    let oob_40 = abc_swf_with_defects(
+        0,
+        "main",
+        &make(None, 40),
+        "out-of-bounds string operand 40",
+        &[Defect::BytecodeOperandIndex],
+    );
+    let oob_41 = abc_swf_with_defects(
+        0,
+        "main",
+        &make(None, 41),
+        "out-of-bounds string operand 41",
+        &[Defect::BytecodeOperandIndex],
+    );
 
     // Sanity: inspect the real fixture's parsed string pool, not an unrelated empty ABC.
     let parsed = first_abc_of(&valid);
@@ -2403,6 +2827,7 @@ fn deep_nested_define_sprite_reports_incomplete() {
             body.extend(1u16.to_le_bytes());
             let mut w = lumen::io::Writer::new();
             inner.write(&mut w);
+            Tag::new(code::SHOW_FRAME, vec![]).write(&mut w);
             Tag::new(code::END, vec![]).write(&mut w);
             body.extend(w.data);
             inner = Tag::new(code::DEFINE_SPRITE, body);
@@ -2811,17 +3236,48 @@ fn structure_field_names(report: &DiffReport) -> Vec<String> {
 }
 
 #[test]
-fn standalone_update_statement_is_folded_as_non_semantic() {
+fn standalone_update_statement_keeps_lookup_opcode_spelling_semantic() {
     let old = counter_abc(false);
     let new = counter_abc(true);
-    let report = diff_swfs(&old, &new, &scripts()).unwrap();
-    assert!(!report.has_differences(), "{report:#?}");
-    assert!(report.summary.non_semantic_suppressed >= 1, "{report:#?}");
-    let reverse = diff_swfs(&new, &old, &scripts()).unwrap();
-    assert!(!reverse.has_differences(), "{reverse:#?}");
-    assert!(reverse.summary.non_semantic_suppressed >= 1, "{reverse:#?}");
+    for (direction, a, b, old_line, new_line) in [
+        ("forward", &old, &new, "effectnm = effectnm - 1;", "--this.effectnm;"),
+        ("reverse", &new, &old, "--this.effectnm;", "effectnm = effectnm - 1;"),
+    ] {
+        let report = diff_swfs(a, b, &scripts()).unwrap();
+        assert_eq!(report.scripts.len(), 1, "{direction}: {report:#?}");
+        assert_eq!(report.scripts[0].key, "demo.Demo", "{direction}: {report:#?}");
+        let ScriptChange::Modified { structure, units } = &report.scripts[0].change else {
+            panic!("{direction}: expected Modified demo.Demo: {report:#?}");
+        };
+        assert!(structure.is_empty(), "{direction}: {structure:#?}");
+        assert_eq!(units.len(), 1, "{direction}: {units:#?}");
+        assert_eq!(units[0].name, "tick", "{direction}: {units:#?}");
+        assert_eq!(
+            units[0].verdict,
+            SemanticVerdict::Changed { signature: false, metadata: false, body: true },
+            "{direction}: {report:#?}"
+        );
+        assert_eq!(units[0].views.len(), 1, "{direction}: {units:#?}");
+        assert_eq!(units[0].views[0].kind, CodeViewKind::As, "{direction}: {units:#?}");
+        let (deletes, inserts): (Vec<&str>, Vec<&str>) = units[0].views[0]
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .fold((Vec::new(), Vec::new()), |(mut d, mut i), line| {
+                match line {
+                    DiffLine::Delete(t) => d.push(t.as_str()),
+                    DiffLine::Insert(t) => i.push(t.as_str()),
+                    DiffLine::Context(_) => {}
+                }
+                (d, i)
+            });
+        assert_eq!(deletes, [old_line], "{direction}: {units:#?}");
+        assert_eq!(inserts, [new_line], "{direction}: {units:#?}");
+        assert_eq!(report.summary.modified, 1, "{direction}: {report:#?}");
+        assert_eq!(report.summary.non_semantic_suppressed, 0, "{direction}: {report:#?}");
+    }
 
-    // `show_non_semantic` keeps the unit, annotated.
+    // `show_non_semantic` retains the same semantic verdict and hunk, not a NonSemantic fold.
     let shown = diff_swfs(
         &old,
         &new,
@@ -2831,25 +3287,42 @@ fn standalone_update_statement_is_folded_as_non_semantic() {
         },
     )
     .unwrap();
-    assert!(shown.has_differences(), "{shown:#?}");
-    let non_semantic = shown.scripts.iter().any(|script| match &script.change {
-        ScriptChange::Modified { units, .. } => units
-            .iter()
-            .any(|unit| unit.verdict == SemanticVerdict::NonSemantic),
-        _ => false,
-    });
-    assert!(non_semantic, "{shown:#?}");
+    let ScriptChange::Modified { units, .. } = &shown.scripts[0].change else {
+        panic!("expected Modified demo.Demo: {shown:#?}");
+    };
+    assert_eq!(
+        units[0].verdict,
+        SemanticVerdict::Changed { signature: false, metadata: false, body: true },
+        "{shown:#?}"
+    );
+    assert_eq!(shown.summary.modified, 1, "{shown:#?}");
 
-    // The verbatim mode keeps the spelling difference.
+    // The verbatim mode keeps the lookup opcode change in raw p-code.
     let opts = DiffOptions {
         script_mode: ScriptMode::Pcode,
         ..scripts()
     };
-    {
-        let reported = diff_swfs(&old, &new, &opts).unwrap();
-        assert!(reported.has_differences(), "{reported:#?}");
-        assert!(changed_body(&reported), "{reported:#?}");
-    }
+    let reported = diff_swfs(&old, &new, &opts).unwrap();
+    assert_eq!(reported.mode, lumen::diff::ReportMode::Pcode, "{reported:#?}");
+    assert_eq!(reported.scripts.len(), 1, "{reported:#?}");
+    let ScriptChange::Modified { units, .. } = &reported.scripts[0].change else {
+        panic!("expected Modified demo.Demo: {reported:#?}");
+    };
+    assert_eq!(units.len(), 1, "{reported:#?}");
+    assert_eq!(units[0].name, "tick", "{reported:#?}");
+    assert_eq!(
+        units[0].verdict,
+        SemanticVerdict::Changed { signature: false, metadata: false, body: true },
+        "{reported:#?}"
+    );
+    assert_eq!(units[0].views.len(), 1, "{reported:#?}");
+    assert_eq!(units[0].views[0].kind, CodeViewKind::RawPcode, "{reported:#?}");
+    assert_no_empty_hunks(&reported);
+    let raw_text = hunk_text(&reported);
+    assert!(
+        raw_text.contains("findproperty") && raw_text.contains("getproperty"),
+        "raw p-code must show the lookup opcode swap: {raw_text}"
+    );
 }
 
 #[test]
@@ -3168,17 +3641,29 @@ fn single_register_reassignment_is_never_folded_into_context() {
 /// Instruction boundaries are 4, 6, 8 (and code end 9); 5 and 7 are instruction interiors.
 /// A target inside an instruction makes disassembly fail as damaged bytecode.
 fn mid_instruction_jump_abc(target: i32) -> Swf {
+    abc_swf(0, "main", &mid_instruction_jump_fixture(target))
+}
+
+/// The same fixture builder with an intentionally illegal branch target; tests that expect
+/// the damaged-bytecode path use this explicit entry rather than silently bypassing validation.
+fn mid_instruction_jump_abc_deliberately_invalid(target: i32) -> Swf {
+    abc_swf_with_defects(
+        0,
+        "main",
+        &mid_instruction_jump_fixture(target),
+        "mid-instruction branch target fixture",
+        &[Defect::BranchTarget],
+    )
+}
+
+fn mid_instruction_jump_fixture(target: i32) -> Abc {
     let imm = target.checked_sub(4).expect("branch target relative to instruction end");
     let mut code = vec![0x11];
     code.push((imm & 0xff) as u8);
     code.push(((imm >> 8) & 0xff) as u8);
     code.push(((imm >> 16) & 0xff) as u8);
     code.extend([0x24, 0x01, 0x24, 0x02, 0x47]);
-    abc_swf(
-        0,
-        "main",
-        &single_class_abc("Example", 0, &code, 0, 2, vec![], |_| {}),
-    )
+    single_class_abc("Example", 0, &code, 0, 2, vec![], |_| {})
 }
 
 /// Parses the first DoABC2 payload out of a fixture movie.
@@ -3231,7 +3716,7 @@ fn run_body_state(movie: &Swf) -> lumen::abc::decomp::inspection::BodyState {
 #[test]
 fn degraded_body_falls_back_in_auto_and_stays_as_only_in_as_tier() {
     let old = mid_instruction_jump_abc(4);
-    let new = mid_instruction_jump_abc(5);
+    let new = mid_instruction_jump_abc_deliberately_invalid(5);
     assert!(!run_disasm_fails(&old), "legal boundary target must not fail disassembly");
     assert!(run_disasm_fails(&new), "mid-instruction target must fail disassembly");
     assert_ne!(run_body_state(&old), run_body_state(&new), "only the damaged side degrades");
@@ -3772,9 +4257,7 @@ fn deep_propagation_abc(reverse_second: bool) -> Swf {
         }
         abc.scripts.push(Script { init, traits });
     }
-    let mut data = vec![0; 5];
-    data.extend(abc.to_bytes());
-    swf(vec![Tag::new(code::DO_ABC2, data)])
+    swf(vec![support::do_abc2_tag_from_abc(0, b"", &abc)])
 }
 
 #[test]
@@ -3785,7 +4268,33 @@ fn ambiguous_intermediate_two_hops_up_stops_the_script_slot_fold() {
     let old = deep_propagation_abc(false);
     let new = deep_propagation_abc(true);
     let report = diff_swfs(&old, &new, &scripts()).unwrap();
-    assert!(report.has_differences(), "{report:#?}");
+    assert_eq!(
+        report.scripts.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
+        ["pkg.Class10", "pkg.Class11"],
+        "{report:#?}"
+    );
+    let ScriptChange::Modified { structure, units } = &report.scripts[0].change else {
+        panic!("expected Modified Class10: {report:#?}");
+    };
+    assert!(units.is_empty(), "{units:#?}");
+    assert_eq!(structure.len(), 1, "{structure:#?}");
+    assert_eq!(structure[0].field, "trait Class10 [pkg] (class)", "{structure:#?}");
+    assert!(
+        structure[0].old.contains("[slot 1]") && structure[0].new.contains("[slot 2]"),
+        "{structure:#?}"
+    );
+    let ScriptChange::Modified { structure, units } = &report.scripts[1].change else {
+        panic!("expected Modified Class11: {report:#?}");
+    };
+    assert!(units.is_empty(), "{units:#?}");
+    assert_eq!(structure.len(), 1, "{structure:#?}");
+    assert_eq!(structure[0].field, "trait Class11 [pkg] (class)", "{structure:#?}");
+    assert!(
+        structure[0].old.contains("[slot 2]") && structure[0].new.contains("[slot 1]"),
+        "{structure:#?}"
+    );
+    assert_eq!(report.summary.modified, 2, "{report:#?}");
+    assert_eq!(report.summary.non_semantic_suppressed, 0, "{report:#?}");
     assert_no_empty_hunks(&report);
 }
 
@@ -3842,9 +4351,7 @@ fn initializer_getslot_abc(read_slot: usize, reverse: bool) -> Swf {
         traits.reverse();
     }
     abc.scripts.push(Script { init, traits });
-    let mut data = vec![0; 5];
-    data.extend(abc.to_bytes());
-    swf(vec![Tag::new(code::DO_ABC2, data)])
+    swf(vec![support::do_abc2_tag_from_abc(0, b"", &abc)])
 }
 
 #[test]
@@ -3854,7 +4361,38 @@ fn initializer_local0_getslot_exposes_a_swapped_class_id_and_stays_quiet_in_sync
     let old = initializer_getslot_abc(1, false);
     let new = initializer_getslot_abc(1, true);
     let report = diff_swfs(&old, &new, &scripts()).unwrap();
-    assert!(report.has_differences(), "{report:#?}");
+    assert_eq!(report.scripts.len(), 1, "{report:#?}");
+    assert_eq!(report.scripts[0].key, "<script initializer>", "{report:#?}");
+    let ScriptChange::Modified { structure, units } = &report.scripts[0].change else {
+        panic!("expected Modified script initializer: {report:#?}");
+    };
+    assert!(structure.is_empty(), "{structure:#?}");
+    assert_eq!(units.len(), 1, "{units:#?}");
+    assert_eq!(units[0].name, "script initializer", "{units:#?}");
+    assert_eq!(
+        units[0].verdict,
+        SemanticVerdict::Changed { signature: false, metadata: false, body: true },
+        "{units:#?}"
+    );
+    assert_eq!(units[0].views.len(), 1, "{units:#?}");
+    assert_eq!(units[0].views[0].kind, CodeViewKind::NormalizedPcode, "{units:#?}");
+    let lines: Vec<(char, &str)> = units[0].views[0]
+        .hunks
+        .iter()
+        .flat_map(|h| &h.lines)
+        .map(|l| match l {
+            DiffLine::Context(t) => (' ', t.as_str()),
+            DiffLine::Delete(t) => ('-', t.as_str()),
+            DiffLine::Insert(t) => ('+', t.as_str()),
+        })
+        .collect();
+    assert!(
+        lines.contains(&(' ', "getlocal this"))
+            && lines.contains(&('-', "getslot slot<QName(PackageNamespace(\"pkg\"),\"Class0\")>"))
+            && lines.contains(&('+', "getslot slot<QName(PackageNamespace(\"pkg\"),\"Class1\")>")),
+        "{lines:?}"
+    );
+    assert_eq!(report.summary.modified, 1, "{report:#?}");
     assert_no_empty_hunks(&report);
 
     // A read that follows the id synchronously (`getslot 1` on the side whose class took
@@ -3863,6 +4401,12 @@ fn initializer_local0_getslot_exposes_a_swapped_class_id_and_stays_quiet_in_sync
     let new = initializer_getslot_abc(2, true);
     let report = diff_swfs(&old, &new, &scripts()).unwrap();
     assert!(!report.has_differences(), "{report:#?}");
+    assert!(report.scripts.is_empty(), "{report:#?}");
+    assert_eq!(
+        (report.summary.added, report.summary.removed, report.summary.modified, report.summary.renamed),
+        (0, 0, 0, 0),
+        "{report:#?}"
+    );
 }
 
 #[test]
@@ -3990,7 +4534,41 @@ fn class_private_namespace_release_strip_does_not_split_members() {
         },
     )
     .unwrap();
-    assert!(strict.has_differences(), "{strict:#?}");
+    assert_eq!(strict.scripts.len(), 1, "{strict:#?}");
+    assert_eq!(strict.scripts[0].key, "pkg.Foo", "{strict:#?}");
+    assert_eq!(strict.mode, lumen::diff::ReportMode::Pcode, "{strict:#?}");
+    let ScriptChange::Modified { structure, units } = &strict.scripts[0].change else {
+        panic!("expected Modified pkg.Foo: {strict:#?}");
+    };
+    assert_eq!(report.summary.modified, 1, "{report:#?}");
+    assert_eq!(strict.summary.modified, 1, "{strict:#?}");
+    assert_eq!(strict.summary.non_semantic_suppressed, 0, "{strict:#?}");
+    assert!(
+        structure.iter().any(|field| {
+            field.field.contains("pkg_Foo")
+                && field.old.contains("PrivateNamespace(\"pkg:Foo\")")
+                && field.new.is_empty()
+        }) && structure.iter().any(|field| {
+            field.field.contains("PrivateNamespace(null,\"2\")")
+                && field.old.is_empty()
+                && field.new.contains("PrivateNamespace(null,\"2\")")
+        }),
+        "strict p-code must expose the raw namespace spelling change: {structure:#?}"
+    );
+    assert!(
+        units
+            .iter()
+            .any(|u| u.name == r#"PrivateNamespace("pkg:Foo")::helper"#
+                && u.verdict == SemanticVerdict::Removed
+                && u.views.iter().all(|v| v.kind == CodeViewKind::RawPcode)
+                && u.views.iter().any(|v| v.hunks.iter().any(|h| !h.lines.is_empty())))
+            && units.iter().any(|u| u.name == r#"PrivateNamespace(null,"2")::helper"#
+                && u.verdict == SemanticVerdict::Added
+                && u.views.iter().all(|v| v.kind == CodeViewKind::RawPcode)
+                && u.views.iter().any(|v| v.hunks.iter().any(|h| !h.lines.is_empty()))),
+        "removed and added raw helper units must carry non-empty hunks: {units:#?}"
+    );
+    assert_no_empty_hunks(&strict);
 }
 
 #[test]
@@ -4067,7 +4645,40 @@ fn closure_empty_method_name_does_not_trigger_normalized_pcode_in_auto_mode() {
         },
     )
     .unwrap();
-    assert!(strict.has_differences(), "{strict:#?}");
+    assert_eq!(strict.scripts.len(), 1, "{strict:#?}");
+    assert_eq!(strict.scripts[0].key, "demo.Demo", "{strict:#?}");
+    assert_eq!(strict.mode, lumen::diff::ReportMode::Pcode, "{strict:#?}");
+    let ScriptChange::Modified { structure, units } = &strict.scripts[0].change else {
+        panic!("expected Modified demo.Demo: {strict:#?}");
+    };
+    assert!(structure.is_empty(), "{structure:#?}");
+    assert_eq!(units.len(), 1, "{units:#?}");
+    assert_eq!(units[0].name, "static run", "{units:#?}");
+    assert_eq!(
+        units[0].verdict,
+        SemanticVerdict::Changed { signature: false, metadata: false, body: true },
+        "{units:#?}"
+    );
+    assert_eq!(units[0].views.len(), 1, "{units:#?}");
+    assert_eq!(units[0].views[0].kind, CodeViewKind::RawPcode, "{units:#?}");
+    let strict_lines: Vec<(char, &str)> = units[0].views[0]
+        .hunks
+        .iter()
+        .flat_map(|h| &h.lines)
+        .map(|l| match l {
+            DiffLine::Context(t) => (' ', t.as_str()),
+            DiffLine::Delete(t) => ('-', t.as_str()),
+            DiffLine::Insert(t) => ('+', t.as_str()),
+        })
+        .collect();
+    assert!(
+        strict_lines.contains(&('-', "referenced method 0 () -> * [flags 00]"))
+            && strict_lines.contains(&('+', "referenced method 0 \"\" () -> * [flags 00]")),
+        "strict p-code must distinguish absent from empty closure names: {strict_lines:?}"
+    );
+    assert_eq!(strict.summary.modified, 1, "{strict:#?}");
+    assert_eq!(strict.summary.non_semantic_suppressed, 0, "{strict:#?}");
+    assert_no_empty_hunks(&strict);
 
     // When a closure body also has a real semantic change alongside m.name 0 -> "", auto mode
     // stays on ActionScript and does not trigger semantic_pcode_only / NormalizedPcode.
@@ -4277,7 +4888,36 @@ fn script_file_private_helper_class_release_strip_does_not_split() {
         },
     )
     .unwrap();
-    assert!(strict.has_differences(), "{strict:#?}");
+    assert_eq!(strict.scripts.len(), 1, "{strict:#?}");
+    assert_eq!(strict.scripts[0].key, "pkg.Host", "{strict:#?}");
+    assert_eq!(strict.mode, lumen::diff::ReportMode::Pcode, "{strict:#?}");
+    let ScriptChange::Modified { structure, units } = &strict.scripts[0].change else {
+        panic!("expected Modified pkg.Host: {strict:#?}");
+    };
+    assert_eq!(strict.summary.modified, 1, "{strict:#?}");
+    assert_eq!(strict.summary.non_semantic_suppressed, 0, "{strict:#?}");
+    assert!(
+        structure.iter().any(|f| {
+            f.field.contains("PrivateNamespace(\"Host.as$482\")::Helper.class flags")
+                && f.old == "0x08" && f.new.is_empty()
+        }) && structure.iter().any(|f| {
+            f.field.contains("PrivateNamespace(null,\"3\")::Helper.class flags")
+                && f.old.is_empty() && f.new == "0x08"
+        }),
+        "strict p-code must expose the raw private namespace rewrite: {structure:#?}"
+    );
+    assert!(
+        units.iter().any(|u| u.name.contains("Host.as$482")
+            && u.verdict == SemanticVerdict::Removed
+            && u.views.iter().all(|v| v.kind == CodeViewKind::RawPcode)
+            && u.views.iter().any(|v| v.hunks.iter().any(|h| !h.lines.is_empty())))
+            && units.iter().any(|u| u.name.contains("null,\"3\"")
+                && u.verdict == SemanticVerdict::Added
+                && u.views.iter().all(|v| v.kind == CodeViewKind::RawPcode)
+                && u.views.iter().any(|v| v.hunks.iter().any(|h| !h.lines.is_empty()))),
+        "raw namespace units must carry non-empty hunks: {units:#?}"
+    );
+    assert_no_empty_hunks(&strict);
 }
 
 // -- S01 (R02 & R03): callmethod dispatch-id swap, invalidation, and synchronized renumber --
@@ -4590,8 +5230,8 @@ fn as_mode_handles_failed_asts_and_scope_depth_only_changes_without_empty_hunks(
         &single_class_abc("Example", 0, &[0x24, 7, 0x48], 0, 2, vec![], |_| {}),
     );
     let legal_control = mid_instruction_jump_abc(4);
-    let broken_a = mid_instruction_jump_abc(5);
-    let broken_b = mid_instruction_jump_abc(7);
+    let broken_a = mid_instruction_jump_abc_deliberately_invalid(5);
+    let broken_b = mid_instruction_jump_abc_deliberately_invalid(7);
     assert!(
         !run_disasm_fails(&legal_control),
         "legal boundary target side must remain a positive control"
@@ -4634,7 +5274,8 @@ fn as_mode_handles_failed_asts_and_scope_depth_only_changes_without_empty_hunks(
         "both-sided failed AST in As mode must explain unavailability: {both_text}"
     );
 
-    // 3) Same ActionScript, only max_scope_depth changes (2 -> 5): As mode emits explanatory hunk.
+    // 3) Same ActionScript, only max_scope_depth changes (2 -> 5): layout noise folds in As,
+    //    while retaining it under show_non_semantic still yields an explanatory non-empty hunk.
     let scope_a = abc_swf(
         0,
         "main",
@@ -4646,12 +5287,39 @@ fn as_mode_handles_failed_asts_and_scope_depth_only_changes_without_empty_hunks(
         &single_class_abc("Example", 0, &[0x24, 7, 0x48], 0, 5, vec![], |_| {}),
     );
     let scope_as = diff_swfs(&scope_a, &scope_b, &as_opts).unwrap();
-    assert_eq!(scope_as.summary.modified, 1, "{scope_as:#?}");
-    assert_no_empty_hunks(&scope_as);
-    let scope_text = hunk_text(&scope_as);
+    assert!(scope_as.scripts.is_empty(), "{scope_as:#?}");
+    assert_eq!(scope_as.summary.modified, 0, "{scope_as:#?}");
+    assert_eq!(scope_as.summary.non_semantic_suppressed, 1, "{scope_as:#?}");
+    let scope_shown = diff_swfs(
+        &scope_a,
+        &scope_b,
+        &DiffOptions {
+            show_non_semantic: true,
+            ..as_opts.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(scope_shown.scripts.len(), 1, "{scope_shown:#?}");
+    let ScriptChange::Modified { structure, units } = &scope_shown.scripts[0].change else {
+        panic!("expected Modified script: {scope_shown:#?}");
+    };
+    assert!(structure.is_empty(), "{structure:#?}");
+    assert_eq!(units.len(), 1, "{units:#?}");
+    assert_eq!(units[0].verdict, SemanticVerdict::NonSemantic, "{units:#?}");
+    assert_eq!(units[0].views.len(), 1, "{units:#?}");
+    assert_eq!(units[0].views[0].kind, CodeViewKind::As, "{units:#?}");
+    assert!(
+        units[0].views[0]
+            .hunks
+            .iter()
+            .any(|hunk| !hunk.lines.is_empty()),
+        "{units:#?}"
+    );
+    assert_no_empty_hunks(&scope_shown);
+    let scope_text = hunk_text(&scope_shown);
     assert!(
         scope_text.contains("ActionScript identical"),
-        "scope-depth-only change in As mode must emit an explanatory hunk: {scope_text}"
+        "scope-depth-only change retained under show_non_semantic must emit an explanatory hunk: {scope_text}"
     );
 }
 
@@ -5065,7 +5733,7 @@ fn implicit_receiver_fold_respects_rest_arguments_and_as2_untyped_catch() {
 #[test]
 fn verdict_only_added_and_removed_degraded_scripts_match_full_fallback_and_warnings() {
     let empty = swf(vec![]);
-    let degraded = mid_instruction_jump_abc(5);
+    let degraded = mid_instruction_jump_abc_deliberately_invalid(5);
 
     for (label, old, new) in [
         ("added_degraded", &empty, &degraded),
@@ -5235,4 +5903,213 @@ fn file_private_same_stem_numbering_drift_stays_quiet() {
     let shifted = make("2", true);
     let report = diff_swfs(&old, &shifted, &scripts()).unwrap();
     assert!(!report.has_differences(), "{report:#?}");
+}
+
+
+#[test]
+fn anonymous_private_namespace_usage_swap_is_reported_in_all_modes() {
+    let make = |swapped: bool| {
+        abc_swf(
+            0,
+            "main",
+            &single_class_abc("Example", 0, &[], 0, 2, vec![], |abc| {
+                let priv_a = pool::namespace_id_of(abc, ns_kind::PRIVATE, 0, 0, true) as usize;
+                let priv_b = pool::namespace_id_of(abc, ns_kind::PRIVATE, 0, 1, true) as usize;
+                let x_a = pool::qname(abc, priv_a, "x");
+                let x_b = pool::qname(abc, priv_b, "x");
+                let order = if swapped { [x_b, x_a] } else { [x_a, x_b] };
+                let mut code = Vec::with_capacity(11);
+                for mn in order {
+                    code.push(0x60); // getlex <QName(PrivateNamespace(null), "x")>
+                    code.extend(u30(mn));
+                    code.push(0x29); // pop
+                }
+                code.push(0x47); // returnvoid
+                abc.bodies[3].code = code;
+            }),
+        )
+    };
+    let old = make(false);
+    let new = make(true);
+    for mode in [ScriptMode::Auto, ScriptMode::As, ScriptMode::Pcode] {
+        let opts = DiffOptions {
+            script_mode: mode,
+            ..scripts()
+        };
+        for (label, a, b) in [("forward", &old, &new), ("reverse", &new, &old)] {
+            let report = diff_swfs(a, b, &opts).unwrap();
+            assert!(
+                report.has_differences(),
+                "{mode:?}/{label}: swapping two anonymous private namespaces must differ: {report:#?}"
+            );
+            assert_eq!(report.summary.modified, 1, "{mode:?}/{label}: {report:#?}");
+            assert_eq!(
+                report.summary.non_semantic_suppressed, 0,
+                "{mode:?}/{label}: {report:#?}"
+            );
+            let ScriptChange::Modified { structure, units } = &report.scripts[0].change else {
+                panic!("{mode:?}/{label}: {report:#?}");
+            };
+            assert!(structure.is_empty(), "{mode:?}/{label}: {structure:#?}");
+            assert_eq!(units.len(), 1, "{mode:?}/{label}: {units:#?}");
+            assert_eq!(units[0].name, "static run", "{mode:?}/{label}: {units:#?}");
+            assert_eq!(
+                units[0].verdict,
+                SemanticVerdict::Changed {
+                    signature: false,
+                    metadata: false,
+                    body: true
+                },
+                "{mode:?}/{label}: {units:#?}"
+            );
+            assert!(!units[0].views.is_empty(), "{mode:?}/{label}: {units:#?}");
+            assert_no_empty_hunks(&report);
+        }
+    }
+}
+
+#[test]
+fn callstatic_only_untrafted_method_body_edit_is_reported() {
+    let make = |value: u8| {
+        abc_swf(
+            0,
+            "main",
+            &single_class_abc("Example", 0, &[], 0, 2, vec![], |abc| {
+                let helper = method(abc, &[0x24, value, 0x48]);
+                abc.methods[helper].name = pool::str_id(abc, "helper");
+                // Script initializer: getlocal0; pushscope; callstatic helper 0; pop; returnvoid
+                abc.bodies[0].code = vec![0xd0, 0x30, 0x44, helper as u8, 0x00, 0x29, 0x47];
+            }),
+        )
+    };
+    let old = make(1);
+    let new = make(2);
+    for mode in [ScriptMode::Auto, ScriptMode::As, ScriptMode::Pcode] {
+        for (label, a, b) in [("forward", &old, &new), ("reverse", &new, &old)] {
+            let report = diff_swfs(
+                a,
+                b,
+                &DiffOptions {
+                    script_mode: mode,
+                    ..scripts()
+                },
+            )
+            .unwrap();
+            assert!(
+                report.has_differences(),
+                "{mode:?}/{label}: unowned callstatic callee change must be reported: {report:#?}"
+            );
+        }
+    }
+}
+
+// -- Method namespace moves: `public` <-> `protected` same local name qualifies both sides -----
+
+#[test]
+fn method_namespace_move_qualifies_removed_and_added_units_in_all_modes_and_verdict_only() {
+    let make = |kind: u8, ns: &str| {
+        abc_swf(
+            0,
+            "main",
+            &single_class_abc("Example", 0, &[0x24, 0x07, 0x48], 0, 2, vec![], |abc| {
+                let ns = pool::ns(abc, kind, ns);
+                abc.classes[0].traits[0].name = pool::qname(abc, ns, "run");
+            }),
+        )
+    };
+    let public = make(ns_kind::PACKAGE, "");
+    let protected = make(ns_kind::PROTECTED, "demo:Example");
+    let public_name = "static run";
+    let protected_name = "static ProtectedNamespace(\"demo:Example\")::run";
+
+    let changed_names = |report: &DiffReport| -> (String, String) {
+        assert_eq!(report.summary.modified, 1, "{report:#?}");
+        assert_eq!(
+            (report.summary.added, report.summary.removed),
+            (0, 0),
+            "{report:#?}"
+        );
+        let ScriptChange::Modified { structure, units } = &report.scripts[0].change else {
+            panic!("expected Modified demo.Example: {report:#?}");
+        };
+        assert!(structure.is_empty(), "{structure:#?}");
+        assert_eq!(units.len(), 2, "{units:#?}");
+        assert!(
+            units.windows(2).all(|pair| pair[0].name <= pair[1].name),
+            "qualified unit names must be sorted: {units:#?}"
+        );
+        let mut removed = units
+            .iter()
+            .filter(|unit| unit.verdict == SemanticVerdict::Removed);
+        let removed_name = removed
+            .next()
+            .unwrap_or_else(|| panic!("missing Removed unit: {report:#?}"))
+            .name
+            .clone();
+        assert!(removed.next().is_none(), "{report:#?}");
+        let mut added = units
+            .iter()
+            .filter(|unit| unit.verdict == SemanticVerdict::Added);
+        let added_name = added
+            .next()
+            .unwrap_or_else(|| panic!("missing Added unit: {report:#?}"))
+            .name
+            .clone();
+        assert!(added.next().is_none(), "{report:#?}");
+        (removed_name, added_name)
+    };
+
+    for mode in [ScriptMode::Auto, ScriptMode::As, ScriptMode::Pcode] {
+        for (direction, old, new, removed, added) in [
+            ("forward", &public, &protected, public_name, protected_name),
+            ("reverse", &protected, &public, protected_name, public_name),
+        ] {
+            let opts = DiffOptions {
+                script_mode: mode,
+                ..scripts()
+            };
+            let report = diff_swfs(old, new, &opts).unwrap();
+            assert_no_empty_hunks(&report);
+            assert_eq!(
+                changed_names(&report),
+                (removed.to_owned(), added.to_owned()),
+                "{mode:?}/{direction}: {report:#?}"
+            );
+            for unit in match &report.scripts[0].change {
+                ScriptChange::Modified { units, .. } => units,
+                other => panic!("expected Modified: {other:#?}"),
+            } {
+                assert!(!unit.views.is_empty(), "{mode:?}/{direction}: {unit:#?}");
+            }
+
+            let lean = diff_swfs(
+                old,
+                new,
+                &DiffOptions {
+                    include_hunks: false,
+                    ..opts.clone()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                lean.summary, report.summary,
+                "{mode:?}/{direction}: verdict-only summary must match full run: {lean:#?}"
+            );
+            assert_eq!(
+                lean.warnings, report.warnings,
+                "{mode:?}/{direction}: verdict-only warnings must match full run"
+            );
+            assert_eq!(
+                changed_names(&lean),
+                changed_names(&report),
+                "{mode:?}/{direction}: verdict-only names must match full run"
+            );
+            for unit in match &lean.scripts[0].change {
+                ScriptChange::Modified { units, .. } => units,
+                other => panic!("expected Modified: {other:#?}"),
+            } {
+                assert!(unit.views.is_empty(), "{mode:?}/{direction}: {unit:#?}");
+            }
+        }
+    }
 }

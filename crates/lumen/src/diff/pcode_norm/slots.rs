@@ -88,19 +88,23 @@ fn slot_map(abc: &Abc, traits: &[Trait], names: &NameCache, sort_set: bool) -> M
 fn disp_map(abc: &Abc, traits: &[Trait], names: &NameCache, sort_set: bool) -> MembersById {
     let mut result = MembersById::default();
     for t in traits {
-        match t.data {
+        let disp_id = match t.data {
             TraitData::Method { disp_id, .. }
             | TraitData::Getter { disp_id, .. }
             | TraitData::Setter { disp_id, .. }
                 if disp_id != 0 =>
             {
-                result
-                    .entry(disp_id)
-                    .and_modify(|v| *v = None)
-                    .or_insert_with(|| Some((t.name, names.multiname(abc, t.name, sort_set))));
+                disp_id
             }
-            _ => {}
-        }
+            _ => continue,
+        };
+        // Getter/setter/method traits of one QName share that name but remain distinct
+        // dispatch targets; include the trait kind so swapping their disp_ids cannot fold.
+        let identity = format!("{} {}", t.kind_name(), names.multiname(abc, t.name, sort_set));
+        result
+            .entry(disp_id)
+            .and_modify(|v| *v = None)
+            .or_insert_with(|| Some((t.name, identity)));
     }
     result
 }
@@ -2774,5 +2778,88 @@ mod tests {
         assert!(resolver.disp_resolvable(5, Some((1, false))));
         assert!(resolver.instance_slots_foldable(0));
         assert!(resolver.instance_slots_foldable(1));
+    }
+
+    #[test]
+    fn getter_setter_disp_identity_includes_trait_kind_and_does_not_fold_swaps() {
+        use crate::abc::{Class, Script, Trait, TraitData};
+
+        let make = |get_disp: usize, set_disp: usize, call_disp: usize| {
+            let mut abc = named_abc();
+            let init = add_method(&mut abc, vec![0x47], vec![]);
+            let cinit = add_method(&mut abc, vec![0x47], vec![]);
+            let iinit = add_method(&mut abc, vec![0x47], vec![]);
+            let m_get = add_method(&mut abc, vec![0x47], vec![]);
+            let m_set = add_method(&mut abc, vec![0x47], vec![]);
+            let caller = add_method(
+                &mut abc,
+                vec![0xd0, 0x43, call_disp as u8, 0, 0x48],
+                vec![],
+            );
+            let mut inst = instance(1, iinit);
+            inst.traits = vec![
+                Trait {
+                    name: 2,
+                    attrs: 0,
+                    data: TraitData::Getter {
+                        disp_id: get_disp,
+                        method: m_get,
+                    },
+                    metadata: vec![],
+                },
+                Trait {
+                    name: 2,
+                    attrs: 0,
+                    data: TraitData::Setter {
+                        disp_id: set_disp,
+                        method: m_set,
+                    },
+                    metadata: vec![],
+                },
+                Trait {
+                    name: 3,
+                    attrs: 0,
+                    data: TraitData::Method {
+                        disp_id: 0,
+                        method: caller,
+                    },
+                    metadata: vec![],
+                },
+            ];
+            abc.instances.push(inst);
+            abc.classes.push(Class { cinit, traits: vec![] });
+            abc.scripts.push(Script {
+                init,
+                traits: vec![class_trait(1, 0)],
+            });
+            (abc, caller)
+        };
+
+        let (old_abc, old_caller) = make(5, 6, 5);
+        let old_res = resolver(&old_abc);
+        let getter = old_res
+            .resolve_disp(SlotSource::This, 5, old_caller)
+            .expect("getter identity")
+            .1
+            .clone();
+        let setter = old_res
+            .resolve_disp(SlotSource::This, 6, old_caller)
+            .expect("setter identity")
+            .1
+            .clone();
+        assert!(getter.contains("getter"), "{getter}");
+        assert!(setter.contains("setter"), "{setter}");
+        assert_ne!(getter, setter);
+
+        // Swapping getter/setter disp ids changes what callmethod 5 resolves to.
+        let (swap_abc, swap_caller) = make(6, 5, 5);
+        let swap_res = resolver(&swap_abc);
+        let swapped = swap_res
+            .resolve_disp(SlotSource::This, 5, swap_caller)
+            .expect("swapped identity")
+            .1
+            .clone();
+        assert!(swapped.contains("setter"), "{swapped}");
+        assert_ne!(getter, swapped);
     }
 }

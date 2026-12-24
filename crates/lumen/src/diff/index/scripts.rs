@@ -68,6 +68,8 @@ pub(in crate::diff) struct MethodEntry {
     pub owner: Owner,
     pub index: usize,
     pub name: String,
+    /// `name` with the trait's namespace in front of the local name.
+    pub qualified: String,
     pub signature: String,
     pub metadata: String,
     /// The comparison form: equal exactly when only compiler position values moved.
@@ -1715,6 +1717,7 @@ impl<'a> PackBuilder<'a> {
             MethodEntry {
                 owner,
                 index,
+                qualified: name.clone(),
                 name,
                 signature,
                 metadata: meta.raw,
@@ -1845,7 +1848,9 @@ impl<'a> PackBuilder<'a> {
                 }
             }
             let collides = counts.get(&pm.base_name).copied().unwrap_or(0) > 1;
-            let base_disp = if collides && !pm.ns_qual.is_empty() {
+            let qualified = if pm.ns_qual.is_empty() {
+                pm.base_name.clone()
+            } else {
                 let local = trait_name(self.abc, pm.t);
                 let scope = if pm.is_static { "static " } else { "" };
                 let accessor = match pm.t.data {
@@ -1854,9 +1859,8 @@ impl<'a> PackBuilder<'a> {
                     _ => "",
                 };
                 format!("{prefix}{scope}{accessor}{}::{local}", pm.ns_qual)
-            } else {
-                pm.base_name
             };
+            let base_disp = if collides { qualified.clone() } else { pm.base_name };
             let dup_disp = used_display.entry(base_disp.clone()).or_insert(0);
             let display = if *dup_disp == 0 {
                 base_disp
@@ -1870,7 +1874,10 @@ impl<'a> PackBuilder<'a> {
                 ordinal: pm.ordinal,
                 is_static: pm.is_static,
             });
-            self.method(key, display, owner, pm.method_idx, signature, meta);
+            self.method(key.clone(), display, owner, pm.method_idx, signature, meta);
+            if let Some(entry) = self.entry.units.get_mut(&key) {
+                entry.qualified = qualified;
+            }
         }
     }
 

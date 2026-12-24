@@ -9,13 +9,16 @@
 //! - Group C: unknown SWF tag codes on the root timeline and inside `DefineSprite` timelines
 //!   (add, remove, modify, duplicate codes, empty payload, plus identical-tag symmetry guard).
 
+#[path = "support/swf_diff.rs"]
+mod support;
+
 use lumen::abc::{
     ns_kind, pool, Abc, Class, Instance, MethodBody, MethodInfo, Script, Trait, TraitData,
 };
 use lumen::action::compile::{compile, Target};
 use lumen::diff::{
-    diff_swfs, write_unified, AbcMetaChange, AssetChange, DiffKind, DiffOptions, RenderOptions,
-    ScriptMode,
+    diff_swfs, write_unified, AbcMetaChange, AssetChange, CodeViewKind, DiffKind, DiffLine,
+    DiffOptions, DiffReport, RenderOptions, ScriptChange, ScriptMode, SemanticVerdict, UnitDiff,
 };
 use lumen::export::Kind;
 use lumen::tags::code;
@@ -135,15 +138,11 @@ fn wrap_class_abc(abc: &mut Abc, cls_name: &str, instance_traits: Vec<Trait>) ->
 }
 
 fn do_abc2(flags: u32, name: &[u8], abc_bytes: &[u8]) -> Tag {
-    let mut body = flags.to_le_bytes().to_vec();
-    body.extend_from_slice(name);
-    body.push(0);
-    body.extend_from_slice(abc_bytes);
-    Tag::new(code::DO_ABC2, body)
+    support::do_abc2_tag(flags, name, abc_bytes)
 }
 
 fn do_abc(abc_bytes: &[u8]) -> Tag {
-    Tag::new(code::DO_ABC, abc_bytes.to_vec())
+    support::do_abc_tag(abc_bytes)
 }
 
 fn call_x_body(x_qname: u32, explicit_this: bool) -> Vec<u8> {
@@ -368,7 +367,7 @@ fn as2_clip_event_swf(src: &str) -> Swf {
     ])
 }
 
-fn minimal_abc(marker: i32, swap_string_pool: bool) -> Vec<u8> {
+fn marker_abc(class: &str, marker: i32, swap_string_pool: bool) -> Vec<u8> {
     let mut abc = Abc::empty();
     if swap_string_pool {
         let _ = pool::str_id(&mut abc, "beta_unused");
@@ -394,7 +393,11 @@ fn minimal_abc(marker: i32, swap_string_pool: bool) -> Vec<u8> {
         },
         metadata: vec![],
     }];
-    wrap_class_abc(&mut abc, &format!("Cls{marker}"), traits)
+    wrap_class_abc(&mut abc, class, traits)
+}
+
+fn minimal_abc(marker: i32, swap_string_pool: bool) -> Vec<u8> {
+    marker_abc(&format!("Cls{marker}"), marker, swap_string_pool)
 }
 
 fn sprite_with_tags(id: u16, inner_tags: Vec<Tag>) -> Tag {
@@ -414,6 +417,60 @@ fn sprite_with_tags(id: u16, inner_tags: Vec<Tag>) -> Tag {
     body.extend_from_slice(&((code::SHOW_FRAME << 6)).to_le_bytes());
     body.extend_from_slice(&0u16.to_le_bytes());
     Tag::new(code::DEFINE_SPRITE, body)
+}
+
+fn single_changed_unit<'a>(
+    report: &'a DiffReport,
+    key: &str,
+    unit_name: &str,
+) -> &'a UnitDiff {
+    assert_eq!(report.scripts.len(), 1, "{report:#?}");
+    assert_eq!(report.scripts[0].key, key, "{report:#?}");
+    let ScriptChange::Modified { structure, units } = &report.scripts[0].change else {
+        panic!("expected Modified {key}: {report:#?}");
+    };
+    assert!(structure.is_empty(), "{report:#?}");
+    assert_eq!(units.len(), 1, "{report:#?}");
+    let unit = &units[0];
+    assert_eq!(unit.name, unit_name, "{report:#?}");
+    assert_eq!(unit.views.len(), 1, "{report:#?}");
+    unit
+}
+
+fn changed_body_unit<'a>(report: &'a DiffReport, key: &str, unit_name: &str) -> &'a UnitDiff {
+    let unit = single_changed_unit(report, key, unit_name);
+    assert_eq!(
+        unit.verdict,
+        SemanticVerdict::Changed {
+            signature: false,
+            metadata: false,
+            body: true
+        },
+        "{report:#?}"
+    );
+    unit
+}
+
+fn hunk_changes(unit: &UnitDiff) -> (Vec<&str>, Vec<&str>) {
+    let view = &unit.views[0];
+    let mut deletes = Vec::new();
+    let mut inserts = Vec::new();
+    for hunk in &view.hunks {
+        for line in &hunk.lines {
+            match line {
+                DiffLine::Delete(text) => deletes.push(text.as_str()),
+                DiffLine::Insert(text) => inserts.push(text.as_str()),
+                DiffLine::Context(_) => {}
+            }
+        }
+    }
+    assert!(!deletes.is_empty() && !inserts.is_empty(), "unit has no rendered change lines: {unit:#?}");
+    (deletes, inserts)
+}
+
+fn blake3_hex(bytes: &[u8]) -> String {
+    let digest = blake3::hash(bytes);
+    digest.to_hex().to_string()
 }
 
 fn render_unified(report: &lumen::diff::DiffReport) -> String {
@@ -436,13 +493,44 @@ fn group_a_as3_closure_this_vs_bare_differs_symmetrically() {
             script_mode: mode,
             ..Default::default()
         };
-        for (l, r) in [(&with_this, &bare), (&bare, &with_this)] {
+        for (label, l, r) in [("forward", &with_this, &bare), ("reverse", &bare, &with_this)] {
             let rep = diff_swfs(l, r, &opts).unwrap();
-            assert!(
-                rep.has_differences(),
-                "AS3 closure this.x() vs x() must differ in {mode:?}: {rep:#?}"
-            );
-            assert_eq!(rep.summary.non_semantic_suppressed, 0, "{rep:#?}");
+            let unit = changed_body_unit(&rep, "demo.Holder", "make");
+            assert_eq!(rep.summary.non_semantic_suppressed, 0, "{label}/{mode:?}: {rep:#?}");
+            let expected_kind = if mode == ScriptMode::Pcode {
+                CodeViewKind::RawPcode
+            } else {
+                CodeViewKind::As
+            };
+            assert_eq!(unit.views[0].kind, expected_kind, "{label}/{mode:?}: {unit:#?}");
+            let (deletes, inserts) = hunk_changes(unit);
+            if mode == ScriptMode::Pcode {
+                let local_del = [
+                    "ofs0002 getlocal0",
+                    "ofs0003 callproperty QName(PackageNamespace(\"\"),\"x\") 0",
+                    "ofs0006 returnvalue",
+                ];
+                let prop_del = [
+                    "ofs0002 findpropstrict QName(PackageNamespace(\"\"),\"x\")",
+                    "ofs0004 callproperty QName(PackageNamespace(\"\"),\"x\") 0",
+                    "ofs0007 returnvalue",
+                ];
+                let (expected_del, expected_ins) = if label == "forward" {
+                    (local_del, prop_del)
+                } else {
+                    (prop_del, local_del)
+                };
+                assert_eq!(deletes, expected_del, "{label}/{mode:?}: {unit:#?}");
+                assert_eq!(inserts, expected_ins, "{label}/{mode:?}: {unit:#?}");
+            } else {
+                let (old_line, new_line) = if label == "forward" {
+                    ("   return this.x();", "   return x();")
+                } else {
+                    ("   return x();", "   return this.x();")
+                };
+                assert_eq!(deletes, [old_line], "{label}/{mode:?}: {unit:#?}");
+                assert_eq!(inserts, [new_line], "{label}/{mode:?}: {unit:#?}");
+            }
             let text = render_unified(&rep);
             assert!(
                 text.contains("this.x") || mode == ScriptMode::Pcode,
@@ -457,13 +545,19 @@ fn group_a_as3_nested_closure_this_vs_bare_differs_symmetrically() {
     let with_this = as3_closure_swf(true, 2);
     let bare = as3_closure_swf(false, 2);
 
-    for (l, r) in [(&with_this, &bare), (&bare, &with_this)] {
+    for (label, l, r) in [("forward", &with_this, &bare), ("reverse", &bare, &with_this)] {
         let rep = diff_swfs(l, r, &DiffOptions::default()).unwrap();
-        assert!(
-            rep.has_differences(),
-            "nested AS3 closure this.x() vs x() must differ: {rep:#?}"
-        );
-        assert_eq!(rep.summary.non_semantic_suppressed, 0, "{rep:#?}");
+        let unit = changed_body_unit(&rep, "demo.Holder", "make");
+        assert_eq!(rep.summary.non_semantic_suppressed, 0, "{label}: {rep:#?}");
+        assert_eq!(unit.views[0].kind, CodeViewKind::As, "{label}: {unit:#?}");
+        let (deletes, inserts) = hunk_changes(unit);
+        let (old_line, new_line) = if label == "forward" {
+            ("      return this.x();", "      return x();")
+        } else {
+            ("      return x();", "      return this.x();")
+        };
+        assert_eq!(deletes, [old_line], "{label}: {unit:#?}");
+        assert_eq!(inserts, [new_line], "{label}: {unit:#?}");
     }
 }
 
@@ -477,13 +571,46 @@ fn group_a_as3_with_block_this_vs_bare_differs_symmetrically() {
             script_mode: mode,
             ..Default::default()
         };
-        for (l, r) in [(&with_this, &bare), (&bare, &with_this)] {
+        for (label, l, r) in [("forward", &with_this, &bare), ("reverse", &bare, &with_this)] {
             let rep = diff_swfs(l, r, &opts).unwrap();
-            assert!(
-                rep.has_differences(),
-                "AS3 with(obj) this.x() vs x() must differ in {mode:?}: {rep:#?}"
-            );
-            assert_eq!(rep.summary.non_semantic_suppressed, 0, "{rep:#?}");
+            let unit = changed_body_unit(&rep, "demo.Holder", "run");
+            assert_eq!(rep.summary.non_semantic_suppressed, 0, "{label}/{mode:?}: {rep:#?}");
+            let expected_kind = if mode == ScriptMode::Pcode {
+                CodeViewKind::RawPcode
+            } else {
+                CodeViewKind::As
+            };
+            assert_eq!(unit.views[0].kind, expected_kind, "{label}/{mode:?}: {unit:#?}");
+            let (deletes, inserts) = hunk_changes(unit);
+            if mode == ScriptMode::Pcode {
+                let local_del = [
+                    "ofs0004 getlocal0",
+                    "ofs0005 callpropvoid QName(PackageNamespace(\"\"),\"x\") 0",
+                    "ofs0008 popscope",
+                    "ofs0009 returnvoid",
+                ];
+                let prop_del = [
+                    "ofs0004 findpropstrict QName(PackageNamespace(\"\"),\"x\")",
+                    "ofs0006 callpropvoid QName(PackageNamespace(\"\"),\"x\") 0",
+                    "ofs0009 popscope",
+                    "ofs000a returnvoid",
+                ];
+                let (expected_del, expected_ins) = if label == "forward" {
+                    (local_del, prop_del)
+                } else {
+                    (prop_del, local_del)
+                };
+                assert_eq!(deletes, expected_del, "{label}/{mode:?}: {unit:#?}");
+                assert_eq!(inserts, expected_ins, "{label}/{mode:?}: {unit:#?}");
+            } else {
+                let (old_line, new_line) = if label == "forward" {
+                    ("   this.x();", "   x();")
+                } else {
+                    ("   x();", "   this.x();")
+                };
+                assert_eq!(deletes, [old_line], "{label}/{mode:?}: {unit:#?}");
+                assert_eq!(inserts, [new_line], "{label}/{mode:?}: {unit:#?}");
+            }
         }
     }
 }
@@ -504,13 +631,82 @@ fn group_a_as2_frame_and_clip_event_this_vs_bare_differ_symmetrically() {
                 script_mode: mode,
                 ..Default::default()
             };
-            for (l, r) in [(a, b), (b, a)] {
+            for (direction, l, r) in [("forward", a, b), ("reverse", b, a)] {
                 let rep = diff_swfs(l, r, &opts).unwrap();
-                assert!(
-                    rep.has_differences(),
-                    "{label} this.x() vs x() must differ in {mode:?}: {rep:#?}"
-                );
-                assert_eq!(rep.summary.non_semantic_suppressed, 0, "{label}: {rep:#?}");
+                let (key, unit_name) = if label == "AS2 frame" {
+                    ("frame_1/DoAction", "DoAction")
+                } else {
+                    ("frame_1/ClipAction@1/onClipEvent(load)", "onClipEvent(load)")
+                };
+                let unit = changed_body_unit(&rep, key, unit_name);
+                assert_eq!(rep.summary.non_semantic_suppressed, 0, "{label}/{direction}/{mode:?}: {rep:#?}");
+                let expected_kind = if mode == ScriptMode::Pcode {
+                    CodeViewKind::RawPcode
+                } else {
+                    CodeViewKind::As
+                };
+                assert_eq!(unit.views[0].kind, expected_kind, "{label}/{direction}/{mode:?}: {unit:#?}");
+                let (deletes, inserts) = hunk_changes(unit);
+                if mode == ScriptMode::Pcode {
+                    let (old_del, old_ins) = if direction == "forward" {
+                        (
+                            vec![
+                                "loc0000 ConstantPool \"this\", \"x\"",
+                                "loc000c Push 0",
+                                "loc0014 Push \"this\"",
+                                "loc0019 GetVariable",
+                                "loc001a Push \"x\"",
+                                "loc001f CallMethod",
+                                "loc0020 Pop",
+                                "loc0021 End",
+                            ],
+                            vec![
+                                "loc0000 ConstantPool \"x\"",
+                                "loc0007 Push 0",
+                                "loc000f Push \"x\"",
+                                "loc0014 CallFunction",
+                                "loc0015 Pop",
+                                "loc0016 End",
+                            ],
+                        )
+                    } else {
+                        (
+                            vec![
+                                "loc0000 ConstantPool \"x\"",
+                                "loc0007 Push 0",
+                                "loc000f Push \"x\"",
+                                "loc0014 CallFunction",
+                                "loc0015 Pop",
+                                "loc0016 End",
+                            ],
+                            vec![
+                                "loc0000 ConstantPool \"this\", \"x\"",
+                                "loc000c Push 0",
+                                "loc0014 Push \"this\"",
+                                "loc0019 GetVariable",
+                                "loc001a Push \"x\"",
+                                "loc001f CallMethod",
+                                "loc0020 Pop",
+                                "loc0021 End",
+                            ],
+                        )
+                    };
+                    assert_eq!(deletes, old_del, "{label}/{direction}/{mode:?}: {unit:#?}");
+                    assert_eq!(inserts, old_ins, "{label}/{direction}/{mode:?}: {unit:#?}");
+                } else {
+                    let (this_line, bare_line) = if label == "AS2 frame" {
+                        ("this.x();", "x();")
+                    } else {
+                        ("   this.x();", "   x();")
+                    };
+                    let (old_line, new_line) = if direction == "forward" {
+                        (this_line, bare_line)
+                    } else {
+                        (bare_line, this_line)
+                    };
+                    assert_eq!(deletes, [old_line], "{label}/{direction}/{mode:?}: {unit:#?}");
+                    assert_eq!(inserts, [new_line], "{label}/{direction}/{mode:?}: {unit:#?}");
+                }
             }
         }
     }
@@ -525,22 +721,37 @@ fn group_a_symmetry_guards_unshadowed_as3_instance_method_folds_while_shadowed_p
     for (l, r) in [(&inst_this, &inst_bare), (&inst_bare, &inst_this)] {
         let rep = diff_swfs(l, r, &DiffOptions::default()).unwrap();
         assert!(
-            !rep.has_differences(),
+            rep.scripts.is_empty() && rep.header.is_empty() && rep.swf.is_empty()
+                && rep.abc.is_empty() && rep.assets.is_empty() && rep.bindings.is_empty(),
             "unshadowed AS3 instance method this.x() vs x() should fold: {rep:#?}"
         );
         assert_eq!(rep.summary.non_semantic_suppressed, 1, "{rep:#?}");
+        assert_eq!(
+            (rep.summary.added, rep.summary.removed, rep.summary.modified, rep.summary.renamed),
+            (0, 0, 0, 0),
+            "{rep:#?}"
+        );
     }
 
     // Shadow guard A7: parameter `x` shadows member `this.x`.
     let shadow_this = as3_shadowed_param_swf(true);
     let shadow_param = as3_shadowed_param_swf(false);
-    for (l, r) in [(&shadow_this, &shadow_param), (&shadow_param, &shadow_this)] {
+    for (direction, l, r) in [
+        ("forward", &shadow_this, &shadow_param),
+        ("reverse", &shadow_param, &shadow_this),
+    ] {
         let rep = diff_swfs(l, r, &DiffOptions::default()).unwrap();
-        assert!(
-            rep.has_differences(),
-            "shadowed param this.x vs x must differ: {rep:#?}"
-        );
-        assert_eq!(rep.summary.non_semantic_suppressed, 0, "{rep:#?}");
+        let unit = changed_body_unit(&rep, "demo.Holder", "run");
+        assert_eq!(rep.summary.non_semantic_suppressed, 0, "{direction}: {rep:#?}");
+        assert_eq!(unit.views[0].kind, CodeViewKind::As, "{direction}: {unit:#?}");
+        let (deletes, inserts) = hunk_changes(unit);
+        let (old_line, new_line) = if direction == "forward" {
+            ("return this.x;", "return param1;")
+        } else {
+            ("return param1;", "return this.x;")
+        };
+        assert_eq!(deletes, [old_line], "{direction}: {unit:#?}");
+        assert_eq!(inserts, [new_line], "{direction}: {unit:#?}");
     }
 }
 
@@ -563,6 +774,7 @@ fn group_b_swapped_named_and_unnamed_doabc_tags_differ_symmetrically() {
             &d.change,
             AbcMetaChange::Modified { details } if details.iter().any(|f| f.field == "order")
         )));
+        assert!(rep.scripts.is_empty(), "scripts must pair by class key across the container swap: {rep:#?}");
     }
 
     let unnamed_ab = single_frame_swf(vec![do_abc(&a), do_abc(&b)]);
@@ -575,6 +787,7 @@ fn group_b_swapped_named_and_unnamed_doabc_tags_differ_symmetrically() {
             &d.change,
             AbcMetaChange::Modified { details } if details.iter().any(|f| f.field == "order")
         )));
+        assert!(rep.scripts.is_empty(), "scripts must pair by class key across the container swap: {rep:#?}");
     }
 }
 
@@ -595,6 +808,7 @@ fn group_b_doabc_moved_past_last_show_frame_or_across_frames_differs_symmetrical
             AbcMetaChange::Modified { details }
                 if details.iter().any(|f| f.field == "placement")
         ));
+        assert!(rep.scripts.is_empty(), "moving one unchanged script across a frame must not split scripts: {rep:#?}");
     }
 
     // B4: second of two DoABC2 tags moved past the last ShowFrame.
@@ -613,6 +827,7 @@ fn group_b_doabc_moved_past_last_show_frame_or_across_frames_differs_symmetrical
         assert!(rep.has_differences(), "second DoABC past ShowFrame must differ: {rep:#?}");
         assert_eq!(rep.abc.len(), 1, "only moved container B should differ: {rep:#?}");
         assert_eq!(rep.abc[0].location, "B");
+        assert!(rep.scripts.is_empty(), "the paired scripts stay unchanged: {rep:#?}");
     }
 
     // B5: DoABC2 moved from frame 1 to frame 2.
@@ -630,6 +845,7 @@ fn group_b_doabc_moved_past_last_show_frame_or_across_frames_differs_symmetrical
         let rep = diff_swfs(l, r, &DiffOptions::default()).unwrap();
         assert!(rep.has_differences(), "DoABC moved across ShowFrame must differ: {rep:#?}");
         assert_eq!(rep.abc.len(), 1, "{rep:#?}");
+        assert!(rep.scripts.is_empty(), "the paired script stays unchanged: {rep:#?}");
     }
 }
 
@@ -674,7 +890,152 @@ fn group_b_symmetry_guards_unrelated_tag_front_insert_and_pool_reorder() {
             !rep.has_differences(),
             "constant-pool reorder at same frame/order should stay identical: {rep:#?}"
         );
+        assert!(rep.scripts.is_empty(), "constant-pool reorder must not emit scripts: {rep:#?}");
     }
+}
+
+// ============================================================================
+// Multi-DoABC script pairing across reorder / move / add / remove
+// ============================================================================
+
+#[test]
+fn group_b_multi_doabc_reorder_move_add_remove_pair_scripts_exactly() {
+    let alpha = marker_abc("ClsAlpha", 1, false);
+    let beta = marker_abc("ClsBeta", 2, false);
+    let gamma = marker_abc("ClsGamma", 3, false);
+
+    // Reorder two DoABC2 containers: the ABC order changes, but each script pairs with the
+    // same class key, so no script entry is emitted.
+    let ab = single_frame_swf(vec![do_abc2(0, b"A", &alpha), do_abc2(0, b"B", &beta)]);
+    let ba = single_frame_swf(vec![do_abc2(0, b"B", &beta), do_abc2(0, b"A", &alpha)]);
+    let report = diff_swfs(&ab, &ba, &DiffOptions::default()).unwrap();
+    assert_eq!(report.abc.len(), 2, "{report:#?}");
+    assert_eq!(report.scripts.len(), 0, "{report:#?}");
+    assert_eq!(
+        (report.summary.added, report.summary.removed, report.summary.renamed),
+        (0, 0, 0),
+        "{report:#?}"
+    );
+    assert_eq!(
+        report.summary.modified, 2,
+        "only the two ABC container order fields move: {report:#?}"
+    );
+
+    // Moving both DoABC2 containers across frame boundaries keeps both script pairs intact.
+    let frame1 = raw_swf(vec![
+        do_abc2(0, b"A", &alpha),
+        Tag::new(code::SHOW_FRAME, vec![]),
+        do_abc2(0, b"B", &beta),
+        Tag::new(code::SHOW_FRAME, vec![]),
+    ]);
+    let frame2 = raw_swf(vec![
+        Tag::new(code::SHOW_FRAME, vec![]),
+        do_abc2(0, b"A", &alpha),
+        Tag::new(code::SHOW_FRAME, vec![]),
+        do_abc2(0, b"B", &beta),
+    ]);
+    let report = diff_swfs(&frame1, &frame2, &DiffOptions::default()).unwrap();
+    assert_eq!(report.abc.len(), 2, "{report:#?}");
+    assert!(report.abc.iter().all(|d| {
+        matches!(
+            &d.change,
+            AbcMetaChange::Modified { details }
+                if details.iter().any(|f| f.field == "placement")
+        )
+    }), "{report:#?}");
+    assert!(report.scripts.is_empty(), "moving containers must leave paired scripts unchanged: {report:#?}");
+
+    // Front-inserting a third script leaves A and B paired and reports only C as Added.
+    let cab = single_frame_swf(vec![
+        do_abc2(0, b"C", &gamma),
+        do_abc2(0, b"A", &alpha),
+        do_abc2(0, b"B", &beta),
+    ]);
+    let forward = diff_swfs(&ab, &cab, &DiffOptions::default()).unwrap();
+    assert_eq!(forward.scripts.len(), 1, "{forward:#?}");
+    assert_eq!(forward.scripts[0].key, "demo.ClsGamma");
+    let ScriptChange::Added { hunks } = &forward.scripts[0].change else {
+        panic!("expected Added ClsGamma: {forward:#?}");
+    };
+    assert!(!hunks.is_empty(), "{forward:#?}");
+    let reverse = diff_swfs(&cab, &ab, &DiffOptions::default()).unwrap();
+    assert_eq!(reverse.scripts.len(), 1, "{reverse:#?}");
+    assert_eq!(reverse.scripts[0].key, "demo.ClsGamma");
+    let ScriptChange::Removed { hunks } = &reverse.scripts[0].change else {
+        panic!("expected Removed ClsGamma: {reverse:#?}");
+    };
+    assert!(!hunks.is_empty(), "{reverse:#?}");
+
+    // Removing B from the pair removes exactly B's script and leaves A untouched.
+    let a_only = single_frame_swf(vec![do_abc2(0, b"A", &alpha)]);
+    let forward = diff_swfs(&ab, &a_only, &DiffOptions::default()).unwrap();
+    assert_eq!(forward.scripts.len(), 1, "{forward:#?}");
+    assert_eq!(forward.scripts[0].key, "demo.ClsBeta");
+    assert!(
+        matches!(&forward.scripts[0].change, ScriptChange::Removed { hunks } if !hunks.is_empty()),
+        "{forward:#?}"
+    );
+    let reverse = diff_swfs(&a_only, &ab, &DiffOptions::default()).unwrap();
+    assert_eq!(reverse.scripts.len(), 1, "{reverse:#?}");
+    assert_eq!(reverse.scripts[0].key, "demo.ClsBeta");
+    assert!(
+        matches!(&reverse.scripts[0].change, ScriptChange::Added { hunks } if !hunks.is_empty()),
+        "{reverse:#?}"
+    );
+
+    // Reordering containers while both script bodies change still pairs by class key: the
+    // two Modified units carry their own old -> new marker instead of cross-pairing bodies.
+    let alpha_changed = marker_abc("ClsAlpha", 10, false);
+    let beta_changed = marker_abc("ClsBeta", 20, false);
+    let reordered_changed = single_frame_swf(vec![
+        do_abc2(0, b"B", &beta_changed),
+        do_abc2(0, b"A", &alpha_changed),
+    ]);
+    let report = diff_swfs(&ab, &reordered_changed, &DiffOptions::default()).unwrap();
+    assert_eq!(
+        report.scripts.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
+        ["demo.ClsAlpha", "demo.ClsBeta"],
+        "{report:#?}"
+    );
+    for script in &report.scripts {
+        let ScriptChange::Modified { units, .. } = &script.change else {
+            panic!("expected Modified {}, got {report:#?}", script.key);
+        };
+        assert_eq!(units.len(), 1, "{}: {report:#?}", script.key);
+        assert_eq!(
+            units[0].verdict,
+            SemanticVerdict::Changed { signature: false, metadata: false, body: true },
+            "{}: {report:#?}",
+            script.key
+        );
+        assert_eq!(units[0].views.len(), 1, "{}: {report:#?}", script.key);
+        let view = &units[0].views[0];
+        assert_eq!(view.kind, CodeViewKind::As, "{}: {report:#?}", script.key);
+        let (deletes, inserts): (Vec<&str>, Vec<&str>) = view
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .fold((Vec::new(), Vec::new()), |(mut d, mut i), line| {
+                match line {
+                    DiffLine::Delete(t) => d.push(t.as_str()),
+                    DiffLine::Insert(t) => i.push(t.as_str()),
+                    DiffLine::Context(_) => {}
+                }
+                (d, i)
+            });
+        let (old_line, new_line) = match script.key.as_str() {
+            "demo.ClsAlpha" => ("return 1;", "return 10;"),
+            "demo.ClsBeta" => ("return 2;", "return 20;"),
+            other => panic!("unexpected script key {other}: {report:#?}"),
+        };
+        assert_eq!(deletes, [old_line], "{} old->new pairing: {units:#?}", script.key);
+        assert_eq!(inserts, [new_line], "{} old->new pairing: {units:#?}", script.key);
+    }
+    let text = render_unified(&report);
+    assert!(text.lines().any(|line| line.trim() == "-return 1;"), "{text}");
+    assert!(text.lines().any(|line| line.trim() == "+return 10;"), "{text}");
+    assert!(text.lines().any(|line| line.trim() == "-return 2;"), "{text}");
+    assert!(text.lines().any(|line| line.trim() == "+return 20;"), "{text}");
 }
 
 // ============================================================================
@@ -695,13 +1056,26 @@ fn group_c_unknown_root_tags_add_modify_remove_and_duplicates_differ_symmetrical
         Tag::new(777, vec![1, 2, 3, 4]),
         Tag::new(777, vec![9, 7]),
     ]);
+    let empty_digest = format!("0 bytes (blake3 {})", blake3_hex(&[]));
+    let a_value = format!("4 bytes (blake3 {})", blake3_hex(&[1, 2, 3, 4]));
+    let b_value = format!("4 bytes (blake3 {})", blake3_hex(&[1, 2, 3, 5]));
+    let second_old = format!("2 bytes (blake3 {})", blake3_hex(&[9, 8]));
+    let second_new = format!("2 bytes (blake3 {})", blake3_hex(&[9, 7]));
 
-    for (label, a, b) in [
-        ("empty unknown tag added/removed", &base, &empty_unk),
-        ("unknown tag added/removed", &base, &unk_a),
-        ("unknown tag modified", &unk_a, &unk_b),
-        ("second duplicate unknown tag modified", &dup_a, &dup_b),
-    ] {
+    let cases: [(&str, &Swf, &Swf, &str, &str, &str); 4] = [
+        ("empty unknown tag added/removed", &base, &empty_unk, "unknown_tag.777", "", empty_digest.as_str()),
+        ("unknown tag added/removed", &base, &unk_a, "unknown_tag.777", "", a_value.as_str()),
+        ("unknown tag modified", &unk_a, &unk_b, "unknown_tag.777", a_value.as_str(), b_value.as_str()),
+        (
+            "second duplicate unknown tag modified",
+            &dup_a,
+            &dup_b,
+            "unknown_tag.777 #2",
+            second_old.as_str(),
+            second_new.as_str(),
+        ),
+    ];
+    for (label, a, b, expected_field, old_value, new_value) in cases {
         for opts in [
             DiffOptions::default(),
             DiffOptions {
@@ -709,13 +1083,20 @@ fn group_c_unknown_root_tags_add_modify_remove_and_duplicates_differ_symmetrical
                 ..Default::default()
             },
         ] {
-            for (l, r) in [(a, b), (b, a)] {
+            for (direction, l, r, expected_old, expected_new) in [
+                ("forward", a, b, old_value, new_value),
+                ("reverse", b, a, new_value, old_value),
+            ] {
                 let rep = diff_swfs(l, r, &opts).unwrap();
-                assert!(rep.has_differences(), "{label} must differ: {rep:#?}");
-                assert!(
-                    rep.swf.iter().any(|f| f.field.starts_with("unknown_tag.777")),
-                    "{label} should report unknown_tag.777: {rep:#?}"
-                );
+                assert_eq!(rep.swf.len(), 1, "{label}/{direction}: {rep:#?}");
+                let field = &rep.swf[0];
+                assert_eq!(field.field, expected_field, "{label}/{direction}: {rep:#?}");
+                assert_eq!(field.old, expected_old, "{label}/{direction}: {rep:#?}");
+                assert_eq!(field.new, expected_new, "{label}/{direction}: {rep:#?}");
+                assert_eq!(rep.summary.modified, 1, "{label}/{direction}: {rep:#?}");
+                assert!(rep.assets.is_empty(), "{label}/{direction}: {rep:#?}");
+                assert!(rep.scripts.is_empty(), "{label}/{direction}: {rep:#?}");
+                assert!(rep.abc.is_empty(), "{label}/{direction}: {rep:#?}");
             }
         }
     }
@@ -731,15 +1112,19 @@ fn group_c_unknown_tags_inside_define_sprite_and_identical_symmetry_guard() {
         ("sprite unknown tag added/removed", &sp_plain, &sp_unk_a),
         ("sprite unknown tag modified", &sp_unk_a, &sp_unk_b),
     ] {
-        for (l, r) in [(a, b), (b, a)] {
+        for (direction, l, r) in [("forward", a, b), ("reverse", b, a)] {
             let rep = diff_swfs(l, r, &DiffOptions::default()).unwrap();
-            assert!(rep.has_differences(), "{label} must differ: {rep:#?}");
+            assert_eq!(rep.assets.len(), 1, "{label}/{direction}: {rep:#?}");
+            let asset = &rep.assets[0];
+            assert_eq!(asset.kind, Kind::Sprites, "{label}/{direction}: {rep:#?}");
+            assert_eq!(asset.key, "sprites:1", "{label}/{direction}: {rep:#?}");
             assert!(
-                rep.assets.iter().any(|a| {
-                    a.kind == Kind::Sprites && matches!(a.change, AssetChange::Modified { .. })
-                }),
-                "{label} must mark sprite modified: {rep:#?}"
+                matches!(asset.change, AssetChange::Modified { .. }),
+                "{label}/{direction} must mark sprite modified: {rep:#?}"
             );
+            assert_eq!(rep.summary.modified, 1, "{label}/{direction}: {rep:#?}");
+            assert!(rep.swf.is_empty(), "{label}/{direction}: {rep:#?}");
+            assert!(rep.scripts.is_empty(), "{label}/{direction}: {rep:#?}");
         }
     }
 
@@ -750,4 +1135,14 @@ fn group_c_unknown_tags_inside_define_sprite_and_identical_symmetry_guard() {
     ]);
     let rep = diff_swfs(&both_same, &both_same, &DiffOptions::default()).unwrap();
     assert!(!rep.has_differences(), "identical unknown tags must not differ: {rep:#?}");
+    assert!(
+        rep.swf.is_empty() && rep.assets.is_empty() && rep.scripts.is_empty()
+            && rep.abc.is_empty() && rep.header.is_empty() && rep.bindings.is_empty(),
+        "{rep:#?}"
+    );
+    assert_eq!(
+        (rep.summary.added, rep.summary.removed, rep.summary.modified, rep.summary.renamed),
+        (0, 0, 0, 0),
+        "{rep:#?}"
+    );
 }

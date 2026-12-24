@@ -2,7 +2,6 @@ use std::borrow::Cow;
 
 use std::collections::HashMap;
 
-use crate::diff::names::NameCache;
 use crate::abc::opcodes::{Instruction, Operand};
 use super::raw::{target_i64, DisasmItem, Disassembly};
 use crate::abc::{method_flags, Abc, MethodBody};
@@ -175,7 +174,7 @@ pub(super) fn canonical_opcode(code: u8) -> u8 {
 struct Normalize<'a> {
     abc: &'a Abc,
     pools: &'a AbcFastPools,
-    names: &'a NameCache,
+    names: &'a super::AbcNames,
     body: &'a MethodBody,
     strict: bool,
     labels: Labels,
@@ -472,10 +471,14 @@ fn visit_body<'a>(
             body.max_regs as u64
         ));
     }
-    emit!(CanonEvent::Scope(
-        body.init_scope_depth as u64,
-        body.max_scope_depth as u64
-    ));
+    // Scope depth is layout metadata, not observable bytecode semantics; only strict/raw
+    // p-code keeps it visible so Auto/As fold scope-depth-only noise.
+    if strict {
+        emit!(CanonEvent::Scope(
+            body.init_scope_depth as u64,
+            body.max_scope_depth as u64
+        ));
+    }
     if disasm.has_failures {
         emit!(CanonEvent::DecodeFailure);
     }

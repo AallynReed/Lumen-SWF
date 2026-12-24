@@ -7,8 +7,110 @@ use crate::diff::names::{ecma_number, escape_as};
 
 pub(in crate::diff) use crate::diff::encoder::CanonEncoder;
 
-/// Per-method first-use numbering for unnamed private namespaces (`PrivateNamespace(null)` and
-/// `PrivateNamespace(null,"<digits>")`) in normalized p-code fallbacks.
+const NULL_PRIVATE_NS_PREFIX: &str = "PrivateNamespace(null";
+
+/// The end offset of a `PrivateNamespace(null)` or `PrivateNamespace(null,"<digits>")` token
+/// starting at `start`, or `None` when the text at `start` is not one of those spellings.
+fn null_private_ns_token_end(text: &str, start: usize) -> Option<usize> {
+    if !text[start..].starts_with(NULL_PRIVATE_NS_PREFIX) {
+        return None;
+    }
+    let after = start + NULL_PRIVATE_NS_PREFIX.len();
+    if text[after..].starts_with(')') {
+        Some(after + 1)
+    } else if text[after..].starts_with(",\"") {
+        let digits_start = after + 2;
+        let digits_len = text[digits_start..]
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let close = digits_start + digits_len;
+        if digits_len > 0 && text[close..].starts_with("\")") {
+            Some(close + 2)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Replace `PrivateNamespace(null...)` tokens that occur outside double-quoted string
+/// literals. Quoted text is copied verbatim so a source string that spells a namespace token
+/// is never mistaken for one.
+pub(super) fn rewrite_namespace_tokens<'a>(
+    text: &'a str,
+    mut replacement: impl FnMut(&'a str) -> Option<String>,
+) -> Cow<'a, str> {
+    if !text.contains(NULL_PRIVATE_NS_PREFIX) {
+        return Cow::Borrowed(text);
+    }
+    let mut out: Option<String> = None;
+    let mut i = 0usize;
+    let mut in_string = false;
+    while i < text.len() {
+        let ch = text[i..].chars().next().unwrap();
+        let next = i + ch.len_utf8();
+        if in_string {
+            if let Some(buf) = out.as_mut() {
+                buf.push_str(&text[i..next]);
+            }
+            if ch == '\\' {
+                if let Some(escaped) = text[next..].chars().next() {
+                    let end = next + escaped.len_utf8();
+                    if let Some(buf) = out.as_mut() {
+                        buf.push_str(&text[next..end]);
+                    }
+                    i = end;
+                } else {
+                    i = next;
+                }
+            } else {
+                if ch == '"' {
+                    in_string = false;
+                }
+                i = next;
+            }
+            continue;
+        }
+        if ch == '"' {
+            if let Some(buf) = out.as_mut() {
+                buf.push('"');
+            }
+            in_string = true;
+            i = next;
+            continue;
+        }
+        if text[i..].starts_with(NULL_PRIVATE_NS_PREFIX) {
+            if let Some(end) = null_private_ns_token_end(text, i) {
+                if let Some(rep) = replacement(&text[i..end]) {
+                    if out.is_none() {
+                        let mut buf = String::with_capacity(text.len() + 8);
+                        buf.push_str(&text[..i]);
+                        out = Some(buf);
+                    }
+                    out.as_mut().unwrap().push_str(&rep);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        if let Some(buf) = out.as_mut() {
+            buf.push_str(&text[i..next]);
+        }
+        i = next;
+    }
+    match out {
+        Some(buf) => Cow::Owned(buf),
+        None => Cow::Borrowed(text),
+    }
+}
+
+/// Per-render numbering fallback for unnamed private namespaces (`PrivateNamespace(null)` and
+/// `PrivateNamespace(null,"<digits>")`) in normalized p-code fallbacks. Namespaces with a
+/// content-derived identity already render as a `PrivateNamespace(null,"#k")` marker, which this
+/// pass leaves untouched; it also stabilizes tokens produced through raw-name paths without
+/// rewriting anything inside string literals.
 #[derive(Default)]
 pub(in crate::diff) struct LocalPrivateNsMap {
     seen: FxHashMap<String, usize>,
@@ -16,47 +118,17 @@ pub(in crate::diff) struct LocalPrivateNsMap {
 
 impl LocalPrivateNsMap {
     pub(in crate::diff) fn rewrite<'a>(&mut self, text: Cow<'a, str>) -> Cow<'a, str> {
-        const PREFIX: &str = "PrivateNamespace(null";
-        if !text.contains(PREFIX) {
+        if !text.contains(NULL_PRIVATE_NS_PREFIX) {
             return text;
         }
-        let bytes = text.as_bytes();
-        let mut out = String::with_capacity(text.len());
-        let mut pos = 0;
-        while let Some(rel) = text[pos..].find(PREFIX) {
-            let start = pos + rel;
-            out.push_str(&text[pos..start]);
-            let after = start + PREFIX.len();
-            let end = if bytes.get(after) == Some(&b')') {
-                Some(after + 1)
-            } else if text[after..].starts_with(",\"") {
-                let digits_start = after + 2;
-                let digits_len = text[digits_start..]
-                    .bytes()
-                    .take_while(|b| b.is_ascii_digit())
-                    .count();
-                let close = digits_start + digits_len;
-                if digits_len > 0 && text[close..].starts_with("\")") {
-                    Some(close + 2)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some(end) = end {
-                let raw = &text[start..end];
-                let next = self.seen.len();
-                let ord = *self.seen.entry(raw.to_owned()).or_insert(next);
-                let _ = write!(out, "PrivateNamespace(null,\"#{ord}\")");
-                pos = end;
-            } else {
-                out.push_str(PREFIX);
-                pos = after;
-            }
-        }
-        out.push_str(&text[pos..]);
-        Cow::Owned(out)
+        let text = text.into_owned();
+        let rewritten = rewrite_namespace_tokens(&text, |raw| {
+            let next = self.seen.len();
+            let ord = *self.seen.entry(raw.to_owned()).or_insert(next);
+            Some(format!("PrivateNamespace(null,\"#{ord}\")"))
+        })
+        .into_owned();
+        Cow::Owned(rewritten)
     }
 
     pub(in crate::diff) fn rewrite_owned(&mut self, text: String) -> String {

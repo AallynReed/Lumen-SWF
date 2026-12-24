@@ -1029,43 +1029,191 @@ pub(super) fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
     /// Observable arithmetic/constant-domain markers that can differ behind identical AS text:
     /// - AVM2 integer (`*_i`) vs Number/dynamic arithmetic ops (`add` vs `add_i`, `subtract`/
     ///   `decrement`/`declocal` vs `*_i`, `increment`/`inclocal` vs `*_i`, `multiply` vs
-    ///   `multiply_i`, `negate` vs `negate_i`)
+    ///   `multiply_i`, `divide`, `modulo`, `negate` vs `negate_i`)
+    /// - AVM2 decimal NumberContext ops (`*_p`): the packed precision/rounding operand is
+    ///   observable, so both the opcode family and its operand value are compared
+    /// - Coercion opcodes (`coerce_i`/`b`/`d`/`o`/`u`/`s`, `coerce`): these runtime coercions
+    ///   are erased by the decompiler, so only p-code preserves the difference
+    /// - Scope/property/call opcodes whose runtime lookup semantics differ while the decompiler
+    ///   renders the same source: `findpropstrict` vs `findproperty`, `callproplex` vs
+    ///   `callproperty`/`callpropvoid`, `initproperty` vs `setproperty`
     /// - AVM1 `Add` (numeric) vs `Add2` (ECMA dynamic)
     /// - Signed zero (`-0.0` / `-0.0f`) vs positive zero (`0` / `0f`)
     /// - AVM2 `pushstring null` (index 0) vs a string literal: the shared decompiler prints
     ///   both as `""`, so p-code keeps the null sentinel distinguishable
     /// Non-observable coercions like `coerce_a` are deliberately excluded so they still fold.
-    fn semantic_op_tokens(lines: &[String]) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        for line in lines {
-            match line.as_str() {
-                "add" => out.push("op:add"),
-                "add_i" => out.push("op:add_i"),
-                "subtract" | "decrement" => out.push("op:sub_num"),
-                "subtract_i" | "decrement_i" => out.push("op:sub_i"),
-                "increment" => out.push("op:inc_num"),
-                "increment_i" => out.push("op:inc_i"),
-                "multiply" => out.push("op:mul_num"),
-                "multiply_i" => out.push("op:mul_i"),
-                "negate" => out.push("op:neg_num"),
-                "negate_i" => out.push("op:neg_i"),
-                "Add" => out.push("as2:add"),
-                "Add2" => out.push("as2:add2"),
-                "pushdouble -0.0" => out.push("zero:neg_f64"),
-                "pushfloat -0.0f" => out.push("zero:neg_f32"),
-                "pushdouble 0" | "pushfloat 0f" | "pushint 0" | "pushuint 0" => {
-                    out.push("zero:pos_num")
+    fn semantic_op_tokens(lines: &[String]) -> Vec<String> {
+        /// `*_p` opcodes carry a packed NumberContext immediate as their first operand.
+        fn number_context_token(line: &str) -> Option<String> {
+            const OPS: [&str; 11] = [
+                "negate_p",
+                "increment_p",
+                "inclocal_p",
+                "decrement_p",
+                "declocal_p",
+                "add_p",
+                "subtract_p",
+                "multiply_p",
+                "divide_p",
+                "modulo_p",
+                "convert_m_p",
+            ];
+            for op in OPS {
+                if line == op {
+                    return Some(format!("op:{op}:"));
                 }
-                other if other.starts_with("declocal ") => out.push("op:sub_num"),
-                other if other.starts_with("declocal_i ") => out.push("op:sub_i"),
-                other if other.starts_with("inclocal ") => out.push("op:inc_num"),
-                other if other.starts_with("inclocal_i ") => out.push("op:inc_i"),
+                if let Some(rest) = line
+                    .strip_prefix(op)
+                    .and_then(|rest| rest.strip_prefix(' '))
+                {
+                    let context = rest.split(' ').next().unwrap_or("");
+                    return Some(format!("op:{op}:{context}"));
+                }
+            }
+            None
+        }
+
+        /// The producer of a call/property receiver is not itself a semantic opcode: an
+        /// unshadowed `this.x()` folds with `x()` at the AS layer, and their p-code differs
+        /// only by `getlocal this` vs `findpropstrict X` before the same access. Ignore
+        /// `findpropstrict X` only when it directly feeds an access to that exact X; keep it
+        /// tokenized everywhere else and never treat `findproperty` the same way.
+        fn implicit_receiver_findpropstrict(lines: &[String], i: usize) -> bool {
+            let Some(mn) = lines[i].strip_prefix("findpropstrict ") else {
+                return false;
+            };
+            let Some(next) = lines.get(i + 1) else {
+                return false;
+            };
+            const ACCESS_OPS: [&str; 7] = [
+                "callproperty",
+                "callpropvoid",
+                "callproplex",
+                "getproperty",
+                "setproperty",
+                "initproperty",
+                "deleteproperty",
+            ];
+            ACCESS_OPS.iter().any(|op| {
+                next.strip_prefix(op)
+                    .and_then(|rest| rest.strip_prefix(' '))
+                    .is_some_and(|target| {
+                        target == mn
+                            || target
+                                .strip_prefix(mn)
+                                .is_some_and(|rest| rest.starts_with(' '))
+                    })
+            })
+        }
+
+        let mut out = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            if let Some(token) = number_context_token(line) {
+                out.push(token);
+                continue;
+            }
+            if line.starts_with("findpropstrict ") && implicit_receiver_findpropstrict(lines, i) {
+                continue;
+            }
+            // Anonymous private namespaces render the same source text after cleanup, so their
+            // stable identity markers must be compared even on instructions whose opcode is
+            // otherwise handled only by the AST layer (e.g. getlex).
+            if line.contains("PrivateNamespace(null,\"#") {
+                out.push(format!("pns:{line}"));
+                continue;
+            }
+            match line.as_str() {
+                "add" => out.push("op:add".into()),
+                "add_i" => out.push("op:add_i".into()),
+                "subtract" | "decrement" => out.push("op:sub_num".into()),
+                "subtract_i" | "decrement_i" => out.push("op:sub_i".into()),
+                "increment" => out.push("op:inc_num".into()),
+                "increment_i" => out.push("op:inc_i".into()),
+                "multiply" => out.push("op:mul_num".into()),
+                "multiply_i" => out.push("op:mul_i".into()),
+                "divide" => out.push("op:div_num".into()),
+                "modulo" => out.push("op:mod_num".into()),
+                "negate" => out.push("op:neg_num".into()),
+                "negate_i" => out.push("op:neg_i".into()),
+                "coerce_b" => out.push("op:coerce_b".into()),
+                "coerce_d" => out.push("op:coerce_d".into()),
+                "coerce_i" => out.push("op:coerce_i".into()),
+                "coerce_o" => out.push("op:coerce_o".into()),
+                "coerce_s" => out.push("op:coerce_s".into()),
+                "coerce_u" => out.push("op:coerce_u".into()),
+                "convert_b" => out.push("op:convert_b".into()),
+                "convert_d" => out.push("op:convert_d".into()),
+                "convert_f" => out.push("op:convert_f".into()),
+                "convert_f4" => out.push("op:convert_f4".into()),
+                "convert_i" => out.push("op:convert_i".into()),
+                "convert_m" => out.push("op:convert_m".into()),
+                "convert_o" => out.push("op:convert_o".into()),
+                "convert_s" => out.push("op:convert_s".into()),
+                "convert_u" => out.push("op:convert_u".into()),
+                "unplus" => out.push("op:unplus".into()),
+                "add_d" => out.push("op:add_d".into()),
+                "concat" => out.push("op:concat".into()),
+                "Add" => out.push("as2:add".into()),
+                "Add2" => out.push("as2:add2".into()),
+                "pushdouble -0.0" => out.push("zero:neg_f64".into()),
+                "pushfloat -0.0f" => out.push("zero:neg_f32".into()),
+                "pushdouble 0" | "pushfloat 0f" | "pushint 0" | "pushuint 0" => {
+                    out.push("zero:pos_num".into())
+                }
+                other if other == "coerce" || other.starts_with("coerce ") => {
+                    out.push(format!("op:coerce:{other}"))
+                }
+                other if other == "declocal" || other.starts_with("declocal ") => {
+                    out.push("op:sub_num".into())
+                }
+                other if other.starts_with("declocal_i ") => out.push("op:sub_i".into()),
+                other if other.starts_with("inclocal ") => out.push("op:inc_num".into()),
+                other if other.starts_with("inclocal_i ") => out.push("op:inc_i".into()),
+                other if other == "findpropstrict" || other.starts_with("findpropstrict ") => {
+                    out.push("op:findpropstrict".into())
+                }
+                other if other == "findproperty" || other.starts_with("findproperty ") => {
+                    out.push("op:findproperty".into())
+                }
+                other if other == "findpropglobal" || other.starts_with("findpropglobal ") => {
+                    out.push("op:findpropglobal".into())
+                }
+                other if other == "callproplex" || other.starts_with("callproplex ") => {
+                    out.push("op:callproplex".into())
+                }
+                other
+                    if other == "callproperty"
+                        || other.starts_with("callproperty ")
+                        || other == "callpropvoid"
+                        || other.starts_with("callpropvoid ") =>
+                {
+                    out.push("op:callprop".into())
+                }
+                other if other == "initproperty" || other.starts_with("initproperty ") => {
+                    out.push("op:initproperty".into())
+                }
+                other if other == "setproperty" || other.starts_with("setproperty ") => {
+                    out.push("op:setproperty".into())
+                }
                 other if other.starts_with("pushstring ") => {
-                    out.push(if other == "pushstring null" {
-                        "string:null"
-                    } else {
-                        "string:literal"
-                    });
+                    out.push(
+                        if other == "pushstring null" {
+                            "string:null"
+                        } else {
+                            "string:literal"
+                        }
+                        .into(),
+                    );
+                }
+                other
+                    if other.starts_with("pushint ")
+                        || other.starts_with("pushuint ")
+                        || other.starts_with("pushdouble ")
+                        || other.starts_with("pushfloat ")
+                        || other.starts_with("pushfloat4 ")
+                        || other.starts_with("pushdecimal ")
+                => {
+                    out.push(format!("const:{other}"))
                 }
                 other if other.starts_with("Push ") => {
                     // Inspect unquoted Push items for signed vs unsigned zero constants.
@@ -1093,9 +1241,9 @@ pub(super) fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
                         }
                         if at_end || b == b',' {
                             match rest[item_start..i].trim() {
-                                "-0.0" => out.push("zero:neg_f64"),
-                                "-0.0f" => out.push("zero:neg_f32"),
-                                "0" | "0.0" | "0f" => out.push("zero:pos_num"),
+                                "-0.0" => out.push("zero:neg_f64".into()),
+                                "-0.0f" => out.push("zero:neg_f32".into()),
+                                "0" | "0.0" | "0f" => out.push("zero:pos_num".into()),
                                 _ => {}
                             }
                             item_start = i + 1;
@@ -1112,39 +1260,116 @@ pub(super) fn structural_eq(a_lines: &[String], b_lines: &[String]) -> bool {
         return false;
     }
 
-    // Gap 3.8: canonicalize `L<id>` tokens across `catch` lines so pure label renumbering
-    // (`L0 -> L1`) does not break AST equivalence, while semantic changes to catch count,
-    // type, var, or relative label topology are still caught.
-    fn canonical_catches(lines: &[String]) -> Vec<String> {
-        let mut label_map: std::collections::HashMap<&str, usize> =
-            std::collections::HashMap::new();
-        let mut out = Vec::new();
-        for line in lines {
-            if !line.starts_with("catch ") {
-                continue;
-            }
-            let mut canon = String::with_capacity(line.len());
-            for (i, tok) in line.split(' ').enumerate() {
-                if i > 0 {
-                    canon.push(' ');
-                }
-                if let Some(rest) = tok.strip_prefix('L') {
-                    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-                        let next = label_map.len();
-                        let id = *label_map.entry(tok).or_insert(next);
-                        canon.push('C');
-                        canon.push_str(&id.to_string());
-                        continue;
-                    }
-                }
-                canon.push_str(tok);
-            }
-            out.push(canon);
-        }
-        out
+    // Gap 3.8: catch rows must stay comparable across pure label renumbering (`L0 -> L1`),
+    // while moving the protected range's start/end or the handler target must be caught.
+    // Compare the bounds by their positions in the normalized instruction stream (resolved
+    // through the `L<id>:` markers), which is invariant under renaming and detects range
+    // moves even when the catch row text itself looks identical. When the input carries no
+    // markers (manual line-slice comparisons), compare label numbers modulo a per-side base
+    // offset instead; that still folds a uniform renumbering and rejects changed bounds.
+    fn label_number(tok: &str) -> Option<u128> {
+        tok.strip_prefix('L')
+            .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|rest| rest.parse::<u128>().ok())
     }
 
-    canonical_catches(a_lines) == canonical_catches(b_lines)
+    fn catch_lines(lines: &[String]) -> Vec<&str> {
+        lines
+            .iter()
+            .map(String::as_str)
+            .filter(|line| line.starts_with("catch "))
+            .collect()
+    }
+
+    fn label_markers(lines: &[String]) -> std::collections::HashMap<&str, usize> {
+        let mut markers = std::collections::HashMap::new();
+        let mut position = 0usize;
+        for line in lines {
+            if let Some(label) = line.strip_suffix(':') {
+                if label_number(label).is_some() {
+                    markers.entry(label).or_insert(position);
+                    continue;
+                }
+            }
+            // `coerce_a` is the explicitly allowed verifier-only no-op: it must not shift
+            // instruction positions used for exception-range comparisons.
+            if line == "coerce_a" || line.starts_with("catch ") {
+                continue;
+            }
+            position += 1;
+        }
+        markers
+    }
+
+    fn referenced_labels<'a>(catches: &[&'a str]) -> Vec<&'a str> {
+        catches
+            .iter()
+            .flat_map(|line| line.split(' '))
+            .filter(|tok| label_number(tok).is_some())
+            .collect()
+    }
+
+    fn canonical_by_markers(
+        line: &str,
+        markers: &std::collections::HashMap<&str, usize>,
+    ) -> String {
+        line.split(' ')
+            .map(|tok| match markers.get(tok) {
+                Some(position) => format!("@{position}"),
+                None => tok.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn canonical_by_deltas(line: &str, base: u128) -> String {
+        line.split(' ')
+            .map(|tok| match label_number(tok) {
+                Some(number) => format!("@{}", number - base),
+                None => tok.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    let a_catches = catch_lines(a_lines);
+    let b_catches = catch_lines(b_lines);
+    if a_catches.len() != b_catches.len() {
+        return false;
+    }
+    let a_markers = label_markers(a_lines);
+    let b_markers = label_markers(b_lines);
+    let a_labels = referenced_labels(&a_catches);
+    let b_labels = referenced_labels(&b_catches);
+    let markers_complete = (!a_labels.is_empty() || !b_labels.is_empty())
+        && a_labels.iter().all(|label| a_markers.contains_key(label))
+        && b_labels.iter().all(|label| b_markers.contains_key(label));
+    if markers_complete {
+        a_catches
+            .iter()
+            .zip(&b_catches)
+            .all(|(a_line, b_line)| {
+                canonical_by_markers(a_line, &a_markers)
+                    == canonical_by_markers(b_line, &b_markers)
+            })
+    } else {
+        let base_a = a_labels
+            .iter()
+            .filter_map(|tok| label_number(tok))
+            .min()
+            .unwrap_or(0);
+        let base_b = b_labels
+            .iter()
+            .filter_map(|tok| label_number(tok))
+            .min()
+            .unwrap_or(0);
+        a_catches
+            .iter()
+            .zip(&b_catches)
+            .all(|(a_line, b_line)| {
+                canonical_by_deltas(a_line, base_a) == canonical_by_deltas(b_line, base_b)
+            })
+    }
 }
 
 #[cfg(test)]
@@ -1746,6 +1971,286 @@ mod numeric_and_update_tests {
             &lines(&["scope init=0 max=2", "pushint 7", "returnvalue"]),
             &lines(&["scope init=0 max=2", "pushint 7", "coerce_a", "returnvalue"]),
         ));
+    }
+
+    #[test]
+    fn structural_eq_catches_erased_coercions_property_and_call_variants() {
+        use super::structural_eq;
+        let se = |one: &[&str], two: &[&str]| structural_eq(&lines(one), &lines(two));
+
+        // The decompiler erases `coerce_i/b/d/o/u` (and their siblings) so the AS text is
+        // identical; only the normalized p-code retains the runtime coercion.
+        for op in [
+            "coerce_b",
+            "coerce_d",
+            "coerce_i",
+            "coerce_o",
+            "coerce_s",
+            "coerce_u",
+            r#"coerce QName(PackageNamespace(""),"Object")"#,
+        ] {
+            assert!(
+                !se(&["getlocal p0", op, "returnvalue"], &["getlocal p0", "returnvalue"]),
+                "{op} must not fold with its absence"
+            );
+            assert!(
+                se(&["getlocal p0", op, "returnvalue"], &["getlocal p0", op, "returnvalue"]),
+                "{op} equal on both sides must fold"
+            );
+        }
+        assert!(!se(
+            &["getlocal p0", "coerce_i", "returnvalue"],
+            &["getlocal p0", "coerce_b", "returnvalue"],
+        ));
+        // `coerce_a` is verifier-only and stays explicitly foldable.
+        assert!(se(
+            &["getlocal p0", "coerce_a", "returnvalue"],
+            &["getlocal p0", "returnvalue"],
+        ));
+
+        let prop = r#"QName(PackageNamespace(""),"foo")"#;
+        let find_strict = format!("findpropstrict {prop}");
+        let find_plain = format!("findproperty {prop}");
+        assert!(!structural_eq(
+            &lines(&[&find_strict]),
+            &lines(&[&find_plain]),
+        ));
+        assert!(structural_eq(
+            &lines(&[&find_strict]),
+            &lines(&[&find_strict]),
+        ));
+
+        let call_prop = r#"callproperty QName(PackageNamespace(""),"f") 0"#;
+        let call_plex = r#"callproplex QName(PackageNamespace(""),"f") 0"#;
+        assert!(!se(&[call_prop], &[call_plex]));
+        assert!(se(&[call_prop], &[call_prop]));
+
+        let init = r#"initproperty QName(PackageNamespace(""),"x")"#;
+        let set = r#"setproperty QName(PackageNamespace(""),"x")"#;
+        assert!(!se(&[init], &[set]));
+        assert!(se(&[init], &[init]));
+
+        // `coerce` carries a runtime target type, so differing targets must not fold.
+        let coerce_obj = r#"coerce QName(PackageNamespace(""),"Object")"#;
+        let coerce_str = r#"coerce QName(PackageNamespace(""),"String")"#;
+        assert!(!se(&[coerce_obj], &[coerce_str]));
+    }
+
+    #[test]
+    fn structural_eq_catches_conversion_unplus_and_decimal_variants() {
+        use super::structural_eq;
+        let se = |one: &[&str], two: &[&str]| structural_eq(&lines(one), &lines(two));
+        for op in [
+            "convert_b",
+            "convert_d",
+            "convert_f",
+            "convert_f4",
+            "convert_i",
+            "convert_m",
+            "convert_m_p 0",
+            "convert_o",
+            "convert_s",
+            "convert_u",
+            "unplus",
+            "add_d",
+            "concat",
+        ] {
+            assert!(
+                !se(&["getlocal p0", op, "returnvalue"], &["getlocal p0", "returnvalue"]),
+                "{op} must not fold with its absence"
+            );
+            assert!(
+                se(&["getlocal p0", op, "returnvalue"], &["getlocal p0", op, "returnvalue"]),
+                "{op} equal on both sides must fold"
+            );
+        }
+        assert!(!se(&["getlocal p0", "convert_i"], &["getlocal p0", "convert_u"]));
+        assert!(!se(&["add"], &["add_d"]));
+        assert!(!se(&["pushfloat4 float4(1)"], &["pushfloat4 float4(2)"]));
+
+        let strict = r#"findpropstrict QName(PackageNamespace(""),"x")"#;
+        let global = r#"findpropglobal QName(PackageNamespace(""),"x")"#;
+        assert!(!se(&[strict], &[global]));
+    }
+
+    #[test]
+    fn structural_eq_catches_modulo_and_number_context_operands() {
+        use super::structural_eq;
+        let se = |one: &[&str], two: &[&str]| structural_eq(&lines(one), &lines(two));
+
+        // Dynamic modulo/divide vs the decimal NumberContext variants decompile to the same
+        // operator text.
+        assert!(!se(&["modulo"], &["modulo_p 0"]));
+        assert!(!se(&["divide"], &["divide_p 0"]));
+        assert!(!se(&["add"], &["add_p 0"]));
+        assert!(!se(&["add_p 0"], &["subtract_p 0"]));
+        // The packed precision/rounding context operand is observable.
+        assert!(!se(&["add_p 0"], &["add_p 192"]));
+        assert!(!se(&["modulo_p 0"], &["modulo_p 192"]));
+        assert!(!se(&["multiply_p 0"], &["multiply_p 192"]));
+        assert!(!se(&["inclocal_p 0 r1"], &["inclocal_p 192 r1"]));
+        // Identical operations stay equal.
+        assert!(se(&["add_p 192", "modulo_p 64"], &["add_p 192", "modulo_p 64"]));
+    }
+
+    #[test]
+    fn structural_eq_catch_range_changes_over_calls_and_slots() {
+        use super::structural_eq;
+        let call = r#"callproperty QName(PackageNamespace(""),"f") 0"#;
+        let base = lines(&[
+            "L0:",
+            "getlocal0",
+            "L1:",
+            "getslot 1",
+            "L2:",
+            call,
+            "L3:",
+            "returnvalue",
+            "catch * * from L0 to L1 in L1",
+        ]);
+        // Extending the protected end past the slot read and property call changes which
+        // exceptions are caught even though the instruction stream itself is identical.
+        let wider_end = lines(&[
+            "L0:",
+            "getlocal0",
+            "L1:",
+            "getslot 1",
+            "L2:",
+            call,
+            "L3:",
+            "returnvalue",
+            "catch * * from L0 to L2 in L2",
+        ]);
+        assert!(!structural_eq(&base, &wider_end));
+        // Moving the protected start past the property call is equally observable.
+        let wider_start = lines(&[
+            "L0:",
+            "getlocal0",
+            "L1:",
+            "getslot 1",
+            "L2:",
+            call,
+            "L3:",
+            "returnvalue",
+            "catch * * from L2 to L3 in L3",
+        ]);
+        assert!(!structural_eq(&base, &wider_start));
+        // The same range stays equal.
+        assert!(structural_eq(&base, &base));
+    }
+
+    #[test]
+    fn structural_eq_compares_exception_bounds_by_label_marker_positions() {
+        use super::structural_eq;
+        let catch = "catch * * from L0 to L1 in L1";
+        let base = lines(&["L0:", "getlocal0", "L1:", "returnvalue", catch]);
+
+        // Pure label renumbering keeps the marker positions: fold it, including non-uniform
+        // renamed ids.
+        let shifted = lines(&[
+            "L1:",
+            "getlocal0",
+            "L2:",
+            "returnvalue",
+            "catch * * from L1 to L2 in L2",
+        ]);
+        assert!(structural_eq(&base, &shifted));
+        let renamed = lines(&[
+            "L7:",
+            "getlocal0",
+            "L9:",
+            "returnvalue",
+            "catch * * from L7 to L9 in L9",
+        ]);
+        assert!(structural_eq(&base, &renamed));
+
+        // Moving start: the label marker is now after the first instruction, even though the
+        // catch row text itself is unchanged.
+        let start_moved = lines(&["getlocal0", "L0:", "L1:", "returnvalue", catch]);
+        assert!(!structural_eq(&base, &start_moved));
+        // Moving end to cover an extra instruction.
+        let end_moved = lines(&[
+            "L0:",
+            "getlocal0",
+            "L1:",
+            "returnvalue",
+            "L2:",
+            "pop",
+            "catch * * from L0 to L2 in L2",
+        ]);
+        assert!(!structural_eq(&base, &end_moved));
+        // Moving only the handler target.
+        let target_moved = lines(&[
+            "L0:",
+            "getlocal0",
+            "L1:",
+            "returnvalue",
+            "catch * * from L0 to L1 in L0",
+        ]);
+        assert!(!structural_eq(&base, &target_moved));
+
+        // The allowed `coerce_a` no-op must not shift instruction positions.
+        let with_noop = lines(&[
+            "L0:",
+            "getlocal0",
+            "coerce_a",
+            "L1:",
+            "returnvalue",
+            catch,
+        ]);
+        assert!(structural_eq(&base, &with_noop));
+        // Catch kind/binding differences remain semantic.
+        let typed = lines(&[
+            "L0:",
+            "getlocal0",
+            "L1:",
+            "returnvalue",
+            "catch Error err from L0 to L1 in L1",
+        ]);
+        assert!(!structural_eq(&base, &typed));
+    }
+
+    #[test]
+    fn structural_eq_catch_only_inputs_fold_uniform_renumbering_and_reject_bounds() {
+        use super::structural_eq;
+        let base = lines(&["catch * * from L0 to L2 in L3"]);
+        // Pure uniform label shift.
+        assert!(structural_eq(
+            &base,
+            &lines(&["catch * * from L1 to L3 in L4"]),
+        ));
+        assert!(structural_eq(
+            &base,
+            &lines(&["catch * * from L4 to L6 in L7"]),
+        ));
+        // Start, end and target edits alter the relative label offsets.
+        assert!(!structural_eq(
+            &base,
+            &lines(&["catch * * from L1 to L2 in L3"]),
+        ));
+        assert!(!structural_eq(
+            &base,
+            &lines(&["catch * * from L0 to L1 in L3"]),
+        ));
+        assert!(!structural_eq(
+            &base,
+            &lines(&["catch * * from L0 to L2 in L2"]),
+        ));
+        // Multiple rows share the same uniform base.
+        let two = lines(&[
+            "catch * * from L0 to L2 in L3",
+            "catch * * from L2 to L4 in L5",
+        ]);
+        let two_shifted = lines(&[
+            "catch * * from L1 to L3 in L4",
+            "catch * * from L3 to L5 in L6",
+        ]);
+        assert!(structural_eq(&two, &two_shifted));
+        let two_target_moved = lines(&[
+            "catch * * from L0 to L2 in L3",
+            "catch * * from L2 to L4 in L4",
+        ]);
+        assert!(!structural_eq(&two, &two_target_moved));
     }
 
     #[test]
