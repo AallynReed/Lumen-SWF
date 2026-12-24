@@ -180,13 +180,142 @@ fn trait_owner(name: &str) -> Option<&str> {
 }
 
 fn drop_owner_prefix(owner: &str, value: &str) -> String {
-    let Some((end, local)) = split_qname(value) else {
+    let Some(prefix) = split_qname(value) else {
         return value.to_owned();
     };
-    if !owner.contains(&local) {
+    let Some(owner) = parse_owner(owner) else {
+        return value.to_owned();
+    };
+    if owner.local != prefix.local {
         return value.to_owned();
     }
-    value[end..].trim_start().to_owned()
+    let same_namespace = match owner.namespace {
+        Some(namespace) => namespace_matches(namespace, &prefix.namespace),
+        // An unqualified trait owner display carries the null/default package namespace; a
+        // same local name in any other namespace is a distinct field type, not the owner prefix.
+        None => is_default_namespace(&prefix.namespace),
+    };
+    if !same_namespace {
+        return value.to_owned();
+    }
+    value[prefix.end..].trim_start().to_owned()
+}
+
+/// The `QName(...)` namespace spellings that an unqualified owner display can represent:
+/// the null namespace or the empty (default) package namespace.
+fn is_default_namespace(value_ns: &str) -> bool {
+    let value = value_ns.trim();
+    if value == "null" {
+        return true;
+    }
+    strip_call(value, "PackageNamespace")
+        .and_then(|inner| unquote(inner.trim()))
+        .is_some_and(|package| package.is_empty())
+}
+
+struct ParsedOwner<'a> {
+    /// Namespace qualifier carried by the trait display, when it has one.
+    namespace: Option<&'a str>,
+    /// Unqualified local member name, with nesting/`static`/accessor display prefixes removed.
+    local: &'a str,
+}
+
+/// Split a trait field's owner display (`run`, `Inner.run`, `ns::Inner.run`, or
+/// `local [Namespace(...)]`) into the local name and the namespace evidence it actually carries.
+fn parse_owner(owner: &str) -> Option<ParsedOwner<'_>> {
+    let owner = owner.trim();
+    if owner.is_empty() {
+        return None;
+    }
+    let (name_part, bracket_ns) = if owner.ends_with(']') {
+        let open = owner.find('[')?;
+        (owner[..open].trim_end(), Some(&owner[open + 1..owner.len() - 1]))
+    } else {
+        (owner, None)
+    };
+    let (explicit_ns, after_ns) = match last_top_level_double_colon(name_part) {
+        Some(at) => (Some(&name_part[..at]), &name_part[at + 2..]),
+        None => (None, name_part),
+    };
+    let tail = after_ns.rsplit_once('.').map_or(after_ns, |(_, local)| local);
+    let local = strip_member_prefixes(tail.trim());
+    if local.is_empty() {
+        return None;
+    }
+    let namespace = bracket_ns
+        .map(str::trim)
+        .filter(|ns| !ns.is_empty())
+        .or_else(|| explicit_ns.map(str::trim).filter(|ns| !ns.is_empty()));
+    Some(ParsedOwner { namespace, local })
+}
+
+fn strip_member_prefixes(mut text: &str) -> &str {
+    loop {
+        let next = text
+            .strip_prefix("static ")
+            .or_else(|| text.strip_prefix("get "))
+            .or_else(|| text.strip_prefix("set "));
+        match next {
+            Some(rest) => text = rest.trim_start(),
+            None => return text,
+        }
+    }
+}
+
+/// The last `::` outside quotes and parentheses, so a colon inside a namespace name such as
+/// `ProtectedNamespace("Foo.as$priv#0:Bar")` is never mistaken for the qualifier boundary.
+fn last_top_level_double_colon(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut last = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if quoted => i += 1,
+            b'"' => quoted = !quoted,
+            b'(' if !quoted => depth += 1,
+            b')' if !quoted => depth = depth.saturating_sub(1),
+            b':' if !quoted && depth == 0 && bytes.get(i + 1) == Some(&b':') => {
+                last = Some(i);
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    last
+}
+
+/// Compare the namespace carried by a trait owner with the namespace of the repeated
+/// `QName(...)`. The display flattens colons to underscores in structure keys and spells a
+/// package namespace bare (`demo`) instead of `PackageNamespace("demo")`, so normalize those
+/// spellings while still distinguishing different namespaces for the same local name.
+fn namespace_matches(owner_ns: &str, value_ns: &str) -> bool {
+    let normalize = |ns: &str| ns.trim().replace(':', "_");
+    let owner = normalize(owner_ns);
+    let value = normalize(value_ns);
+    if owner == value {
+        return true;
+    }
+    for call in [
+        "PackageNamespace",
+        "PackageInternalNs",
+        "ExplicitNamespace",
+        "Namespace",
+    ] {
+        let Some(inner) = strip_call(&value, call) else {
+            continue;
+        };
+        let Some(name) = unquote(inner.trim()) else {
+            continue;
+        };
+        let bare = normalize(&name);
+        if owner == bare || owner == normalize(&format!("{call}(\"{name}\")")) {
+            return true;
+        }
+    }
+    false
 }
 
 fn readable_text(text: &str) -> String {
@@ -331,14 +460,26 @@ fn qname_access(ns: &str) -> Option<(Option<&'static str>, Option<String>)> {
     None
 }
 
-fn split_qname(text: &str) -> Option<(usize, String)> {
+struct QNamePrefix {
+    end: usize,
+    namespace: String,
+    local: String,
+}
+
+fn split_qname(text: &str) -> Option<QNamePrefix> {
     let start = text.len() - text.trim_start().len();
     let rest = text[start..].strip_prefix("QName(")?;
     let close = close_paren(rest)?;
-    let local = last_quoted(&rest[..close])?;
+    let inner = &rest[..close];
+    let (namespace, name) = split_last_comma(inner)?;
+    let local = last_quoted(name)?;
     let end = start + "QName(".len() + close + 1;
     let end = end + usize::from(text[end..].starts_with(' '));
-    Some((end, local))
+    Some(QNamePrefix {
+        end,
+        namespace: namespace.trim().to_owned(),
+        local,
+    })
 }
 
 fn close_paren(text: &str) -> Option<usize> {

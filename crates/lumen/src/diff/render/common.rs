@@ -1,5 +1,6 @@
 //! Report presentation shared by the readable and virtual-git projections.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
 use super::super::{
@@ -116,19 +117,13 @@ pub(super) fn empty_implements_line(text: &str) -> bool {
     text == "implements:" || text.ends_with(".implements:")
 }
 
-/// One view hunk's lines. A decompiled AS body and a raw p-code body are printed verbatim;
-/// only the synthetic `signature ...` header lines those views prepend get semantic cleanup
-/// (`metadata ...` carries user text and stays verbatim), and a `NormalizedPcode` body gets
-/// semantic cleanup on non-metadata lines.
-///
-/// The synthetic header is a `signature ...` line optionally followed by a `metadata ...` line
-/// at the start of the rendered view; once the body begins, a source line that happens to
-/// start with `signature ` or `metadata ` must never re-enter the header.
-pub(super) fn view_lines(
-    hunk: &TextHunk,
+/// One rendered line before cleanup, with the mode that line itself uses: a synthetic
+/// `metadata ...` header and a verbatim body stay raw even when the view is semantic.
+fn effective_view_lines<'a>(
+    hunk: &'a TextHunk,
     verbatim_body: bool,
     mode: TextMode,
-) -> Vec<(char, String)> {
+) -> Vec<(char, &'a str, TextMode)> {
     // Header consumption is tracked per side: a changed signature renders as a delete and an
     // insert of the synthetic line, and each side has its own header slot. State 0 expects a
     // signature or metadata line, state 1 has seen the signature and may take metadata, and
@@ -190,24 +185,195 @@ pub(super) fn view_lines(
             } else {
                 mode
             };
-            (prefix, line_mode.line(text))
+            (prefix, text, line_mode)
         })
         .collect()
 }
 
+/// Semantic cleanup that keeps owner/namespace distinctions when two different raw lines in
+/// one view would clean to the same text. Collision detection runs over the complete view —
+/// every hunk and every context/delete/insert line — so a delete in one hunk cannot collapse
+/// onto an insert in another hunk. A raw line repeated verbatim is not a collision by itself:
+/// only distinct raw texts sharing a cleaned form are restored, which avoids turning every
+/// duplicate into raw output or pairing candidates across lines.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ViewCleanup {
+    restored: BTreeSet<String>,
+}
+
+impl ViewCleanup {
+    fn collapse(by_cleaned: BTreeMap<String, BTreeSet<String>>) -> Self {
+        let mut restored = BTreeSet::new();
+        for raws in by_cleaned.into_values() {
+            if raws.len() > 1 {
+                restored.extend(raws);
+            }
+        }
+        Self { restored }
+    }
+
+    fn accumulate(
+        by_cleaned: &mut BTreeMap<String, BTreeSet<String>>,
+        hunk: &TextHunk,
+        verbatim_body: bool,
+        mode: TextMode,
+    ) {
+        if !mode.is_semantic() {
+            return;
+        }
+        for (_, text, line_mode) in effective_view_lines(hunk, verbatim_body, mode) {
+            if line_mode.is_semantic() {
+                let cleaned = line_mode.line(text);
+                by_cleaned
+                    .entry(cleaned)
+                    .or_default()
+                    .insert(text.to_owned());
+            }
+        }
+    }
+
+    pub(super) fn for_view_hunks(
+        hunks: &[TextHunk],
+        verbatim_body: bool,
+        mode: TextMode,
+    ) -> Self {
+        let mut by_cleaned = BTreeMap::new();
+        for hunk in hunks {
+            Self::accumulate(&mut by_cleaned, hunk, verbatim_body, mode);
+        }
+        Self::collapse(by_cleaned)
+    }
+
+    fn render(&self, text: &str, line_mode: TextMode) -> String {
+        if line_mode.is_semantic() && self.restored.contains(text) {
+            TextMode::Raw.line(text)
+        } else {
+            line_mode.line(text)
+        }
+    }
+}
+
+/// One view hunk's lines. A decompiled AS body and a raw p-code body are printed verbatim;
+/// only the synthetic `signature ...` header lines those views prepend get semantic cleanup
+/// (`metadata ...` carries user text and stays verbatim), and a `NormalizedPcode` body gets
+/// semantic cleanup on non-metadata lines.
+///
+/// The synthetic header is a `signature ...` line optionally followed by a `metadata ...` line
+/// at the start of the rendered view; once the body begins, a source line that happens to
+/// start with `signature ` or `metadata ` must never re-enter the header.
+#[allow(dead_code)]
+pub(super) fn view_lines(
+    hunk: &TextHunk,
+    verbatim_body: bool,
+    mode: TextMode,
+) -> Vec<(char, String)> {
+    let cleanup = ViewCleanup::for_view_hunks(std::slice::from_ref(hunk), verbatim_body, mode);
+    view_lines_with(hunk, verbatim_body, mode, &cleanup)
+}
+
+pub(super) fn view_lines_with(
+    hunk: &TextHunk,
+    verbatim_body: bool,
+    mode: TextMode,
+    cleanup: &ViewCleanup,
+) -> Vec<(char, String)> {
+    effective_view_lines(hunk, verbatim_body, mode)
+        .into_iter()
+        .map(|(prefix, text, line_mode)| (prefix, cleanup.render(text, line_mode)))
+        .collect()
+}
+
+fn whole_script_view_key(hunk: &TextHunk) -> String {
+    if let Some(note) = hunk.header_note.as_deref() {
+        if let Some(unit) = parse_unit_note(note) {
+            return format!(
+                "unit\u{1}{}\u{1}{}\u{1}{}",
+                unit.name, unit.extension, unit.verbatim
+            );
+        }
+    }
+    String::from("structure")
+}
+
+/// Collision cleanup for the flattened hunks of an added/removed script, grouped per unit
+/// view so hunks that belong to one view share one mapping while unrelated views do not.
+pub(super) fn whole_script_cleanups(hunks: &[TextHunk], mode: TextMode) -> Vec<ViewCleanup> {
+    let mut cleanups = vec![ViewCleanup::default(); hunks.len()];
+    if !mode.is_semantic() {
+        return cleanups;
+    }
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, hunk) in hunks.iter().enumerate() {
+        if trivial_initializer(hunk) {
+            continue;
+        }
+        groups.entry(whole_script_view_key(hunk)).or_default().push(i);
+    }
+    for indices in groups.into_values() {
+        let mut by_cleaned = BTreeMap::new();
+        for &i in &indices {
+            let hunk = &hunks[i];
+            ViewCleanup::accumulate(
+                &mut by_cleaned,
+                hunk,
+                is_verbatim_unit_hunk(hunk),
+                mode,
+            );
+        }
+        let cleanup = ViewCleanup::collapse(by_cleaned);
+        for i in indices {
+            cleanups[i] = cleanup.clone();
+        }
+    }
+    cleanups
+}
+
+/// Prepared whole-script hunk body and whether semantic filtering removed any line (or the
+/// whole trivial hunk). Callers use the flag to recompute virtual hunk starts.
+pub(super) fn whole_script_hunk_lines_prepared(
+    hunk: &TextHunk,
+    mode: TextMode,
+    cleanup: &ViewCleanup,
+) -> (Option<Vec<(char, String)>>, bool) {
+    if mode.is_semantic() && trivial_initializer(hunk) {
+        return (None, true);
+    }
+    let verbatim = is_verbatim_unit_hunk(hunk);
+    let mut lines = view_lines_with(hunk, verbatim, mode, cleanup);
+    let mut filtered = false;
+    if mode.is_semantic() && !verbatim {
+        let before = lines.len();
+        lines.retain(|(prefix, text)| !matches!(prefix, '-' | '+') || !empty_implements_line(text));
+        filtered = lines.len() != before;
+    }
+    ((!lines.is_empty()).then_some(lines), filtered)
+}
+
+#[allow(dead_code)]
 pub(super) fn whole_script_hunk_lines(
     hunk: &TextHunk,
     mode: TextMode,
 ) -> Option<Vec<(char, String)>> {
-    if mode.is_semantic() && trivial_initializer(hunk) {
-        return None;
+    let cleanups = whole_script_cleanups(std::slice::from_ref(hunk), mode);
+    whole_script_hunk_lines_prepared(hunk, mode, &cleanups[0]).0
+}
+
+/// Both sides' line counts for lines that are actually printed; a context line counts on both
+/// sides, exactly as the unified format defines it.
+pub(super) fn line_counts(body: &[(char, String)]) -> (usize, usize) {
+    let mut old_lines = 0;
+    let mut new_lines = 0;
+    for (prefix, _) in body {
+        match prefix {
+            '-' => old_lines += 1,
+            '+' => new_lines += 1,
+            _ => {
+                old_lines += 1;
+                new_lines += 1;
+            }
+        }
     }
-    let verbatim = is_verbatim_unit_hunk(hunk);
-    let mut lines = view_lines(hunk, verbatim, mode);
-    if mode.is_semantic() && !verbatim {
-        lines.retain(|(prefix, text)| !matches!(prefix, '-' | '+') || !empty_implements_line(text));
-    }
-    (!lines.is_empty()).then_some(lines)
+    (old_lines, new_lines)
 }
 
 pub(super) fn trivial_initializer(hunk: &super::super::TextHunk) -> bool {
@@ -402,19 +568,36 @@ pub(super) fn footer_tip(report: &DiffReport, opts: &RenderOptions) -> Option<St
     footer_tip_command(report, opts).map(|cmd| footer_tip_line(&cmd))
 }
 
-/// The inspect command for one target, or `None` when the caller supplied an empty label
-/// (a path that cannot be represented in the command losslessly) or when the target names a
-/// side/class pair whose label is unknown. An omitted label still uses its placeholder.
+/// Whether a command component can be passed through [`plain`] and POSIX shell quoting
+/// without changing which file/class/method it names. Control characters would be rewritten
+/// into literal escapes that no longer match the real name (`\n`, `\u{1}`), so such a command
+/// is rejected instead of emitted as a hint that cannot work.
+fn command_part_lossless(part: &str) -> bool {
+    // `plain` leaves tab alone (a POSIX single-quoted tab is lossless) and rewrites every
+    // other control character, so only those rewritten controls make the command unreachable.
+    !part.chars().any(|c| c.is_control() && c != '\t')
+}
+
+/// The inspect command for one target, or `None` when the caller supplied an empty or
+/// control-character label (a path that cannot be represented in the command losslessly),
+/// when a class or method carries control characters, or when the target names a side/class
+/// pair whose label is unknown. An omitted label still uses its placeholder.
 pub(super) fn inspect_target_command(
     target: &HintTarget<'_>,
     opts: &RenderOptions,
 ) -> Option<String> {
     fn label<'a>(side: Option<&'a str>, placeholder: &'a str) -> Option<&'a str> {
         match side {
-            Some(label) if label.is_empty() => None,
+            Some(label) if label.is_empty() || !command_part_lossless(label) => None,
             Some(label) => Some(label),
             None => Some(placeholder),
         }
+    }
+    if !command_part_lossless(target.method)
+        || !command_part_lossless(target.old_class)
+        || !command_part_lossless(target.new_class)
+    {
+        return None;
     }
     let command = |file: &str, class: &str| inspect_command(file, class, target.method);
     match target.sides {
@@ -422,7 +605,7 @@ pub(super) fn inspect_target_command(
             let old = label(opts.old_label.as_deref(), DEFAULT_OLD_LABEL)?;
             let mut cmd = command(old, target.old_class);
             if let Some(new) = opts.new_label.as_deref() {
-                if new.is_empty() {
+                if new.is_empty() || !command_part_lossless(new) {
                     return None;
                 }
                 if new != old {
@@ -480,7 +663,7 @@ fn hint_target(report: &DiffReport) -> Option<HintTarget<'_>> {
             ScriptChange::Added { .. } | ScriptChange::Removed { .. } => continue,
         };
         for unit in units {
-            let Some(method) = hint_method(&unit.name) else {
+            let Some(method) = unique_hint_method(unit, units) else {
                 continue;
             };
             let candidate = match unit.verdict {
@@ -580,31 +763,60 @@ pub(super) fn hint_script_name(key: &str) -> &str {
 }
 
 /// The method label the `pcode --method` CLI accepts for a rendered unit, or `None` when no
-/// CLI target can be proven to exist. The unit display puts a namespace qualifier or nested
-/// class prefix in front of the trait name (`ProtectedNamespace(...)::Inner.run`,
-/// `Inner.class initializer`), while `lumen::abc::scripts::methods` labels the entry by the
-/// unqualified local method (`run`, `Inner.run`, `Inner.class initializer`).
+/// CLI target can be proven to exist. The unit display puts a nested class prefix in front of
+/// the trait name (`Inner.class initializer`), while `lumen::abc::scripts::methods` labels the
+/// entry by the unqualified local method (`Inner.class initializer`). A `::` namespace
+/// qualifier only appears when another local method shares the CLI label, so the CLI ordinal
+/// cannot be recovered and no hint is emitted.
 pub(super) fn hint_method(label: &str) -> Option<&str> {
-    if label.contains(" (") || label.ends_with(')') || label.is_empty() {
-        return None;
-    }
-    // Strip the namespace qualifier a colliding or non-public trait renders before `::`. More
-    // than one remaining `::` means a shape the CLI method list does not spell.
-    let method = label.rsplit_once("::").map_or(label, |(_, rest)| rest);
-    if method.contains("::") || method.contains('#') || method.is_empty() {
+    if label.contains(" (")
+        || label.ends_with(')')
+        || label.is_empty()
+        // A namespace-qualified display exists precisely because another method in the same
+        // script shares this local name. The CLI only addresses methods by `local`/`local (N)`,
+        // and the ordinal is not recoverable from the report, so no safe command exists.
+        || label.contains("::")
+        || label.contains('#')
+    {
         return None;
     }
     // `methods()` exposes one nested class level at a time (`Inner.go`,
     // `Inner.static go`, `Inner.class initializer`); a deeper dotted prefix is not an
     // addressable CLI label. A dot inside the method name itself is not a valid AS3
     // identifier, so every dot belongs to that nested class prefix.
-    let nested_prefix = method.rsplit_once('.').map(|(prefix, _)| prefix);
+    let nested_prefix = label.rsplit_once('.').map(|(prefix, _)| prefix);
     if let Some(prefix) = nested_prefix {
         if prefix.contains('.') {
             return None;
         }
     }
-    Some(method)
+    Some(label)
+}
+
+/// The CLI method label for a unit when no sibling unit in the same script maps to the same
+/// label. Namespace-qualified methods sharing a local name would otherwise all point at one
+/// ambiguous `--method <local>` (the CLI disambiguates duplicates with ` (2)` labels whose
+/// assignment is not recoverable from the report), so an ambiguous unit gets no hint.
+pub(super) fn unique_hint_method<'a>(
+    unit: &'a super::super::UnitDiff,
+    units: &[super::super::UnitDiff],
+) -> Option<&'a str> {
+    let method = hint_method(&unit.name)?;
+    let same = units
+        .iter()
+        .filter(|other| normalized_hint_method(&other.name) == Some(method))
+        .count();
+    (same == 1).then_some(method)
+}
+
+/// The CLI label a unit would share with a duplicate display suffix (`run #2` still competes
+/// for the CLI's base `run` label), used only to detect ambiguous hint targets.
+fn normalized_hint_method(label: &str) -> Option<&str> {
+    let label = label
+        .rsplit_once(" #")
+        .filter(|(_, dup)| !dup.is_empty() && dup.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(label, |(base, _)| base);
+    hint_method(label)
 }
 
 /// The script name and CLI method label for a rendered unit, when the pair addresses an

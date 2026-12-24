@@ -11,10 +11,10 @@ use super::super::{
     SemanticSummary, SemanticVerdict, TextHunk, UnitDiff,
 };
 use super::common::{
-    field_lines, footer_tip_command, footer_tip_line, hint_method, inspect_target_command,
-    title_suffix, unit_class,
-    view_label, view_lines, whole_script_hunk_lines, write_frame_event_shifts, write_summary,
-    HintSides, HintTarget,
+    field_lines, footer_tip_command, footer_tip_line, inspect_target_command, line_counts,
+    title_suffix, unique_hint_method, unit_class, view_label, view_lines_with,
+    whole_script_cleanups, whole_script_hunk_lines_prepared, write_frame_event_shifts,
+    write_summary, HintSides, HintTarget, ViewCleanup,
 };
 use super::style::{id, percent, plain, short_hash, DigestStyle};
 use super::text::{readable_namespace_qualifiers, TextMode};
@@ -56,6 +56,9 @@ pub(crate) fn format_stat(
     opts: &RenderOptions,
 ) -> io::Result<()> {
     write_summary(report, out)?;
+    if !report.warnings.is_empty() {
+        writeln!(out, "# Warnings: {}", report.warnings.len())?;
+    }
     if !report.incomplete.is_empty() {
         writeln!(
             out,
@@ -83,9 +86,11 @@ fn write_semantic_summary(
         return Ok(());
     }
     // The overview prints the same structure field keys as the `[scripts]` body, so semantic
-    // mode cleans them the same way; AS2 labels and method names carry no descriptor noise and
-    // pass through unchanged, and a p-code report keeps every descriptor.
+    // mode cleans those script/ABC descriptor groups the same way. Header, SWF, user metadata,
+    // assets, and bindings carry free text that merely looks like a descriptor and must stay
+    // verbatim; a p-code report keeps every descriptor everywhere.
     let mode = TextMode::for_report(report);
+    let descriptor_groups = semantic_summary_descriptor_groups(report, &summary);
     let counts = summary
         .groups
         .iter()
@@ -100,15 +105,14 @@ fn write_semantic_summary(
         .collect::<Vec<_>>()
         .join(", ");
     writeln!(out, "# Changes: {counts}")?;
-    for group in &summary.groups {
+    for (group, descriptor_group) in summary.groups.iter().zip(descriptor_groups) {
         writeln!(out, "    {} ({})", group.label, group.total)?;
         // Structure field keys and unit names can carry ABC namespace descriptors
         // (`trait _x [PrivateNamespace(null,"4")] (slot)` or `ProtectedNamespace(...)::run`).
-        // Semantic mode cleans every group exactly as it cleans the same text inside
-        // `[scripts]`; a p-code report keeps them verbatim.
+        // Only script and ABC groups are cleaned; free-text groups keep their literal text.
         for entry in &group.entries {
             let entry = plain(entry);
-            if mode.is_semantic() {
+            if mode.is_semantic() && descriptor_group {
                 writeln!(out, "      {}", readable_namespace_qualifiers(&entry))?;
             } else {
                 writeln!(out, "      {entry}")?;
@@ -120,6 +124,61 @@ fn write_semantic_summary(
         }
     }
     Ok(())
+}
+
+/// Which semantic-summary groups hold script/ABC descriptor text that semantic cleanup may
+/// simplify. `SemanticSummary` groups are emitted in a fixed order: header, swf, bindings,
+/// abc, asset groups, script slots, shifted frame events. Asset groups can share the labels
+/// `added scripts` / `removed scripts`, so they are classified by their position and count
+/// rather than by label alone.
+fn semantic_summary_descriptor_groups(report: &DiffReport, summary: &SemanticSummary) -> Vec<bool> {
+    let groups = &summary.groups;
+    let mut flags = vec![false; groups.len()];
+    let mut at = 0usize;
+    for fixed in ["header changes", "swf changes", "binding changes", "abc changes"] {
+        if at < groups.len() && groups[at].label == fixed {
+            flags[at] = fixed == "abc changes";
+            at += 1;
+        }
+    }
+    let mut asset_keys: Vec<(u8, u8)> = report
+        .assets
+        .iter()
+        .map(|asset| {
+            let ordinal = match &asset.change {
+                AssetChange::Added { .. } => 0,
+                AssetChange::Removed { .. } => 1,
+                AssetChange::Modified { .. } => 2,
+                AssetChange::Renamed { .. } => 4,
+                AssetChange::IdShifted { .. } => 5,
+            };
+            (asset.kind as u8, ordinal)
+        })
+        .collect();
+    asset_keys.sort_unstable();
+    asset_keys.dedup();
+    for asset_group in 0..asset_keys.len() {
+        if at + asset_group < groups.len() {
+            flags[at + asset_group] = false;
+        }
+    }
+    at += asset_keys.len();
+    while at < groups.len() {
+        flags[at] = matches!(
+            groups[at].label.as_str(),
+            "added scripts"
+                | "removed scripts"
+                | "added methods"
+                | "removed methods"
+                | "changed methods"
+                | "changed structure"
+                | "metadata only"
+                | "non-semantic"
+                | "shifted frame events"
+        );
+        at += 1;
+    }
+    flags
 }
 
 /// The unified renderer: the stat block first, then one section per compared kind.
@@ -502,15 +561,20 @@ fn write_inspect_hint(
     if !old_fallback && !new_fallback {
         return Ok(None);
     }
-    let Some(method) = hint_method(&unit.name) else {
-        return Ok(None);
-    };
-    let (old_key, new_key) = match &script.change {
-        ScriptChange::Modified { .. } => (script.key.as_str(), script.key.as_str()),
+    let (old_key, new_key, units) = match &script.change {
+        ScriptChange::Modified { units, .. } => {
+            (script.key.as_str(), script.key.as_str(), units.as_slice())
+        }
         ScriptChange::Renamed {
-            old_key, new_key, ..
-        } => (old_key.as_str(), new_key.as_str()),
+            old_key,
+            new_key,
+            units,
+            ..
+        } => (old_key.as_str(), new_key.as_str(), units.as_slice()),
         ScriptChange::Added { .. } | ScriptChange::Removed { .. } => return Ok(None),
+    };
+    let Some(method) = unique_hint_method(unit, units) else {
+        return Ok(None);
     };
     let target = match unit.verdict {
         SemanticVerdict::Added => {
@@ -639,6 +703,7 @@ fn write_hunks(
     kind: Option<CodeViewKind>,
 ) -> io::Result<()> {
     let verbatim_body = matches!(kind, Some(CodeViewKind::As | CodeViewKind::RawPcode));
+    let cleanup = ViewCleanup::for_view_hunks(hunks, verbatim_body, mode);
     for h in hunks {
         write!(
             out,
@@ -649,7 +714,7 @@ fn write_hunks(
             write!(out, " {}", mode.field_name(note))?;
         }
         writeln!(out)?;
-        let body = view_lines(h, verbatim_body, mode);
+        let body = view_lines_with(h, verbatim_body, mode, &cleanup);
         for (prefix, text) in body {
             writeln!(out, "{prefix}{text}")?;
         }
@@ -667,19 +732,57 @@ fn write_whole_script_hunks(
     out: &mut dyn Write,
     mode: TextMode,
 ) -> io::Result<()> {
-    for hunk in hunks {
-        let Some(body) = whole_script_hunk_lines(hunk, mode) else {
+    let cleanups = whole_script_cleanups(hunks, mode);
+    let prepared: Vec<(Option<Vec<(char, String)>>, bool, &TextHunk)> = hunks
+        .iter()
+        .zip(&cleanups)
+        .map(|(hunk, cleanup)| {
+            let (lines, filtered) = whole_script_hunk_lines_prepared(hunk, mode, cleanup);
+            (lines, filtered, hunk)
+        })
+        .collect();
+    // Filtering semantic lines shrinks the printed virtual file; recompute the following
+    // one-sided hunk starts from printed line counts instead of keeping overlapping report
+    // coordinates. Without filtering, report starts remain the contract.
+    let filtered = mode.is_semantic() && prepared.iter().any(|(_, filtered, _)| *filtered);
+    let (mut old_next, mut new_next) = (1usize, 1usize);
+    for (body, _, hunk) in prepared {
+        let Some(body) = body else {
             continue;
         };
+        let (old_lines, new_lines) = line_counts(&body);
+        let (old_start, new_start) = if mode.is_semantic() {
+            if filtered {
+                let old_start = if old_lines > 0 {
+                    let start = old_next;
+                    old_next += old_lines;
+                    start
+                } else {
+                    0
+                };
+                let new_start = if new_lines > 0 {
+                    let start = new_next;
+                    new_next += new_lines;
+                    start
+                } else {
+                    0
+                };
+                (old_start, new_start)
+            } else {
+                (hunk.old_start, hunk.new_start)
+            }
+        } else {
+            (hunk.old_start, hunk.new_start)
+        };
         let (old_lines, new_lines) = if mode.is_semantic() {
-            line_counts(&body)
+            (old_lines, new_lines)
         } else {
             (hunk.old_lines, hunk.new_lines)
         };
         write!(
             out,
             "@@ -{},{} +{},{} @@",
-            hunk.old_start, old_lines, hunk.new_start, new_lines
+            old_start, old_lines, new_start, new_lines
         )?;
         if let Some(note) = &hunk.header_note {
             write!(out, " {}", mode.field_name(note))?;
@@ -692,20 +795,228 @@ fn write_whole_script_hunks(
     Ok(())
 }
 
-/// Both sides' line counts for the lines that are actually printed; a context line counts on
-/// both sides, exactly as the unified format defines it.
-fn line_counts(body: &[(char, String)]) -> (usize, usize) {
-    let mut old_lines = 0;
-    let mut new_lines = 0;
-    for (prefix, _) in body {
-        match prefix {
-            '-' => old_lines += 1,
-            '+' => new_lines += 1,
-            _ => {
-                old_lines += 1;
-                new_lines += 1;
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::{
+        AssetChange, AssetDiff, BindingChange, BindingDiff, BindingKind, CodeViewDiff,
+        CodeViewKind, DiffLine, FieldChange, ScriptChange, ScriptDiff, ScriptLanguage,
+        SemanticVerdict, TextHunk, UnitDiff,
+    };
+    use crate::export::Kind;
+
+    fn field(name: &str, old: &str, new: &str) -> FieldChange {
+        FieldChange {
+            field: name.into(),
+            old: old.into(),
+            new: new.into(),
         }
     }
-    (old_lines, new_lines)
+
+    fn hunk(
+        old_start: usize,
+        old_lines: usize,
+        new_start: usize,
+        new_lines: usize,
+        note: Option<&str>,
+        lines: Vec<DiffLine>,
+    ) -> TextHunk {
+        TextHunk {
+            old_start,
+            old_lines,
+            new_start,
+            new_lines,
+            header_note: note.map(str::to_owned),
+            lines,
+        }
+    }
+
+    fn render(report: &DiffReport) -> String {
+        let mut text = Vec::new();
+        format_unified(report, &mut text, &RenderOptions::default()).unwrap();
+        String::from_utf8(text).unwrap()
+    }
+
+    #[test]
+    fn semantic_summary_cleans_script_descriptors_only_and_keeps_free_text_verbatim() {
+        let literal = "user ProtectedNamespace(\"p\")::value [PrivateNamespace(null,\"4\")]";
+        let report = DiffReport {
+            mode: ReportMode::Semantic,
+            header: vec![field("metadata", "old", literal)],
+            swf: vec![field("dc:title", "old", literal)],
+            bindings: vec![BindingDiff {
+                kind: BindingKind::DocumentClass,
+                name: literal.into(),
+                change: BindingChange::Added {
+                    target: literal.into(),
+                },
+            }],
+            assets: vec![
+                AssetDiff {
+                    kind: Kind::Images,
+                    key: literal.into(),
+                    change: AssetChange::Added {
+                        new_id: Some(1),
+                        new_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+                        new_bytes: 4,
+                    },
+                },
+                AssetDiff {
+                    // Same `added scripts` label as a script-slot group; must still stay raw.
+                    kind: Kind::Scripts,
+                    key: literal.into(),
+                    change: AssetChange::Added {
+                        new_id: Some(2),
+                        new_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+                        new_bytes: 4,
+                    },
+                },
+            ],
+            scripts: vec![ScriptDiff {
+                key: "demo.Example".into(),
+                language: ScriptLanguage::As3,
+                change: ScriptChange::Modified {
+                    structure: vec![field(
+                        "trait _x [PrivateNamespace(null,\"4\")] (slot)",
+                        "QName(PrivateNamespace(null,\"4\"),\"_x\") slot",
+                        "QName(PrivateNamespace(null,\"4\"),\"_x\") const",
+                    )],
+                    units: Vec::new(),
+                },
+                frame_event_shifts: Vec::new(),
+            }],
+            ..DiffReport::default()
+        };
+        let mut text = Vec::new();
+        format_stat(&report, &mut text, &RenderOptions::default()).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        // Header, SWF user metadata, binding, and asset free text survive byte for byte.
+        assert!(text.contains(&format!("metadata: old -> {literal}")), "{text}");
+        assert!(text.contains(&format!("dc:title: old -> {literal}")), "{text}");
+        assert!(text.contains(&format!("docclass {literal}")), "{text}");
+        assert!(
+            text.matches(&format!("      {literal}\n")).count() >= 2,
+            "both asset entries must stay raw: {text}"
+        );
+        // Script structure field is a descriptor and is cleaned.
+        assert!(text.contains("trait _x [private] (slot)"), "{text}");
+        assert!(!text.contains("demo.Example trait _x [PrivateNamespace"), "{text}");
+    }
+
+    #[test]
+    fn unified_added_script_recomputes_starts_after_semantic_line_filtering() {
+        let report = DiffReport {
+            mode: ReportMode::Semantic,
+            scripts: vec![ScriptDiff {
+                key: "demo.Added".into(),
+                language: ScriptLanguage::As3,
+                change: ScriptChange::Added {
+                    hunks: vec![
+                        hunk(
+                            0,
+                            0,
+                            1,
+                            2,
+                            Some("structure"),
+                            vec![
+                                DiffLine::Insert("implements: ".into()),
+                                DiffLine::Insert("implements: IFoo".into()),
+                            ],
+                        ),
+                        hunk(
+                            0,
+                            0,
+                            3,
+                            1,
+                            Some("run [normalized p-code]"),
+                            vec![DiffLine::Insert("QName(PackageNamespace(\"demo\"),\"run\")".into())],
+                        ),
+                    ],
+                },
+                frame_event_shifts: Vec::new(),
+            }],
+            ..DiffReport::default()
+        };
+        let text = render(&report);
+        assert!(text.contains("@@ -0,0 +1,1 @@ structure"), "{text}");
+        assert!(
+            text.contains("@@ -0,0 +2,1 @@ run [normalized p-code]"),
+            "{text}"
+        );
+        assert!(
+            !text.lines().any(|line| line.trim_end() == "+implements:"),
+            "{text}"
+        );
+        assert!(!text.contains("@@ -0,0 +3,"), "{text}");
+    }
+
+    #[test]
+    fn unified_view_keeps_colliding_namespaces_across_hunks() {
+        let line_ns4 = "trait _x [PrivateNamespace(null,\"4\")] (slot): QName(PrivateNamespace(null,\"4\"),\"_x\") slot";
+        let line_ns5 = "trait _x [PrivateNamespace(null,\"5\")] (slot): QName(PrivateNamespace(null,\"5\"),\"_x\") slot";
+        let report = DiffReport {
+            mode: ReportMode::Semantic,
+            scripts: vec![ScriptDiff {
+                key: "demo.Example".into(),
+                language: ScriptLanguage::As3,
+                change: ScriptChange::Modified {
+                    structure: Vec::new(),
+                    units: vec![UnitDiff {
+                        name: "run".into(),
+                        verdict: SemanticVerdict::Changed {
+                            signature: false,
+                            metadata: false,
+                            body: true,
+                        },
+                        views: vec![CodeViewDiff {
+                            kind: CodeViewKind::NormalizedPcode,
+                            fallback: None,
+                            pcode_similarity_bps: None,
+                            hunks: vec![
+                                hunk(
+                                    1,
+                                    1,
+                                    1,
+                                    1,
+                                    None,
+                                    vec![DiffLine::Delete(line_ns4.into())],
+                                ),
+                                hunk(
+                                    2,
+                                    1,
+                                    2,
+                                    1,
+                                    None,
+                                    vec![DiffLine::Insert(line_ns5.into())],
+                                ),
+                            ],
+                        }],
+                    }],
+                },
+                frame_event_shifts: Vec::new(),
+            }],
+            ..DiffReport::default()
+        };
+        let text = render(&report);
+        assert!(text.contains(&format!("-{line_ns4}\n")), "{text}");
+        assert!(text.contains(&format!("+{line_ns5}\n")), "{text}");
+        assert!(!text.contains("[private]"), "{text}");
+    }
+
+    #[test]
+    fn stat_reports_the_same_warning_count_as_unified() {
+        let report = DiffReport {
+            warnings: vec!["old 0 DefineText: text unavailable".into(), "new 0 DefineText: text unavailable".into()],
+            ..DiffReport::default()
+        };
+        let mut stat = Vec::new();
+        format_stat(&report, &mut stat, &RenderOptions::default()).unwrap();
+        let stat = String::from_utf8(stat).unwrap();
+        assert!(stat.contains("# Warnings: 2"), "{stat}");
+        let unified = render(&report);
+        assert!(unified.contains("[warnings]"), "{unified}");
+        for warning in &report.warnings {
+            assert!(unified.contains(warning), "{unified}");
+        }
+    }
 }

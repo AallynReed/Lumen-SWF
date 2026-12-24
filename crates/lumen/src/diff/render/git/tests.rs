@@ -2257,3 +2257,81 @@ fn visual_diff_quotes_and_round_trips_special_directories() {
         assert_eq!(new_path, format!("{expected_dir}/images_2.new.png"), "{dir:?}");
     }
 }
+
+#[test]
+fn semantic_filtering_recomputes_git_hunk_starts_without_overlapping_virtual_lines() {
+    let mut rep = report();
+    rep.scripts.push(ScriptDiff {
+        key: "demo.Added".into(),
+        language: ScriptLanguage::As3,
+        change: ScriptChange::Added {
+            hunks: vec![
+                // First hunk drops the empty `implements:` line (2 -> 1 printed line).
+                hunk(
+                    0,
+                    0,
+                    1,
+                    2,
+                    Some("run [normalized p-code]"),
+                    vec![insert("implements: "), insert("QName(PackageNamespace(\"demo\"),\"a\")")],
+                ),
+                // Stale report start 3 would overlap/gap the virtual file after filtering.
+                hunk(
+                    0,
+                    0,
+                    3,
+                    1,
+                    Some("run [normalized p-code]"),
+                    vec![insert("QName(PackageNamespace(\"demo\"),\"b\")")],
+                ),
+            ],
+        },
+        frame_event_shifts: Vec::new(),
+    });
+    let text = render(&rep);
+    assert_eq!(
+        hunk_headers(&text),
+        [
+            "@@ -0,0 +1,1 @@ run [normalized p-code]",
+            "@@ -0,0 +2,1 @@ run [normalized p-code]",
+        ],
+        "{text}"
+    );
+    assert!(!text.contains("+implements:"), "{text}");
+}
+
+#[test]
+fn git_view_keeps_colliding_namespaces_across_hunks() {
+    let line_ns4 = "trait _x [PrivateNamespace(null,\"4\")] (slot): QName(PrivateNamespace(null,\"4\"),\"_x\") slot";
+    let line_ns5 = "trait _x [PrivateNamespace(null,\"5\")] (slot): QName(PrivateNamespace(null,\"5\"),\"_x\") slot";
+    let mut rep = report();
+    rep.scripts.push(ScriptDiff {
+        key: "demo.Example".into(),
+        language: ScriptLanguage::As3,
+        change: ScriptChange::Modified {
+            structure: Vec::new(),
+            units: vec![UnitDiff {
+                name: "run".into(),
+                verdict: SemanticVerdict::Changed {
+                    signature: false,
+                    metadata: false,
+                    body: true,
+                },
+                views: vec![CodeViewDiff {
+                    kind: CodeViewKind::NormalizedPcode,
+                    fallback: None,
+                    pcode_similarity_bps: None,
+                    hunks: vec![
+                        hunk(1, 1, 1, 1, None, vec![delete(line_ns4)]),
+                        hunk(2, 1, 2, 1, None, vec![insert(line_ns5)]),
+                    ],
+                }],
+            }],
+        },
+        frame_event_shifts: Vec::new(),
+    });
+    let text = render(&rep);
+    assert!(text.contains(&format!("-{line_ns4}\n")), "{text}");
+    assert!(text.contains(&format!("+{line_ns5}\n")), "{text}");
+    assert!(!text.contains("[private]"), "{text}");
+}

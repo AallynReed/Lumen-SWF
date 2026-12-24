@@ -71,19 +71,20 @@ fn a_default_signature_loses_the_descriptor_noise_but_keeps_real_flags() {
 
 #[test]
 fn a_trait_field_drops_the_owner_it_already_names() {
-    // The field name carries the trait, so the repeated `QName(...)` in front of the value goes.
+    // The field name carries the trait (including its namespace), so the repeated `QName(...)`
+    // in front of the value goes.
     assert_eq!(
         readable_line(
-            "trait run (method): QName(PackageNamespace(\"demo\"),\"run\") method [attributes 0] () -> QName(PackageNamespace(\"\"),\"void\") [flags 00]"
+            "trait run [demo] (method): QName(PackageNamespace(\"demo\"),\"run\") method [attributes 0] () -> QName(PackageNamespace(\"\"),\"void\") [flags 00]"
         ),
-        "trait run (method): method () -> void"
+        "trait run [demo] (method): method () -> void"
     );
     // A descriptor naming some other trait is a real value, not a repetition.
     assert_eq!(
         readable_line(
-            "trait run (method): QName(PackageNamespace(\"demo\"),\"other\") [flags 00]"
+            "trait run [demo] (method): QName(PackageNamespace(\"demo\"),\"other\") [flags 00]"
         ),
-        "trait run (method): demo.other"
+        "trait run [demo] (method): demo.other"
     );
 }
 
@@ -117,7 +118,7 @@ fn as2_source_keeps_descriptor_like_literals_in_semantic_mode() {
             },
             script(
                 vec![FieldChange {
-                    field: "trait run (method)".into(),
+                    field: "trait run [demo] (method)".into(),
                     old: "QName(PackageNamespace(\"demo\"),\"run\") method [attributes 0] () -> QName(PackageNamespace(\"\"),\"void\") [flags 00]".into(),
                     new: "QName(PackageNamespace(\"demo\"),\"run\") method [attributes 0] () -> QName(PackageNamespace(\"\"),\"int\") [flags 00]".into(),
                 }],
@@ -133,7 +134,7 @@ fn as2_source_keeps_descriptor_like_literals_in_semantic_mode() {
     assert!(text.contains(&format!("+{literal}")), "{text}");
     // AS3 still goes through the descriptor cleanup.
     assert!(
-        text.contains("+ trait run (method): method () -> int"),
+        text.contains("+ trait run [demo] (method): method () -> int"),
         "{text}"
     );
 }
@@ -347,7 +348,7 @@ fn inspect_commands_quote_all_args_and_insert_option_boundary() {
 #[test]
 fn a_pcode_report_keeps_the_raw_descriptors_in_its_script_text() {
     let structure = FieldChange {
-        field: "trait run (method)".into(),
+        field: "trait run [demo] (method)".into(),
         old: "QName(PackageNamespace(\"demo\"),\"run\") method [attributes 0] () -> QName(PackageNamespace(\"\"),\"void\") [flags 00]".into(),
         new: "QName(PackageNamespace(\"demo\"),\"run\") method [attributes 0] () -> QName(PackageNamespace(\"\"),\"int\") [flags 00]".into(),
     };
@@ -363,7 +364,7 @@ fn a_pcode_report_keeps_the_raw_descriptors_in_its_script_text() {
     };
     let semantic = render(ReportMode::Semantic);
     assert!(
-        semantic.contains("+ trait run (method): method () -> int"),
+        semantic.contains("+ trait run [demo] (method): method () -> int"),
         "{semantic}"
     );
     let pcode = render(ReportMode::Pcode);
@@ -371,7 +372,7 @@ fn a_pcode_report_keeps_the_raw_descriptors_in_its_script_text() {
         pcode.contains("QName(PackageNamespace(\"demo\"),\"run\")"),
         "{pcode}"
     );
-    assert!(!pcode.contains("trait run (method): method"), "{pcode}");
+    assert!(!pcode.contains("trait run [demo] (method): method"), "{pcode}");
 }
 
 #[test]

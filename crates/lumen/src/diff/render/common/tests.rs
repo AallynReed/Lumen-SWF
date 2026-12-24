@@ -210,14 +210,11 @@ fn hint_targets_use_cli_resolvable_names() {
     assert_eq!(hint_script_name("demo.Example [game.swf] #2"), "demo.Example");
     assert_eq!(hint_script_name("demo.Example"), "demo.Example");
 
-    // PrivateNamespace-qualified nested method: script name + unqualified nested label.
-    assert_eq!(
-        unit_class("Main", "PrivateNamespace(\"Main$priv#s0\")::Inner.go"),
-        Some("Main")
-    );
+    // A namespace-qualified method display marks a same-local collision in the script, so the
+    // CLI ordinal is unknowable and no method hint may be emitted.
     assert_eq!(
         hint_method("PrivateNamespace(\"Main$priv#s0\")::Inner.go"),
-        Some("Inner.go")
+        None
     );
     // Two-level nested class is not addressable by CLI method labels: suppress the hint.
     assert_eq!(hint_method("Outer.Inner.go"), None);
@@ -247,4 +244,308 @@ fn unreadable_outer_qname_is_kept_verbatim() {
     // Unbalanced QName keeps the remaining tail verbatim.
     let unbalanced = "QName(PackageNamespace(\"demo\"),\"run\" [flags 00]";
     assert_eq!(super::super::text::readable_line(unbalanced), unbalanced);
+}
+
+#[test]
+fn trait_field_only_drops_an_owner_with_the_same_local_and_namespace() {
+    let readable = super::super::text::readable_line;
+
+    // Exact same namespace: the repeated trait QName is dropped.
+    assert_eq!(
+        readable(
+            "trait _x [PrivateNamespace(null,\"4\")] (slot): QName(PrivateNamespace(null,\"4\"),\"_x\") slot [attributes 0]"
+        ),
+        "trait _x [private] (slot): slot"
+    );
+
+    // Same local name in a different namespace is a real field type, not the owner prefix.
+    let other_ns = readable(
+        "trait _x [PrivateNamespace(null,\"4\")] (slot): QName(PrivateNamespace(null,\"5\"),\"_x\") slot",
+    );
+    assert!(
+        other_ns.contains("trait _x [private] (slot): private _x slot"),
+        "{other_ns}"
+    );
+    assert!(!other_ns.contains("(slot): slot"), "{other_ns}");
+
+    // Substring containment must not drop a QName whose local name merely appears inside the
+    // owner display (`run` contains `un`).
+    let substring = readable(
+        "trait run (method): QName(PackageNamespace(\"demo\"),\"un\") method",
+    );
+    assert_eq!(substring, "trait run (method): demo.un method");
+
+    // Nested/static owner display matches its own local name and explicit namespace.
+    assert_eq!(
+        readable(
+            "trait ProtectedNamespace(\"p\")::Inner.static run (method): QName(ProtectedNamespace(\"p\"),\"run\") method"
+        ),
+        "trait p::Inner.static run (method): method"
+    );
+    let wrong_ns = readable(
+        "trait ProtectedNamespace(\"p\")::Inner.static run (method): QName(ProtectedNamespace(\"q\"),\"run\") method",
+    );
+    assert!(wrong_ns.contains("protected run method"), "{wrong_ns}");
+
+    // An unqualified owner display can only stand for the null/default package namespace.
+    // A same-named type in another package must keep its qualified type, not collapse to the
+    // owner's bare local name.
+    let other_package = readable(
+        "trait foo (slot): QName(PackageNamespace(\"other\"),\"foo\") slot",
+    );
+    assert_eq!(other_package, "trait foo (slot): other.foo slot");
+    assert_eq!(
+        readable("trait foo (slot): QName(null,\"foo\") slot"),
+        "trait foo (slot): slot"
+    );
+    assert_eq!(
+        readable("trait foo (slot): QName(PackageNamespace(\"\"),\"foo\") slot"),
+        "trait foo (slot): slot"
+    );
+}
+
+#[test]
+fn protected_calls_keep_distinct_owners_after_cleanup() {
+    let mid = r#"callproperty QName(ProtectedNamespace("Mid"),"pf") 0"#;
+    let top = r#"callproperty QName(ProtectedNamespace("Top"),"pf") 0"#;
+    let lines = view_lines(&hunk(9, 9, vec![del(mid), ins(top)]), false, TextMode::Semantic);
+    assert_eq!(lines[0].1, mid);
+    assert_eq!(lines[1].1, top);
+}
+
+#[test]
+fn view_cleanup_restores_colliding_owner_namespace_lines_across_prefixes() {
+    let line_ns4 = "trait _x [PrivateNamespace(null,\"4\")] (slot): QName(PrivateNamespace(null,\"4\"),\"_x\") slot [attributes 0]";
+    let line_ns5 = "trait _x [PrivateNamespace(null,\"5\")] (slot): QName(PrivateNamespace(null,\"5\"),\"_x\") slot [attributes 0]";
+    let line_ns6 = "trait _x [PrivateNamespace(null,\"6\")] (slot): QName(PrivateNamespace(null,\"6\"),\"_x\") slot [attributes 0]";
+    let lines = view_lines(
+        &hunk(
+            1,
+            1,
+            vec![ctx(line_ns4), del(line_ns5), ins(line_ns6)],
+        ),
+        false,
+        TextMode::Semantic,
+    );
+    // All three clean to the same text, so the distinct namespaces must stay visible.
+    for (_, text) in &lines {
+        assert!(text.contains("PrivateNamespace"), "{text}");
+        assert!(!text.contains("[private]"), "{text}");
+    }
+    assert!(lines[0].1.contains("\"4\""), "{}", lines[0].1);
+    assert!(lines[1].1.contains("\"5\""), "{}", lines[1].1);
+    assert!(lines[2].1.contains("\"6\""), "{}", lines[2].1);
+
+    // Duplicate identical raw lines are not a collision: they still clean normally.
+    let duplicate = view_lines(
+        &hunk(1, 1, vec![ctx(line_ns4), ins(line_ns4)]),
+        false,
+        TextMode::Semantic,
+    );
+    assert_eq!(
+        duplicate.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(),
+        vec![
+            "trait _x [private] (slot): slot",
+            "trait _x [private] (slot): slot",
+        ]
+    );
+
+    // A repeated raw line joining a distinct colliding raw restores every occurrence of both,
+    // while an unrelated line whose cleaned form is unique stays cleaned.
+    let unique = "trait _z [ProtectedNamespace(\"p\")] (slot): QName(ProtectedNamespace(\"p\"),\"_z\") slot";
+    let mixed = view_lines(
+        &hunk(
+            1,
+            1,
+            vec![ctx(line_ns4), del(line_ns5), ins(line_ns4), ins(unique)],
+        ),
+        false,
+        TextMode::Semantic,
+    );
+    assert!(mixed[0].1.contains("\"4\""), "{}", mixed[0].1);
+    assert!(mixed[1].1.contains("\"5\""), "{}", mixed[1].1);
+    assert!(mixed[2].1.contains("\"4\""), "{}", mixed[2].1);
+    assert_eq!(mixed[3].1, "trait _z [p] (slot): slot");
+}
+
+#[test]
+fn whole_script_cleanups_map_collisions_across_hunks_of_one_view_only() {
+    let line_ns4 = "trait _x [PrivateNamespace(null,\"4\")] (slot): QName(PrivateNamespace(null,\"4\"),\"_x\") slot";
+    let line_ns5 = "trait _x [PrivateNamespace(null,\"5\")] (slot): QName(PrivateNamespace(null,\"5\"),\"_x\") slot";
+    let hunks = vec![
+        TextHunk {
+            header_note: Some("run [normalized p-code]".into()),
+            ..hunk(1, 1, vec![del(line_ns4)])
+        },
+        TextHunk {
+            header_note: Some("run [normalized p-code]".into()),
+            ..hunk(1, 1, vec![ins(line_ns5)])
+        },
+        TextHunk {
+            header_note: Some("other [normalized p-code]".into()),
+            ..hunk(1, 1, vec![ins(line_ns4)])
+        },
+    ];
+    let cleanups = whole_script_cleanups(&hunks, TextMode::Semantic);
+    let first = view_lines_with(&hunks[0], false, TextMode::Semantic, &cleanups[0]);
+    let second = view_lines_with(&hunks[1], false, TextMode::Semantic, &cleanups[1]);
+    let separate_view = view_lines_with(&hunks[2], false, TextMode::Semantic, &cleanups[2]);
+    // Two hunks of the same view collide, so both keep their raw namespace.
+    assert!(first[0].1.contains("PrivateNamespace"), "{}", first[0].1);
+    assert!(second[0].1.contains("PrivateNamespace"), "{}", second[0].1);
+    // Another view's line was the only one in its group: it cleans normally.
+    assert_eq!(separate_view[0].1, "trait _x [private] (slot): slot");
+}
+
+#[test]
+fn hint_targets_skip_methods_that_resolve_to_the_same_cli_label() {
+    use super::super::super::{
+        CodeViewDiff, CodeViewKind, DiffReport, FallbackReason, RenderOptions, ScriptChange,
+        ScriptDiff, ScriptLanguage, SemanticVerdict, UnitDiff,
+    };
+
+    let modified = |name: &str| UnitDiff {
+        name: name.into(),
+        verdict: SemanticVerdict::Changed {
+            signature: false,
+            metadata: false,
+            body: true,
+        },
+        views: Vec::new(),
+    };
+    let fallback = |name: &str| UnitDiff {
+        name: name.into(),
+        verdict: SemanticVerdict::Changed {
+            signature: false,
+            metadata: false,
+            body: true,
+        },
+        views: vec![CodeViewDiff {
+            kind: CodeViewKind::NormalizedPcode,
+            fallback: Some(FallbackReason::OldDegraded),
+            pcode_similarity_bps: None,
+            hunks: Vec::new(),
+        }],
+    };
+    let report = |units: Vec<UnitDiff>| DiffReport {
+        scripts: vec![ScriptDiff {
+            key: "demo.Example".into(),
+            language: ScriptLanguage::As3,
+            change: ScriptChange::Modified {
+                structure: Vec::new(),
+                units,
+            },
+            frame_event_shifts: Vec::new(),
+        }],
+        ..DiffReport::default()
+    };
+    let opts = RenderOptions {
+        old_label: Some("old.swf".into()),
+        new_label: Some("new.swf".into()),
+        ..Default::default()
+    };
+
+    // Same CLI method label in two namespaces: no ambiguous method hint is emitted.
+    let ambiguous = report(vec![
+        modified("ProtectedNamespace(\"p\")::run"),
+        modified("PrivateNamespace(\"q\")::run"),
+    ]);
+    assert!(footer_tip(&ambiguous, &opts).is_none());
+    let ScriptDiff {
+        change: ScriptChange::Modified { units, .. },
+        ..
+    } = &ambiguous.scripts[0]
+    else {
+        unreachable!()
+    };
+    assert!(unique_hint_method(&units[0], units).is_none());
+    // Even alone in the report, the namespace-qualified label cannot address a CLI ordinal.
+    assert!(unique_hint_method(&units[0], &units[..1]).is_none());
+    // Duplicate plain labels differing only by the display suffix are equally ambiguous.
+    let plain_duplicates = report(vec![modified("run"), modified("run #2")]);
+    let ScriptDiff {
+        change: ScriptChange::Modified { units, .. },
+        ..
+    } = &plain_duplicates.scripts[0]
+    else {
+        unreachable!()
+    };
+    assert!(unique_hint_method(&units[0], units).is_none());
+    assert!(footer_tip(&plain_duplicates, &opts).is_none());
+
+    // A per-unit fallback hint is also suppressed for the ambiguous method.
+    let fallback_ambiguous = report(vec![
+        fallback("ProtectedNamespace(\"p\")::run"),
+        modified("PrivateNamespace(\"q\")::run"),
+    ]);
+    let mut text = Vec::new();
+    super::super::readable::format_unified(&fallback_ambiguous, &mut text, &opts).unwrap();
+    let text = String::from_utf8(text).unwrap();
+    assert!(!text.contains("inspect"), "{text}");
+    assert!(!text.contains("# Tip"), "{text}");
+
+    // A namespace-qualified unit means the script has a same-local sibling (even if that
+    // sibling is unchanged and absent from the report), so no ambiguous hint is emitted.
+    let namespace_qualified = report(vec![modified("ProtectedNamespace(\"p\")::run")]);
+    assert!(footer_tip(&namespace_qualified, &opts).is_none());
+    let ScriptDiff {
+        change: ScriptChange::Modified { units, .. },
+        ..
+    } = &namespace_qualified.scripts[0]
+    else {
+        unreachable!()
+    };
+    assert!(unique_hint_method(&units[0], units).is_none());
+}
+
+#[test]
+fn control_character_labels_do_not_emit_unreachable_literal_escapes() {
+    use super::super::super::{
+        DiffReport, RenderOptions, ScriptChange, ScriptDiff, ScriptLanguage, SemanticVerdict,
+        UnitDiff,
+    };
+    let report = DiffReport {
+        scripts: vec![ScriptDiff {
+            key: "demo.Example".into(),
+            language: ScriptLanguage::As3,
+            change: ScriptChange::Modified {
+                structure: Vec::new(),
+                units: vec![UnitDiff {
+                    name: "run".into(),
+                    verdict: SemanticVerdict::Changed {
+                        signature: false,
+                        metadata: false,
+                        body: true,
+                    },
+                    views: Vec::new(),
+                }],
+            },
+            frame_event_shifts: Vec::new(),
+        }],
+        ..DiffReport::default()
+    };
+    for bad in ["old\n.swf", "old\u{1}.swf", "old\u{1b}.swf"] {
+        let opts = RenderOptions {
+            old_label: Some(bad.into()),
+            ..Default::default()
+        };
+        assert!(
+            footer_tip(&report, &opts).is_none(),
+            "label {bad:?} must be rejected, not escaped into a wrong path"
+        );
+    }
+    let ok = RenderOptions {
+        old_label: Some("old.swf".into()),
+        ..Default::default()
+    };
+    let tip = footer_tip(&report, &ok).unwrap();
+    assert!(tip.contains("old.swf"), "{tip}");
+    // A tab is quoted literally by POSIX shell and survives `plain` unchanged.
+    let tab = RenderOptions {
+        old_label: Some("old\t.swf".into()),
+        ..Default::default()
+    };
+    let tab_tip = footer_tip(&report, &tab).unwrap();
+    assert!(tab_tip.contains("'old\t.swf'"), "{tab_tip:?}");
+    assert!(!tab_tip.contains("\\t"), "{tab_tip:?}");
 }

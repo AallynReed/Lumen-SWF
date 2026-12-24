@@ -14,8 +14,9 @@ use super::super::{
     RenderOptions, ScriptChange, ScriptDiff, ScriptLanguage, SemanticVerdict, UnitDiff,
 };
 use super::common::{
-    field_lines, footer_tip, frame_shift_line, parse_unit_note, split_line, view_lines, view_title,
-    whole_script_hunk_lines, write_summary,
+    field_lines, footer_tip, frame_shift_line, line_counts, parse_unit_note, split_line,
+    view_lines_with, view_title, whole_script_cleanups, whole_script_hunk_lines_prepared,
+    write_summary, ViewCleanup,
 };
 use super::style::{id, percent, plain, short_hash, DigestStyle};
 use super::text::TextMode;
@@ -196,6 +197,60 @@ fn finalize_hunk(
         note,
         lines,
     }
+}
+
+/// One whole-script hunk after semantic cleanup, before its printed line counts and (when
+/// filtering happened) recomputed virtual starts are finalized.
+struct PreparedHunk {
+    lines: Option<Vec<(char, String)>>,
+    filtered: bool,
+    old_start: usize,
+    new_start: usize,
+    note: Option<String>,
+}
+
+/// Finalize a virtual file's whole-script hunks. When semantic filtering removed lines from
+/// any hunk of the file, recompute the subsequent hunk starts from printed counts so the
+/// virtual line ranges stay contiguous instead of overlapping stale report coordinates; a file
+/// with no filtered lines keeps the report starts unchanged.
+fn finalize_prepared_hunks(prepared: Vec<PreparedHunk>) -> Vec<Hunk> {
+    let filtered = prepared.iter().any(|hunk| hunk.filtered);
+    let (mut old_next, mut new_next) = (1usize, 1usize);
+    let mut out = Vec::new();
+    for prepared in prepared {
+        let Some(lines) = prepared.lines else {
+            continue;
+        };
+        let (old_lines, new_lines) = line_counts(&lines);
+        let (old_start, new_start) = if filtered {
+            let old_start = if old_lines > 0 {
+                let start = old_next;
+                old_next += old_lines;
+                start
+            } else {
+                0
+            };
+            let new_start = if new_lines > 0 {
+                let start = new_next;
+                new_next += new_lines;
+                start
+            } else {
+                0
+            };
+            (old_start, new_start)
+        } else {
+            (prepared.old_start, prepared.new_start)
+        };
+        out.push(Hunk {
+            old_start,
+            old_lines,
+            new_start,
+            new_lines,
+            note: prepared.note,
+            lines,
+        });
+    }
+    out
 }
 
 /// A hunk assembled from scratch (swf fields, bindings, abc details, asset facts, structure
@@ -677,43 +732,51 @@ fn script_blocks(script: &ScriptDiff, report_mode: TextMode) -> Vec<Block> {
         ScriptChange::Added { hunks } | ScriptChange::Removed { hunks } => {
             let added = matches!(script.change, ScriptChange::Added { .. });
             let base = key_base(script.language, &script.key);
-            let mut structure: Vec<Hunk> = Vec::new();
+            let cleanups = whole_script_cleanups(hunks, mode);
+            let mut structure: Vec<PreparedHunk> = Vec::new();
             let mut unit_order = Vec::new();
-            let mut units: std::collections::BTreeMap<_, Vec<Hunk>> = Default::default();
-            for hunk in hunks {
-                let Some(lines) = whole_script_hunk_lines(hunk, mode) else {
-                    continue;
-                };
+            let mut units: std::collections::BTreeMap<_, Vec<PreparedHunk>> = Default::default();
+            for (hunk, cleanup) in hunks.iter().zip(&cleanups) {
+                let (lines, filtered) = whole_script_hunk_lines_prepared(hunk, mode, cleanup);
                 let note = hunk.header_note.as_deref().unwrap_or_default();
-                let hunk = finalize_hunk(
-                    hunk.old_start,
-                    hunk.new_start,
+                let prepared = PreparedHunk {
                     lines,
-                    hunk.header_note.clone(),
-                );
+                    filtered,
+                    old_start: hunk.old_start,
+                    new_start: hunk.new_start,
+                    note: hunk.header_note.clone(),
+                };
                 if let Some(unit) = parse_unit_note(note) {
-                    let hunk = Hunk {
+                    let prepared = PreparedHunk {
                         note: Some(mode.field_name(&unit.title)),
-                        ..hunk
+                        ..prepared
                     };
                     let key = (unit.name, unit.extension);
                     let entry = units.entry(key.clone()).or_insert_with(|| {
                         unit_order.push(key);
                         Vec::new()
                     });
-                    entry.push(hunk);
+                    entry.push(prepared);
                 } else {
                     // Structure and unrecognised notes stay in source order in their own file.
-                    structure.push(hunk);
+                    structure.push(prepared);
                 }
             }
             if !structure.is_empty() {
-                let mut block = Block::one_sided(&format!("{base}/structure.diff"), added, None);
-                block.hunks = structure;
-                blocks.push(block);
+                let hunks = finalize_prepared_hunks(structure);
+                if !hunks.is_empty() {
+                    let mut block =
+                        Block::one_sided(&format!("{base}/structure.diff"), added, None);
+                    block.hunks = hunks;
+                    blocks.push(block);
+                }
             }
             for key in unit_order {
-                let hunks = units.remove(&key).unwrap_or_default();
+                let prepared = units.remove(&key).unwrap_or_default();
+                let hunks = finalize_prepared_hunks(prepared);
+                if hunks.is_empty() {
+                    continue;
+                }
                 let mut block = Block::one_sided(
                     &format!(
                         "{base}/{}.{}.diff",
@@ -877,15 +940,13 @@ fn view_block(
 ) -> Block {
     let (_, extension) = super::common::view_label(view.kind);
     let title = view_title(unit_name, verdict, view, mode);
+    let verbatim_body = matches!(view.kind, CodeViewKind::As | CodeViewKind::RawPcode);
+    let cleanup = ViewCleanup::for_view_hunks(&view.hunks, verbatim_body, mode);
     let hunks: Vec<Hunk> = view
         .hunks
         .iter()
         .map(|hunk| {
-            let lines = view_lines(
-                hunk,
-                matches!(view.kind, CodeViewKind::As | CodeViewKind::RawPcode),
-                mode,
-            );
+            let lines = view_lines_with(hunk, verbatim_body, mode, &cleanup);
             // Keep the view's own hunk note (e.g. "ActionScript unavailable" or "bytecode
             // changed; ActionScript identical") by appending it to the view title instead of
             // replacing it with the synthesized title.
