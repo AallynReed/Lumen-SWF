@@ -4,13 +4,16 @@ mod support;
 use lumen::abc::decomp::BigStackPool;
 use lumen::abc::{ns_kind, pool, Abc, Class, Exception, Instance, Script, Trait, TraitData};
 use lumen::diff::{
-    diff_swfs, diff_swfs_with_pool, write_json, write_stat, write_unified, AssetChange, CodeViewKind, DiffKind,
-    DiffOptions, DiffReport, FallbackReason, RenderOptions, ScriptChange, ScriptMode,
-    SemanticVerdict, UnitDiff,
+    diff_swfs, diff_swfs_with_pool, write_git, write_json, write_stat, write_unified, AssetChange,
+    BindingChange, BindingKind, CodeViewKind, DiffKind, DiffOptions, DiffReport, FallbackReason,
+    RenderOptions, ScriptChange, ScriptMode, SemanticVerdict, UnitDiff,
 };
 use lumen::export::Kind;
 use lumen::tags::code;
 use lumen::{Swf, Tag};
+use support::abc_validate::{
+    assert_deliberately_invalid_abc_fixture, AbcFixtureDefectKind as Defect,
+};
 use support::{binary, export_name, method};
 
 fn swf(rate: f32, tags: Vec<Tag>) -> Swf {
@@ -78,7 +81,22 @@ fn compares_header_and_aligns_binary_assets_by_name_and_content() {
     )));
 }
 
-fn as3(class: &str, body: &[u8], reorder_methods: bool) -> Swf {
+fn as3_tag(class: &str, body: &[u8], reorder_methods: bool) -> Tag {
+    support::do_abc2_tag_from_abc(0, b"", &as3_fixture_abc(class, body, reorder_methods))
+}
+
+fn as3_tag_with_defects(
+    class: &str,
+    body: &[u8],
+    reorder_methods: bool,
+    label: &str,
+    expected: &[Defect],
+) -> Tag {
+    let abc = as3_fixture_abc(class, body, reorder_methods);
+    support::do_abc2_tag_with_defects(0, b"", &abc.to_bytes(), label, expected)
+}
+
+fn as3_fixture_abc(class: &str, body: &[u8], reorder_methods: bool) -> Abc {
     let mut abc = Abc::empty();
     let early = reorder_methods.then(|| method(&mut abc, body));
     let script_init = method(&mut abc, &[0x47]);
@@ -121,9 +139,11 @@ fn as3(class: &str, body: &[u8], reorder_methods: bool) -> Swf {
             metadata: vec![],
         }],
     });
-    let mut bytes = vec![0; 5];
-    bytes.extend(abc.to_bytes());
-    swf(24.0, vec![Tag::new(code::DO_ABC2, bytes)])
+    abc
+}
+
+fn as3(class: &str, body: &[u8], reorder_methods: bool) -> Swf {
+    swf(24.0, vec![as3_tag(class, body, reorder_methods)])
 }
 
 fn scripts() -> DiffOptions {
@@ -221,39 +241,250 @@ fn auto_emits_actionscript_for_a_healthy_changed_body() {
     );
 }
 
+const MIXED_ASSET: &[u8] = b"non-empty asset payload";
+
+fn mixed_parallel_fixture() -> (Swf, Swf, DiffOptions) {
+    // Three healthy DoABC2 containers, each carrying a distinct class script pack: two
+    // bodies change and one body degrades. A corrupt DoABC tag is uncomparable (incomplete),
+    // and a non-empty binary asset changes from anonymous to an exported name (Renamed).
+    // With more than one pack/unit, the pool paths take the rayon branches in
+    // inventory/build/planning rather than falling back to serial loops.
+    let corrupt = || {
+        support::do_abc_tag_with_defects(
+            b"\xde\xad\xbe\xef",
+            "corrupt DoABC fixture",
+            &[Defect::Malformed],
+        )
+    };
+    let old = swf(
+        24.0,
+        vec![
+            as3_tag("Alpha", &[0x24, 7, 0x48], false),
+            as3_tag("Beta", &[0x24, 9, 0x24, 1, 0xa0, 0x48], true),
+            as3_tag("Gamma", &[0x24, 5, 0x48], true),
+            corrupt(),
+            binary(1, MIXED_ASSET),
+        ],
+    );
+    let new = swf(
+        24.0,
+        vec![
+            as3_tag("Alpha", &[0x24, 8, 0x48], true),
+            as3_tag("Beta", &[0x24, 10, 0x24, 1, 0xa0, 0x48], false),
+            as3_tag_with_defects(
+                "Gamma",
+                &[0xd0, 0x30, 0x2d, 0x80],
+                true,
+                "degraded ABC bytecode fixture",
+                &[Defect::BytecodeDecode],
+            ),
+            corrupt(),
+            binary(2, MIXED_ASSET),
+            export_name(2, "assets.Renamed"),
+        ],
+    );
+    assert_eq!(
+        old.timeline
+            .tags
+            .iter()
+            .filter(|tag| tag.code == code::DO_ABC2)
+            .count(),
+        3
+    );
+    assert_eq!(
+        new.timeline
+            .tags
+            .iter()
+            .filter(|tag| tag.code == code::DO_ABC2)
+            .count(),
+        3
+    );
+
+    let opts = DiffOptions {
+        kinds: [DiffKind::Export(Kind::BinaryData), DiffKind::Export(Kind::Scripts)].into(),
+        ..scripts()
+    };
+    (old, new, opts)
+}
+
 #[test]
 fn degraded_body_falls_back_and_parallel_text_is_identical() {
-    let old = as3("Test", &[0x24, 7, 0x48], false);
-    let new = as3("Test", &[0xd0, 0x30, 0x2d, 0x80], false);
-    let opts = scripts();
+    let (old, new, opts) = mixed_parallel_fixture();
     let one = BigStackPool::new(1, 32 << 20).unwrap();
     let four = BigStackPool::new(4, 32 << 20).unwrap();
     let report = diff_swfs(&old, &new, &opts).unwrap();
-    let unit = only_unit(&report);
+    assert_eq!(
+        (
+            report.summary.added,
+            report.summary.removed,
+            report.summary.modified,
+            report.summary.renamed,
+            report.summary.non_semantic_suppressed,
+            report.summary.fallback_to_pcode,
+        ),
+        (0, 0, 3, 1, 0, 1),
+        "{report:#?}"
+    );
+    assert_eq!(report.assets.len(), 1, "{report:#?}");
+    assert_eq!(
+        (report.assets[0].kind, report.assets[0].key.as_str()),
+        (Kind::BinaryData, "assets.Renamed"),
+        "{report:#?}"
+    );
+    assert!(
+        matches!(
+            &report.assets[0].change,
+            AssetChange::Renamed { old_key, new_key, old_id: Some(1), new_id: Some(2), hash, bytes }
+                if old_key.as_str() == "binaryData:1"
+                    && new_key.as_str() == "assets.Renamed"
+                    && hash.len() == 64
+                    && *bytes == MIXED_ASSET.len() + 6
+        ),
+        "{report:#?}"
+    );
+    assert!(!report.is_complete(), "{report:#?}");
+    assert_eq!(report.incomplete.len(), 1, "{report:#?}");
+    let incomplete = &report.incomplete[0];
+    assert_eq!(incomplete.side, "both", "{incomplete:#?}");
+    assert_eq!(incomplete.location, "[3]", "{incomplete:#?}");
+    assert_eq!(
+        incomplete.reason,
+        "ABC failed to parse: unexpected end of data",
+        "{incomplete:#?}"
+    );
+    assert_eq!(incomplete.raw_bytes_differ, Some(false), "{incomplete:#?}");
+    assert_eq!(
+        report.scripts.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
+        ["demo.Alpha", "demo.Beta", "demo.Gamma"],
+        "{report:#?}"
+    );
+    assert!(
+        report
+            .scripts
+            .iter()
+            .all(|s| matches!(s.change, ScriptChange::Modified { .. })),
+        "{report:#?}"
+    );
+    for key in ["demo.Alpha", "demo.Beta"] {
+        let script = report
+            .scripts
+            .iter()
+            .find(|s| s.key == key)
+            .unwrap_or_else(|| panic!("missing {key}: {report:#?}"));
+        let ScriptChange::Modified { structure, units } = &script.change else {
+            panic!("{key} must be Modified: {report:#?}");
+        };
+        assert!(structure.is_empty(), "{key}: {report:#?}");
+        assert_eq!(units.len(), 1, "{key}: {report:#?}");
+        let unit = &units[0];
+        assert_eq!(unit.name, "static run", "{key}: {unit:#?}");
+        assert_eq!(
+            unit.verdict,
+            SemanticVerdict::Changed {
+                signature: false,
+                metadata: false,
+                body: true
+            },
+            "{key}: {unit:#?}"
+        );
+        assert_eq!(unit.views.len(), 1, "{key}: {unit:#?}");
+        assert_eq!(unit.views[0].kind, CodeViewKind::As, "{key}: {unit:#?}");
+        assert_eq!(unit.views[0].fallback, None, "{key}: {unit:#?}");
+        assert!(!unit.views[0].hunks.is_empty(), "{key}: {unit:#?}");
+    }
+    let degraded = report
+        .scripts
+        .iter()
+        .find(|s| s.key == "demo.Gamma")
+        .expect("Gamma script");
+    let ScriptChange::Modified { units, .. } = &degraded.change else {
+        panic!("Gamma must be Modified: {report:#?}");
+    };
+    assert_eq!(units.len(), 1, "{units:#?}");
+    let unit = &units[0];
+    assert_eq!(unit.name, "static run");
+    assert_eq!(
+        unit.verdict,
+        SemanticVerdict::Changed {
+            signature: false,
+            metadata: false,
+            body: true
+        },
+        "{unit:#?}"
+    );
     assert_eq!(unit.views[0].kind, CodeViewKind::NormalizedPcode);
     assert_eq!(unit.views[0].fallback, Some(FallbackReason::NewDegraded));
-    assert_eq!(report.summary.fallback_to_pcode, 1);
+    assert!(!unit.views[0].hunks.is_empty(), "{unit:#?}");
+
     let runs = [
         ("serial", diff_swfs(&old, &new, &opts).unwrap()),
+        ("serial_repeat", diff_swfs(&old, &new, &opts).unwrap()),
         ("pool_1", diff_swfs_with_pool(&one, &old, &new, &opts).unwrap()),
+        ("pool_1_reuse", diff_swfs_with_pool(&one, &old, &new, &opts).unwrap()),
         ("pool_4_first", diff_swfs_with_pool(&four, &old, &new, &opts).unwrap()),
         ("pool_4_reuse", diff_swfs_with_pool(&four, &old, &new, &opts).unwrap()),
     ];
+    let renderers: [(&str, fn(&DiffReport, &mut Vec<u8>) -> std::io::Result<()>); 4] = [
+        ("unified", |r, out| write_unified(r, out, &RenderOptions::default())),
+        ("stat", |r, out| write_stat(r, out, &RenderOptions::default())),
+        ("json", |r, out| write_json(r, out, &RenderOptions::default())),
+        ("git", |r, out| write_git(r, out, &RenderOptions::default())),
+    ];
     for (label, repeated) in runs {
         assert_eq!(report, repeated, "{label} diverged from baseline");
-        for render in [
-            |r: &DiffReport, out: &mut Vec<u8>| write_unified(r, out, &RenderOptions::default()),
-            |r: &DiffReport, out: &mut Vec<u8>| write_stat(r, out, &RenderOptions::default()),
-        ] {
+        assert_eq!(
+            report.semantic_summary(0),
+            repeated.semantic_summary(0),
+            "{label} semantic summary diverged from baseline"
+        );
+        for (format, render) in renderers {
             let (mut a, mut b) = (Vec::new(), Vec::new());
             render(&report, &mut a).unwrap();
             render(&repeated, &mut b).unwrap();
-            assert_eq!(a, b, "{label} render diverged");
-            assert!(!a.contains(&b'\r') && !a.contains(&0x1b));
+            assert_eq!(a, b, "{label}/{format} render diverged");
+            assert!(!a.is_empty(), "{label}/{format} render was empty");
+            assert!(
+                !a.contains(&b'\r') && !a.contains(&0x1b),
+                "{label}/{format} render must stay plain text"
+            );
+            if format == "json" {
+                serde_json::from_slice::<serde_json::Value>(&a)
+                    .unwrap_or_else(|e| panic!("{label}/json invalid: {e}"));
+            }
         }
     }
     fn public_payload<T: Send + Sync + serde::Serialize>(_: &T) {}
     public_payload(&report);
+}
+
+#[test]
+fn parallel_incomplete_diagnostics_survive_asset_filter_and_pool_reuse() {
+    let (old, mut new, mut opts) = mixed_parallel_fixture();
+    let pool = BigStackPool::new(4, 32 << 20).unwrap();
+    // Neither asset key matches a script. The filter must not hide incomplete coverage.
+    let check = |a: &Swf, b: &Swf, opts: &DiffOptions, side: &str, differs: Option<bool>| {
+        let serial = diff_swfs(a, b, opts).unwrap();
+        assert_eq!(serial.summary.renamed, 1, "{serial:#?}");
+        assert!(serial.scripts.is_empty());
+        assert_eq!(serial.incomplete.len(), 1);
+        let diagnostic = &serial.incomplete[0];
+        assert_eq!(diagnostic.side, side);
+        assert_eq!(diagnostic.raw_bytes_differ, differs);
+        assert_eq!(diff_swfs_with_pool(&pool, a, b, opts).unwrap(), serial);
+    };
+    let corrupt_payload = vec![0xde, 0xad];
+    assert_deliberately_invalid_abc_fixture(
+        &corrupt_payload,
+        "mixed fixture corrupt DoABC body mutation",
+        &[Defect::Malformed],
+    );
+    new.set_tag_body(&[3], corrupt_payload).unwrap();
+    opts.filter = Some("binaryData:1".into());
+    check(&old, &new, &opts, "both", Some(true));
+    new.remove_tag(&[3]).unwrap();
+    opts.filter = Some("assets.Renamed".into());
+    check(&old, &new, &opts, "old", None);
+    check(&new, &old, &opts, "new", None);
 }
 
 #[test]
@@ -286,6 +517,375 @@ fn fuzzy_renames_can_be_disabled_and_filters_follow_both_names() {
         ),
         (1, 1, 0)
     );
+}
+
+#[test]
+fn filter_selects_new_only_script_and_mirrors_removed() {
+    let alpha = as3_tag("Alpha", &[0x24, 7, 0x48], false);
+    let beta = as3_tag("Beta", &[0x24, 8, 0x48], false);
+    let old = swf(24.0, vec![alpha.clone()]);
+    let new = swf(30.0, vec![alpha, beta]);
+    let opts = DiffOptions {
+        filter: Some("demo.Beta".into()),
+        ..Default::default()
+    };
+
+    let forward = diff_swfs(&old, &new, &opts).unwrap();
+    assert!(forward.header.is_empty(), "{forward:#?}");
+    assert!(forward.swf.is_empty(), "{forward:#?}");
+    assert_eq!(forward.scripts.len(), 1, "{forward:#?}");
+    assert_eq!(forward.scripts[0].key, "demo.Beta");
+    let ScriptChange::Added { hunks } = &forward.scripts[0].change else {
+        panic!("expected Added Beta, got {forward:#?}");
+    };
+    assert!(!hunks.is_empty(), "Added script must carry its content hunks: {forward:#?}");
+    assert_eq!((forward.summary.added, forward.summary.removed, forward.summary.modified), (1, 0, 0));
+
+    let reverse = diff_swfs(&new, &old, &opts).unwrap();
+    assert!(reverse.header.is_empty(), "{reverse:#?}");
+    assert!(reverse.swf.is_empty(), "{reverse:#?}");
+    assert_eq!(reverse.scripts.len(), 1, "{reverse:#?}");
+    assert_eq!(reverse.scripts[0].key, "demo.Beta");
+    let ScriptChange::Removed { hunks } = &reverse.scripts[0].change else {
+        panic!("expected Removed Beta, got {reverse:#?}");
+    };
+    assert!(!hunks.is_empty(), "Removed script must carry its content hunks: {reverse:#?}");
+    assert_eq!((reverse.summary.added, reverse.summary.removed, reverse.summary.modified), (0, 1, 0));
+
+    let unmatched = diff_swfs(
+        &old,
+        &new,
+        &DiffOptions {
+            filter: Some("demo.Gamma".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!unmatched.has_differences(), "{unmatched:#?}");
+    assert!(unmatched.scripts.is_empty() && unmatched.header.is_empty() && unmatched.swf.is_empty());
+}
+
+#[test]
+fn filter_selects_new_only_asset_and_mirrors_removed() {
+    let old = swf(24.0, vec![binary(1, b"shared")]);
+    let new = swf(
+        30.0,
+        vec![
+            binary(1, b"shared"),
+            binary(2, b"new payload"),
+            export_name(2, "assets.New"),
+        ],
+    );
+    let opts = DiffOptions {
+        filter: Some("assets.New".into()),
+        ..Default::default()
+    };
+
+    let forward = diff_swfs(&old, &new, &opts).unwrap();
+    assert!(forward.header.is_empty(), "{forward:#?}");
+    assert!(forward.swf.is_empty(), "{forward:#?}");
+    assert_eq!(forward.assets.len(), 1, "{forward:#?}");
+    assert_eq!(forward.assets[0].key, "assets.New");
+    assert!(
+        matches!(forward.assets[0].change, AssetChange::Added { new_id: Some(2), .. }),
+        "{forward:#?}"
+    );
+    assert_eq!(forward.bindings.len(), 1, "{forward:#?}");
+    assert_eq!(forward.bindings[0].kind, BindingKind::ExportAsset, "{forward:#?}");
+    assert_eq!(forward.bindings[0].name, "assets.New", "{forward:#?}");
+    assert!(
+        matches!(&forward.bindings[0].change, BindingChange::Added { target } if target == "id:2"),
+        "{forward:#?}"
+    );
+    assert_eq!(forward.summary.added, 2, "{forward:#?}");
+
+    let reverse = diff_swfs(&new, &old, &opts).unwrap();
+    assert!(reverse.header.is_empty(), "{reverse:#?}");
+    assert!(reverse.swf.is_empty(), "{reverse:#?}");
+    assert_eq!(reverse.assets.len(), 1, "{reverse:#?}");
+    assert_eq!(reverse.assets[0].key, "assets.New");
+    assert!(
+        matches!(reverse.assets[0].change, AssetChange::Removed { old_id: Some(2), .. }),
+        "{reverse:#?}"
+    );
+    assert_eq!(reverse.bindings.len(), 1, "{reverse:#?}");
+    assert!(
+        matches!(&reverse.bindings[0].change, BindingChange::Removed { target } if target == "id:2"),
+        "{reverse:#?}"
+    );
+    assert_eq!(reverse.summary.removed, 2, "{reverse:#?}");
+
+    let unmatched = diff_swfs(
+        &old,
+        &new,
+        &DiffOptions {
+            filter: Some("assets.Other".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!unmatched.has_differences(), "{unmatched:#?}");
+    assert!(
+        unmatched.assets.is_empty() && unmatched.bindings.is_empty()
+            && unmatched.header.is_empty() && unmatched.swf.is_empty()
+    );
+}
+
+#[test]
+fn filter_follows_both_rename_keys_in_both_directions() {
+    // Script rename: filtering by either the old or the new key keeps the pair visible, and
+    // reversing the inputs mirrors the old/new keys without losing the selected entry.
+    let old = as3("Before", &[0x24, 7, 0x48], false);
+    let new = as3("After", &[0x24, 8, 0x48], true);
+    for pattern in ["demo.Before", "demo.After"] {
+        let opts = DiffOptions {
+            filter: Some(pattern.into()),
+            ..scripts()
+        };
+        let forward = diff_swfs(&old, &new, &opts).unwrap();
+        assert_eq!(forward.scripts.len(), 1, "{pattern} forward: {forward:#?}");
+        assert_eq!(forward.scripts[0].key, "demo.After", "{pattern}: {forward:#?}");
+        assert!(
+            matches!(
+                &forward.scripts[0].change,
+                ScriptChange::Renamed { old_key, new_key, similarity_bps: 10_000, .. }
+                    if old_key == "demo.Before" && new_key == "demo.After"
+            ),
+            "{pattern} forward: {forward:#?}"
+        );
+        assert_eq!(forward.summary.renamed, 1, "{pattern}: {forward:#?}");
+
+        let reverse = diff_swfs(&new, &old, &opts).unwrap();
+        assert_eq!(reverse.scripts.len(), 1, "{pattern} reverse: {reverse:#?}");
+        assert_eq!(reverse.scripts[0].key, "demo.Before", "{pattern}: {reverse:#?}");
+        assert!(
+            matches!(
+                &reverse.scripts[0].change,
+                ScriptChange::Renamed { old_key, new_key, similarity_bps: 10_000, .. }
+                    if old_key == "demo.After" && new_key == "demo.Before"
+            ),
+            "{pattern} reverse: {reverse:#?}"
+        );
+        assert_eq!(reverse.summary.renamed, 1, "{pattern}: {reverse:#?}");
+    }
+
+    // Asset rename (anonymous -> newly named): filtering by either side's key keeps the
+    // pair visible in both directions, and reversing mirrors the old/new asset keys.
+    let old_asset = swf(24.0, vec![binary(1, b"shared")]);
+    let new_asset = swf(
+        24.0,
+        vec![binary(2, b"shared"), export_name(2, "assets.New")],
+    );
+    for pattern in ["binaryData:1", "assets.New"] {
+        let opts = DiffOptions {
+            filter: Some(pattern.into()),
+            kinds: [DiffKind::Export(Kind::BinaryData)].into(),
+            ..Default::default()
+        };
+        let forward = diff_swfs(&old_asset, &new_asset, &opts).unwrap();
+        assert_eq!(forward.assets.len(), 1, "{pattern} forward: {forward:#?}");
+        assert_eq!(forward.assets[0].key, "assets.New", "{pattern}: {forward:#?}");
+        assert!(
+            matches!(
+                &forward.assets[0].change,
+                AssetChange::Renamed { old_key, new_key, .. }
+                    if old_key == "binaryData:1" && new_key == "assets.New"
+            ),
+            "{pattern} forward: {forward:#?}"
+        );
+        assert_eq!(forward.summary.renamed, 1, "{pattern}: {forward:#?}");
+
+        let reverse = diff_swfs(&new_asset, &old_asset, &opts).unwrap();
+        assert_eq!(reverse.assets.len(), 1, "{pattern} reverse: {reverse:#?}");
+        assert_eq!(reverse.assets[0].key, "binaryData:1", "{pattern}: {reverse:#?}");
+        assert!(
+            matches!(
+                &reverse.assets[0].change,
+                AssetChange::Renamed { old_key, new_key, .. }
+                    if old_key == "assets.New" && new_key == "binaryData:1"
+            ),
+            "{pattern} reverse: {reverse:#?}"
+        );
+        assert_eq!(reverse.summary.renamed, 1, "{pattern}: {reverse:#?}");
+    }
+}
+
+#[test]
+fn diff_kind_canonical_names_and_parse_are_in_lockstep() {
+    use std::collections::BTreeSet;
+
+    let names = DiffKind::canonical_names();
+    assert_eq!(
+        names,
+        [
+            "header",
+            "swf",
+            "bindings",
+            "abc",
+            "binaryData",
+            "images",
+            "sounds",
+            "fonts",
+            "texts",
+            "movies",
+            "shapes",
+            "morphshapes",
+            "frames",
+            "sprites",
+            "buttons",
+            "scripts",
+        ]
+    );
+    assert_eq!(
+        names.iter().copied().collect::<BTreeSet<_>>().len(),
+        names.len(),
+        "canonical names must be unique"
+    );
+    let expected = [
+        DiffKind::Header,
+        DiffKind::Swf,
+        DiffKind::Bindings,
+        DiffKind::Abc,
+        DiffKind::Export(Kind::BinaryData),
+        DiffKind::Export(Kind::Images),
+        DiffKind::Export(Kind::Sounds),
+        DiffKind::Export(Kind::Fonts),
+        DiffKind::Export(Kind::Texts),
+        DiffKind::Export(Kind::Movies),
+        DiffKind::Export(Kind::Shapes),
+        DiffKind::Export(Kind::MorphShapes),
+        DiffKind::Export(Kind::Frames),
+        DiffKind::Export(Kind::Sprites),
+        DiffKind::Export(Kind::Buttons),
+        DiffKind::Export(Kind::Scripts),
+    ];
+    let parsed: Vec<_> = names
+        .iter()
+        .map(|name| DiffKind::parse(name).unwrap_or_else(|| panic!("{name} must parse")))
+        .collect();
+    assert_eq!(parsed, expected);
+    for (name, kind) in names.iter().zip(expected) {
+        assert_eq!(DiffKind::parse(name), Some(kind));
+        assert_eq!(DiffKind::parse(&name.to_ascii_uppercase()), Some(kind));
+        assert_eq!(DiffKind::parse(&format!("  {name}\t")), Some(kind));
+    }
+    for invalid in ["", "  ", "headers", "binary", "video", "morph", "image", "unknown", "script"] {
+        assert_eq!(DiffKind::parse(invalid), None, "{invalid:?} is not canonical");
+    }
+}
+
+#[test]
+fn rename_threshold_boundaries_accept_10000_and_reject_above() {
+    // Exact canonical match scores 10_000: the inclusive upper bound still renames it, and
+    // 0 disables fuzzy/exact rename matching entirely.
+    let exact_old = as3("Before", &[0x24, 7, 0x48], false);
+    let exact_new = as3("After", &[0x24, 8, 0x48], true);
+    let at_max = diff_swfs(
+        &exact_old,
+        &exact_new,
+        &DiffOptions {
+            rename_threshold_bps: 10_000,
+            ..scripts()
+        },
+    )
+    .unwrap();
+    assert_eq!(at_max.summary.renamed, 1, "{at_max:#?}");
+    assert!(
+        matches!(
+            &at_max.scripts[0].change,
+            ScriptChange::Renamed { similarity_bps: 10_000, .. }
+        ),
+        "{at_max:#?}"
+    );
+    assert_eq!(
+        at_max.summary.added + at_max.summary.removed,
+        0,
+        "{at_max:#?}"
+    );
+    let at_zero = diff_swfs(
+        &exact_old,
+        &exact_new,
+        &DiffOptions {
+            rename_threshold_bps: 0,
+            ..scripts()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (at_zero.summary.added, at_zero.summary.removed, at_zero.summary.renamed),
+        (1, 1, 0),
+        "{at_zero:#?}"
+    );
+
+    // A lower-scoring rename lands exactly on its score boundary: equal threshold pairs it,
+    // one basis point above splits it into Removed + Added.
+    let slow_old = as3("Before", &[0x24, 7, 0x48], false);
+    let slow_new = as3("After", &[0x24, 8, 0x24, 9, 0xa0, 0x48], true);
+    let any = diff_swfs(
+        &slow_old,
+        &slow_new,
+        &DiffOptions {
+            rename_threshold_bps: 1,
+            ..scripts()
+        },
+    )
+    .unwrap();
+    let score = match &any.scripts[0].change {
+        ScriptChange::Renamed { similarity_bps, .. } => *similarity_bps,
+        other => panic!("expected a lower-score rename, got {other:#?}"),
+    };
+    assert!(score > 0 && score < 10_000, "unexpected score {score}: {any:#?}");
+    let at_score = diff_swfs(
+        &slow_old,
+        &slow_new,
+        &DiffOptions {
+            rename_threshold_bps: score,
+            ..scripts()
+        },
+    )
+    .unwrap();
+    assert_eq!(at_score.summary.renamed, 1, "{score}: {at_score:#?}");
+    assert!(
+        matches!(
+            &at_score.scripts[0].change,
+            ScriptChange::Renamed { similarity_bps, .. } if *similarity_bps == score
+        ),
+        "{at_score:#?}"
+    );
+    let above_score = diff_swfs(
+        &slow_old,
+        &slow_new,
+        &DiffOptions {
+            rename_threshold_bps: score + 1,
+            ..scripts()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            above_score.summary.added,
+            above_score.summary.removed,
+            above_score.summary.renamed
+        ),
+        (1, 1, 0),
+        "{above_score:#?}"
+    );
+
+    for invalid in [10_001, u16::MAX] {
+        let error = diff_swfs(
+            &exact_old,
+            &exact_new,
+            &DiffOptions {
+                rename_threshold_bps: invalid,
+                ..DiffOptions::default()
+            },
+        )
+        .expect_err("threshold above 10_000 must be rejected");
+        assert!(
+            error.to_string().contains("0..=10000"),
+            "unexpected threshold error: {error}"
+        );
+    }
 }
 
 #[test]
@@ -639,6 +1239,25 @@ fn as3_with_exceptions_setup(
     body: &[u8],
     make_exceptions: impl FnOnce(&mut Abc, usize) -> Vec<Exception>,
 ) -> Swf {
+    as3_with_exceptions_setup_validated(class, body, make_exceptions, None)
+}
+
+fn as3_with_exceptions_setup_deliberately_invalid(
+    class: &str,
+    body: &[u8],
+    make_exceptions: impl FnOnce(&mut Abc, usize) -> Vec<Exception>,
+    label: &str,
+    expected: &[Defect],
+) -> Swf {
+    as3_with_exceptions_setup_validated(class, body, make_exceptions, Some((label, expected)))
+}
+
+fn as3_with_exceptions_setup_validated(
+    class: &str,
+    body: &[u8],
+    make_exceptions: impl FnOnce(&mut Abc, usize) -> Vec<Exception>,
+    deliberate: Option<(&str, &[Defect])>,
+) -> Swf {
     let mut abc = Abc::empty();
     let script_init = method(&mut abc, &[0x47]);
     let cinit = method(&mut abc, &[0x47]);
@@ -681,13 +1300,33 @@ fn as3_with_exceptions_setup(
             metadata: vec![],
         }],
     });
-    let mut bytes = vec![0; 5];
-    bytes.extend(abc.to_bytes());
-    swf(24.0, vec![Tag::new(code::DO_ABC2, bytes)])
+    let tag = match deliberate {
+        None => support::do_abc2_tag_from_abc(0, b"", &abc),
+        Some((label, expected)) => {
+            support::do_abc2_tag_with_defects(0, b"", &abc.to_bytes(), label, expected)
+        }
+    };
+    swf(24.0, vec![tag])
 }
 
 fn as3_with_exceptions(class: &str, body: &[u8], exceptions: Vec<Exception>) -> Swf {
     as3_with_exceptions_setup(class, body, |_, _| exceptions)
+}
+
+fn as3_with_exceptions_deliberately_invalid(
+    class: &str,
+    body: &[u8],
+    exceptions: Vec<Exception>,
+    label: &str,
+    expected: &[Defect],
+) -> Swf {
+    as3_with_exceptions_setup_deliberately_invalid(
+        class,
+        body,
+        |_, _| exceptions,
+        label,
+        expected,
+    )
 }
 
 /// Changing a catch handler's type, variable, bounds, or target is a body change, not a
@@ -841,7 +1480,7 @@ fn exception_table_edits_are_semantic_changes() {
     // A corrupt exception table (bounds/target outside the code, plus a missing type
     // reference) must stay a visible difference and must never panic. The protected range and
     // handler offsets appear verbatim in the raw p-code view.
-    let corrupt = as3_with_exceptions(
+    let corrupt = as3_with_exceptions_deliberately_invalid(
         "Test",
         body,
         vec![
@@ -860,6 +1499,8 @@ fn exception_table_edits_are_semantic_changes() {
                 var_name: 0,
             },
         ],
+        "corrupt exception table fixture",
+        &[Defect::ExceptionRange, Defect::ExceptionIndex],
     );
     let corrupt_report = diff_swfs(&untyped, &corrupt, &opts).unwrap();
     let corrupt_unit = only_unit(&corrupt_report);
@@ -1086,7 +1727,19 @@ fn avm1_distinguishes_bad_targets_in_nonzero_action_records() {
             ..scripts()
         };
         let report = diff_swfs(&movie(old), &movie(new), &opts).unwrap();
-        assert!(report.has_differences(), "{old} vs {new}: {report:#?}");
+        let unit = only_unit(&report);
+        assert_eq!(
+            unit.verdict,
+            SemanticVerdict::Changed {
+                signature: false,
+                metadata: false,
+                body: true
+            },
+            "{old} vs {new}: {report:#?}"
+        );
+        assert_eq!(unit.views.len(), 1, "{old} vs {new}: {unit:#?}");
+        assert_eq!(unit.views[0].kind, CodeViewKind::RawPcode, "{unit:#?}");
+        assert!(!unit.views[0].hunks.is_empty(), "{unit:#?}");
         let output = unified_text(&report);
         assert!(
             output
@@ -1154,9 +1807,7 @@ fn as3_flags(class: &str, body: &[u8], flags: u8, params: usize) -> Swf {
             metadata: vec![],
         }],
     });
-    let mut bytes = vec![0; 5];
-    bytes.extend(abc.to_bytes());
-    swf(24.0, vec![Tag::new(code::DO_ABC2, bytes)])
+    swf(24.0, vec![support::do_abc2_tag_from_abc(0, b"", &abc)])
 }
 
 /// The register that carries `arguments` (NEED_ARGUMENTS) or `...rest` (NEED_REST) is part of
