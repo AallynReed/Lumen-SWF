@@ -35,8 +35,11 @@ use crate::{Result, Swf};
 pub use report::*;
 
 pub use visual::{
-    is_reserved_windows_name, render_visual_diffs, render_visual_diffs_with_threads,
-    try_for_each_visual_diff, unique_visual_stem, visual_stem,
+    is_reserved_windows_name, render_visual_diffs, render_visual_diffs_with_limits,
+    render_visual_diffs_with_pool, render_visual_diffs_with_threads,
+    render_visual_diffs_with_threads_and_limits, try_for_each_visual_diff, unique_visual_stem,
+    visual_stem, VisualBudgetPolicy, VisualRenderLimits, DEFAULT_VISUAL_CONCURRENCY,
+    DEFAULT_VISUAL_OUTPUT_BUDGET, DEFAULT_VISUAL_PIXEL_BUDGET,
 };
 
 /// Top-level categories that can be included or filtered in a diff run.
