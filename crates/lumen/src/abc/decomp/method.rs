@@ -1595,10 +1595,14 @@ pub fn param_str(ctx: &Ctx, method: usize, fqn: &[Dotted], w: &mut Writer) {
         } else {
             w.append(&names.name(pt, fqn, false, true));
         }
-        if mi.flags & method_flags::HAS_OPTIONAL != 0 && i + mi.optional.len() >= n {
-            let oi = i - (n - mi.optional.len());
-            w.append_no_hilight(" = ");
-            w.append(&value_kind_str(ctx, &mi.optional[oi]));
+        if mi.flags & method_flags::HAS_OPTIONAL != 0 {
+            // Match Java's signed int arithmetic in MethodInfo.getParamStr so a malformed
+            // optional_count > param_count cannot underflow usize in debug or release.
+            let optional_offset = i as isize - (n as isize - mi.optional.len() as isize);
+            if let Some(o) = usize::try_from(optional_offset).ok().and_then(|oi| mi.optional.get(oi)) {
+                w.append_no_hilight(" = ");
+                w.append(&value_kind_str(ctx, o));
+            }
         }
     }
     if mi.flags & method_flags::NEED_REST != 0 {

@@ -796,6 +796,14 @@ pub(crate) fn build_packs(abc: &Abc, id: &AbcId, pass: PassToken, diags: &mut Ve
             }
         }
     }
+    // Activation traits on method bodies index the same method pool as class/script traits.
+    for (bi, b) in abc.bodies.iter().enumerate() {
+        for (t, tr) in b.traits.iter().enumerate() {
+            if validate_trait_ref(abc, tr, loc(), || format!("body {bi} trait {t}"), diags) {
+                damaged = true;
+            }
+        }
+    }
     (out, damaged, false)
 }
 
@@ -1345,6 +1353,45 @@ mod tests {
         // The ABC still parses and packs still enumerate; the damage is reference-level.
         assert!(a.abc().is_some());
         assert_eq!(a.pack_count(), 0, "the script count is zero, so no pack rides on the damaged trait");
+    }
+
+    #[test]
+    fn out_of_range_body_trait_method_reported_without_blocking_class_preflight() {
+        // AVM2 p33 §4.11 and p31 §4.8.4/4.8.5: body traits index the method pool.
+        let make = |bad_method: u8| {
+            let mut abc = test_abc(true);
+            // Replace body_count (last byte) with one body carrying one Function trait.
+            *abc.last_mut().unwrap() = 1;
+            // method 0, max_stack 1, local_count 2, init_scope_depth 0, max_scope_depth 1, code_length 2
+            abc.extend_from_slice(&[0, 1, 2, 0, 1, 2]);
+            abc.extend_from_slice(&[0x47, 0x29]); // code: returnvoid; pop
+            abc.push(0); // exception_count 0
+            abc.extend_from_slice(&[1, 1, 0x05, 0, bad_method]); // trait_count 1, name QName 1, kind Function 0x05, slot 0, method
+            let parsed = crate::abc::Abc::parse(&abc).expect("synthetic ABC with body trait parses");
+            assert_eq!(parsed.bodies.len(), 1);
+            assert_eq!(parsed.bodies[0].traits.len(), 1);
+            assert_eq!(parsed.bodies[0].traits[0].method(), Some(bad_method as usize));
+            swf_with(vec![do_abc(&abc)])
+        };
+
+        // Valid method reference (method 0 of 1): no new diagnostic, reference damage or absence distrust.
+        let good_swf = make(0);
+        let good = InputView::build("body-trait-ok", &good_swf);
+        let good_abc = good.abcs().next().unwrap();
+        assert!(good_abc.absence_trustworthy(), "{:?}", good.diagnostics());
+        assert!(!good.diagnostics().iter().any(|d| d.kind == DiagnosticKind::MethodOutOfRange));
+
+        // Out-of-range method reference (method 9 of 1): same trait method check as script/instance/class.
+        let bad_swf = make(9);
+        let bad = InputView::build("body-trait-bad", &bad_swf);
+        let bad_abc = bad.abcs().next().unwrap();
+        assert!(bad_abc.abc().is_some(), "method reference damage must not block parsing");
+        let d = bad.diagnostics().iter().find(|d| d.kind == DiagnosticKind::MethodOutOfRange).expect("method out of range diagnostic");
+        assert_eq!(d.stage, Stage::Trait);
+        assert!(d.message.contains("body 0 trait 0 references method 9 of 1"), "{}", d.message);
+        assert_eq!(bad_abc.coverage(), Coverage::Partial);
+        assert!(!bad_abc.absence_trustworthy());
+        assert_eq!(bad.coverage(), Coverage::Partial);
     }
 
     /// The parsed ABCs keep their addresses from planning to `into_parsed_abc_tags`: the AST

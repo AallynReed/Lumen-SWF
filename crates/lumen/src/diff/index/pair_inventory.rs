@@ -895,6 +895,48 @@ mod tests {
     }
 
     #[test]
+    fn invalid_activation_method_reference_marks_pair_incomplete() {
+        use crate::abc::pool::qname_of;
+        use crate::abc::{ns_kind, MethodInfo, MethodBody, TraitData};
+
+        let mut abc = crate::abc::Abc::empty();
+        abc.methods.push(MethodInfo {
+            param_types: vec![],
+            return_type: 0,
+            name: 0,
+            flags: 0,
+            optional: vec![],
+            param_names: vec![],
+        });
+        let name = qname_of(&mut abc, "local", ns_kind::PACKAGE, "");
+        let bad_method = abc.methods.len();
+        abc.bodies.push(MethodBody {
+            method: 0,
+            max_stack: 1,
+            max_regs: 1,
+            init_scope_depth: 0,
+            max_scope_depth: 1,
+            code: vec![0x47],
+            exceptions: vec![],
+            traits: vec![crate::abc::Trait {
+                name,
+                attrs: 0,
+                metadata: vec![],
+                data: TraitData::Function { slot_id: 1, method: bad_method },
+            }],
+        });
+        abc.body_of = vec![Some(0)];
+        let bytes = abc.to_bytes();
+        let parsed = crate::abc::Abc::parse(&bytes).unwrap();
+        assert_eq!(parsed.bodies[0].traits[0].method(), Some(bad_method));
+
+        let swf = swf_with(vec![Tag::new(code::DO_ABC, bytes)]);
+        let parsed_incomplete = compare_incomplete(&swf, &swf);
+        assert!(!parsed_incomplete.incomplete.is_empty(), "{parsed_incomplete:#?}");
+        assert!(!parsed_incomplete.has_differences(), "{parsed_incomplete:#?}");
+    }
+
+    #[test]
     fn incomplete_raw_hash_includes_header_encoding_declared_len_error_and_body() {
         let corrupt = b"\x10\x00\x2e\x00\xff\xff";
         let base_tag = || doabc2_tag(0, "main", corrupt);

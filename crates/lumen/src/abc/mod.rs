@@ -237,10 +237,17 @@ pub struct Script {
 
 #[derive(Debug, Clone)]
 pub struct Exception {
+    /// `from`: start byte offset of the protected range (AVM2 §4.12 p34).
     pub start: usize,
+    /// `to`: end boundary of the protected range (may equal `code_length`).
     pub end: usize,
+    /// Handler entry byte offset to resume execution at (AVM2 §3.3.6 p16, §4.12 p34).
     pub target: usize,
+    /// Multiname pool index of the caught type; `0` means any (`*`). AVM2 Overview p34 says string
+    /// pool, but Mozilla's Tamarin community errata item 5 and Tamarin/JPEXS use the multiname pool.
     pub type_name: usize,
+    /// Multiname pool index of the catch variable name (`0` = unnamed). Serialized only when
+    /// `(major, minor) > (46, 15)`, matching the parser and serializer.
     pub var_name: usize,
 }
 
@@ -289,6 +296,12 @@ pub struct ParseNotes {
     /// (body index, method index) of bodies for a method that already has one; parsing keeps
     /// the last of them, so earlier entries name bodies silently dropped from `body_of`.
     pub duplicate_method_bodies: Vec<(usize, usize)>,
+    /// (body index, trait index, method index) of function/method/getter/setter traits in a
+    /// `method_body_info` whose method index is outside `0..method_count`.
+    pub trait_method_out_of_range: Vec<(usize, usize, usize)>,
+    /// (method index, option_count, param_count) of methods with `HAS_OPTIONAL` set whose
+    /// declared `option_count` is zero or greater than `param_count`.
+    pub optional_count_out_of_range: Vec<(usize, usize, usize)>,
     /// Body index where reading hit EOF, when the body section is truncated mid-body.
     pub body_truncated_at: Option<usize>,
     /// Bytes between the last parsed item and the end of the data: trailing data on success,
@@ -542,7 +555,7 @@ impl Abc {
             }
         }
         let mut methods = Vec::with_capacity(n.min(1 << 16));
-        for _ in 0..n {
+        for mi_index in 0..n {
             let pc = read_u30(&mut r)?;
             let return_type = read_u30(&mut r)?;
             let param_types = (0..pc).map(|_| read_u30(&mut r)).collect::<Result<_>>()?;
@@ -551,6 +564,11 @@ impl Abc {
             let mut optional = Vec::new();
             if flags & method_flags::HAS_OPTIONAL != 0 {
                 let oc = read_u30(&mut r)?;
+                if RECORD_NOTES && (oc == 0 || oc > pc) {
+                    if let Some(nn) = notes.as_deref_mut() {
+                        nn.optional_count_out_of_range.push((mi_index, oc, pc));
+                    }
+                }
                 for _ in 0..oc {
                     let index = read_u30(&mut r)?;
                     optional.push(ValueKind { index, kind: r.u8()? });
@@ -673,6 +691,13 @@ impl Abc {
                         }
                     }
                     if RECORD_NOTES {
+                        for (trait_i, t) in b.traits.iter().enumerate() {
+                            if let Some(method) = t.method().filter(|&m| m >= methods.len()) {
+                                if let Some(nn) = notes.as_deref_mut() {
+                                    nn.trait_method_out_of_range.push((body_i, trait_i, method));
+                                }
+                            }
+                        }
                         if let Some(nn) = notes.as_deref_mut() {
                             nn.body_count_parsed += 1;
                         }
